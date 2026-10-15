@@ -133,6 +133,116 @@
       }
     }
   },
+  "deep_sea": {
+    "description": "深海探险玩法配置",
+    "type": "object",
+    "items": {
+      "entry_fee_shallow": {
+        "description": "浅海入场费",
+        "type": "int",
+        "hint": "每局固定扣除的金币；默认10000。范围1000-1000000000。",
+        "default": 10000,
+        "min": 1000,
+        "max": 1000000000
+      },
+      "entry_fee_deep": {
+        "description": "深海入场费",
+        "type": "int",
+        "hint": "每局固定扣除的金币；默认55000。范围1000-1000000000。",
+        "default": 55000,
+        "min": 1000,
+        "max": 1000000000
+      },
+      "entry_fee_abyss": {
+        "description": "深渊入场费",
+        "type": "int",
+        "hint": "每局固定扣除的金币；默认100000。范围1000-1000000000。",
+        "default": 100000,
+        "min": 1000,
+        "max": 1000000000
+      },
+      "rounds_shallow": {
+        "description": "旧版浅海探索轮数（仅旧局）",
+        "type": "int",
+        "hint": "仅用于兼容已开始的旧版探险；新方向探索不使用此设置。范围1-20。",
+        "default": 5,
+        "min": 1,
+        "max": 20
+      },
+      "rounds_deep": {
+        "description": "旧版深海探索轮数（仅旧局）",
+        "type": "int",
+        "hint": "仅用于兼容已开始的旧版探险；新方向探索不使用此设置。范围1-20。",
+        "default": 6,
+        "min": 1,
+        "max": 20
+      },
+      "rounds_abyss": {
+        "description": "旧版深渊探索轮数（仅旧局）",
+        "type": "int",
+        "hint": "仅用于兼容已开始的旧版探险；新方向探索不使用此设置。范围1-20。",
+        "default": 8,
+        "min": 1,
+        "max": 20
+      },
+      "gold_cap_multiplier": {
+        "description": "旧版单局金币预算倍数（仅旧局）",
+        "type": "int",
+        "hint": "仅用于兼容已开始的旧版探险；新方向探索不使用此设置。默认3倍。范围1-10。",
+        "default": 3,
+        "min": 1,
+        "max": 10
+      },
+      "oxygen_cost_horizontal": {
+        "description": "水平移动耗氧",
+        "type": "int",
+        "hint": "左游或右游每格消耗的氧气。",
+        "default": 6,
+        "min": 1,
+        "max": 100
+      },
+      "oxygen_cost_down": {
+        "description": "下潜耗氧",
+        "type": "int",
+        "hint": "下潜每格消耗的氧气。",
+        "default": 14,
+        "min": 1,
+        "max": 100
+      },
+      "oxygen_cost_up": {
+        "description": "上浮耗氧",
+        "type": "int",
+        "hint": "上浮每格消耗的氧气。",
+        "default": 8,
+        "min": 1,
+        "max": 100
+      },
+      "oxygen_supply_amount": {
+        "description": "补给氧气量",
+        "type": "int",
+        "hint": "每处补给恢复的氧气；实际氧气不超过100。",
+        "default": 20,
+        "min": 1,
+        "max": 100
+      },
+      "base_reward_ratio": {
+        "description": "每个新地点基础打捞比例",
+        "type": "float",
+        "hint": "每个新地点按入场费的此比例累计基础金币。默认0.2；所需回本地点数随此比例和入场费取整。",
+        "default": 0.2,
+        "min": 0.01,
+        "max": 1.0
+      },
+      "max_moves": {
+        "description": "单局最多有效移动次数",
+        "type": "int",
+        "hint": "方向移动的服务端安全上限。",
+        "default": 20,
+        "min": 1,
+        "max": 100
+      }
+    }
+  },
   "game": {
     "description": "游戏全局配置",
     "type": "object",

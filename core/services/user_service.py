@@ -42,7 +42,8 @@ class UserService:
         item_template_repo: AbstractItemTemplateRepository,
         gacha_service: "GachaService",
         config: Dict[str, Any],
-        achievement_repo: Optional[AbstractAchievementRepository] = None
+        achievement_repo: Optional[AbstractAchievementRepository] = None,
+        update_notice_service=None,
     ):
         self.user_repo = user_repo
         self.log_repo = log_repo
@@ -51,6 +52,7 @@ class UserService:
         self.gacha_service = gacha_service
         self.config = config
         self.achievement_repo = achievement_repo
+        self.update_notice_service = update_notice_service
 
     def register(self, user_id: str, nickname: str) -> Dict[str, Any]:
         """
@@ -72,6 +74,8 @@ class UserService:
             created_at=get_now()
         )
         self.user_repo.add(new_user)
+        if self.update_notice_service is not None:
+            self.update_notice_service.initialize_user(user_id)
         return {
             "success": True,
             "message": f"注册成功！欢迎 {nickname} 🎉 你获得了 {initial_coins} 金币作为起始资金。"
@@ -98,6 +102,8 @@ class UserService:
             created_at=get_now()
         )
         self.user_repo.add(new_user)
+        if self.update_notice_service is not None:
+            self.update_notice_service.initialize_user(user_id)
 
         allowed_fields = {
             'nickname', 'coins', 'premium_currency', 'total_fishing_count',

@@ -14,6 +14,8 @@ from astrbot.core.star.filter.permission import PermissionType
 # 导入所有仓储层 & 服务层（与旧版保持一致的精确导入）
 # ==========================================================
 from .core.repositories.sqlite_user_repo import SqliteUserRepository
+from .core.repositories.sqlite_update_notice_repo import SqliteUpdateNoticeRepository
+from .core.services.update_notice_service import UpdateNoticeService
 from .core.repositories.sqlite_item_template_repo import SqliteItemTemplateRepository
 from .core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
 from .core.repositories.sqlite_gacha_repo import SqliteGachaRepository
@@ -68,6 +70,7 @@ from .core.services.ai.broadcast_helper import BroadcastEvent, MENTION_TOKEN
 
 from .handlers.deep_sea_handlers import (
     deep_sea_start,
+    deep_sea_explore,
     deep_sea_move_down,
     deep_sea_move_up,
     deep_sea_move_left,
@@ -251,6 +254,7 @@ class FishingPlugin(Star):
         fishing_config = config.get("fishing", {})
         steal_config = config.get("steal", {})
         electric_fish_config = config.get("electric_fish", {})
+        deep_sea_config = config.get("deep_sea", {})
         game_global_config = config.get("game", {})
         user_config = config.get("user", {})
         market_config = config.get("market", {})
@@ -299,6 +303,19 @@ class FishingPlugin(Star):
             },
             "wheel_of_fate_daily_limit": game_global_config.get("wheel_of_fate_daily_limit", 3),
             "deep_sea_daily_limit": game_global_config.get("deep_sea_daily_limit", 3),
+            "deep_sea_entry_fee_shallow": deep_sea_config.get("entry_fee_shallow", 10000),
+            "deep_sea_entry_fee_deep": deep_sea_config.get("entry_fee_deep", 55000),
+            "deep_sea_entry_fee_abyss": deep_sea_config.get("entry_fee_abyss", 100000),
+            "deep_sea_rounds_shallow": deep_sea_config.get("rounds_shallow", 5),
+            "deep_sea_rounds_deep": deep_sea_config.get("rounds_deep", 6),
+            "deep_sea_rounds_abyss": deep_sea_config.get("rounds_abyss", 8),
+            "deep_sea_gold_cap_multiplier": deep_sea_config.get("gold_cap_multiplier", 3),
+            "deep_sea_oxygen_cost_horizontal": deep_sea_config.get("oxygen_cost_horizontal", 6),
+            "deep_sea_oxygen_cost_down": deep_sea_config.get("oxygen_cost_down", 14),
+            "deep_sea_oxygen_cost_up": deep_sea_config.get("oxygen_cost_up", 8),
+            "deep_sea_oxygen_supply_amount": deep_sea_config.get("oxygen_supply_amount", 20),
+            "deep_sea_base_reward_ratio": deep_sea_config.get("base_reward_ratio", 0.2),
+            "deep_sea_max_moves": deep_sea_config.get("max_moves", 20),
             "daily_reset_hour": game_global_config.get("daily_reset_hour", 0),
             "rare_fish_pool_refresh_interval_hours": game_global_config.get("rare_fish_pool_refresh_interval_hours", 1),
             "user": {
@@ -372,6 +389,14 @@ class FishingPlugin(Star):
         # 统计仓储先初始化，让用户仓储可以统一捕获所有金币余额变动。
         self.statistics_repo = SqliteStatisticsRepository(db_path)
         self.user_repo = SqliteUserRepository(db_path, statistics_repo=self.statistics_repo)
+        self.update_notice_service = None
+        try:
+            self.update_notice_service = UpdateNoticeService(
+                SqliteUpdateNoticeRepository(db_path), self.user_repo,
+                os.path.join(plugin_root_dir, "internal_updates.json"),
+            )
+        except Exception as exc:
+            logger.error(f"更新通知初始化失败: {exc}")
         self.item_template_repo = SqliteItemTemplateRepository(db_path)
         self.inventory_repo = SqliteInventoryRepository(db_path)
         self.gacha_repo = SqliteGachaRepository(db_path)
@@ -404,7 +429,11 @@ class FishingPlugin(Star):
                                          pity_threshold=gacha_config.get("pity_threshold", 80),
                                          max_draws_per_request=operation_limit_config.get("max_draws_per_request", 100))
         # UserService 依赖 GachaService，因此在 GachaService 之后实例化
-        self.user_service = UserService(self.user_repo, self.log_repo, self.inventory_repo, self.item_template_repo, self.gacha_service, self.game_config, self.achievement_repo)
+        self.user_service = UserService(
+            self.user_repo, self.log_repo, self.inventory_repo,
+            self.item_template_repo, self.gacha_service, self.game_config,
+            self.achievement_repo, update_notice_service=self.update_notice_service,
+        )
         self.inventory_service = InventoryService(
             self.inventory_repo,
             self.user_repo,
@@ -1177,6 +1206,37 @@ class FishingPlugin(Star):
 
         yield event.plain_result("用法：/海克斯 查看，/海克斯 刷新，或 /海克斯 1、2、3 选择卡片。")
 
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
+    async def notify_internal_update(self, event: AstrMessageEvent):
+        """Observe real senders without consuming messages or game commands."""
+        service = self.update_notice_service
+        if service is None or event.is_stopped():
+            return
+        sender_id = str(event.get_sender_id())
+        if sender_id == str(event.get_self_id()):
+            return
+
+        async def send_notice(text):
+            chain = []
+            if event.get_group_id():
+                chain.append(Comp.At(qq=sender_id))
+            chain.append(Comp.Plain(text))
+            return await event.send(event.chain_result(chain))
+
+        try:
+            await service.notify(sender_id, send_notice)
+        except Exception as exc:
+            logger.warning(f"更新通知发送失败，将在下次消息重试: {exc}")
+
+    @filter.command("更新日志")
+    async def internal_update_log(self, event: AstrMessageEvent):
+        service = self.update_notice_service
+        if service is None:
+            yield event.plain_result("更新日志暂时不可用。")
+            return
+        for part in service.split_text(service.format_releases(service.releases)):
+            yield event.plain_result(part)
+
     @filter.command("注册")
     @_hextech_prompt_after_command
     async def register_user(self, event: AstrMessageEvent):
@@ -1905,42 +1965,49 @@ class FishingPlugin(Star):
     @filter.command("深海", alias={"深海探险"})
     @_hextech_prompt_after_command
     async def deep_sea(self, event: AstrMessageEvent):
-        """开始深海探险。选择区域：浅海区/深海区/深渊区"""
+        """查看深海大厅或选择海域开始探险"""
         async for r in deep_sea_start(self, event):
+            yield r
+
+    @filter.command("探索")
+    @_hextech_prompt_after_command
+    async def deep_sea_explore(self, event: AstrMessageEvent):
+        """过渡入口：仅用于完成旧规则下已开始的探险"""
+        async for r in deep_sea_explore(self, event):
             yield r
 
     @filter.command("下潜")
     @_hextech_prompt_after_command
     async def deep_sea_down(self, event: AstrMessageEvent):
-        """下潜移动"""
+        """向下移动一格"""
         async for r in deep_sea_move_down(self, event):
             yield r
 
     @filter.command("上浮")
     @_hextech_prompt_after_command
     async def deep_sea_up(self, event: AstrMessageEvent):
-        """上浮移动"""
+        """向上移动一格"""
         async for r in deep_sea_move_up(self, event):
             yield r
 
     @filter.command("左游")
     @_hextech_prompt_after_command
     async def deep_sea_left(self, event: AstrMessageEvent):
-        """左游移动"""
+        """向左移动一格"""
         async for r in deep_sea_move_left(self, event):
             yield r
 
     @filter.command("右游")
     @_hextech_prompt_after_command
     async def deep_sea_right(self, event: AstrMessageEvent):
-        """右游移动"""
+        """向右移动一格"""
         async for r in deep_sea_move_right(self, event):
             yield r
 
     @filter.command("回头")
     @_hextech_prompt_after_command
     async def deep_sea_retreat(self, event: AstrMessageEvent):
-        """回头，结束深海探险"""
+        """结束当前深海探险并结算战利品"""
         async for r in deep_sea_retreat(self, event):
             yield r
 
