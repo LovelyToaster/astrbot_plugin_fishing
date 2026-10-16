@@ -17,9 +17,6 @@ class SellFishAction(AIAction):
 
     def _execute(self, ctx: AIContext) -> None:
         now = time.time()
-        if now - ctx.state.last_sell_fish_ts < self.min_interval_seconds:
-            return
-
         pond_result = ctx.inventory_service.get_user_fish_pond_capacity(ctx.ai_user_id)
         if not pond_result.get("success"):
             return
@@ -29,9 +26,17 @@ class SellFishAction(AIAction):
         if capacity <= 0:
             capacity = 1
 
-        if current_count / capacity < self.pond_full_threshold:
+        shortage = int(ctx.ai_user.coins) < ctx.item_strategy.coin_reserve()
+        emergency = current_count > 0 and (current_count / capacity >= .95 or shortage)
+        if emergency:
+            if ctx.emergency_sales >= 1 or now - ctx.state.last_sell_fish_ts < 60:
+                return
+        elif (current_count / capacity < self.pond_full_threshold
+              or now - ctx.state.last_sell_fish_ts < self.min_interval_seconds):
             return
-
+        before = int(ctx.ai_user.coins)
+        if emergency:
+            ctx.emergency_sales += 1
         sell_result = ctx.inventory_service.sell_all_fish(ctx.ai_user_id, keep_one=False)
         if not sell_result.get("success"):
             ctx.broadcast.action_failed("卖鱼", sell_result.get("message", "卖鱼失败"))
@@ -54,10 +59,11 @@ class SellFishAction(AIAction):
         record_ai_decision(
             ctx,
             self.name,
-            "pond_threshold_reached",
+            "operating_or_capacity_emergency" if emergency else "pond_threshold_reached",
             features={"current_fish_count": current_count, "capacity": capacity},
             executed=1,
             success=1,
+            coins_before=before,
             reward_value=sold_value,
             coins_after=int(
                 getattr(ctx.user_repo.get_by_id(ctx.ai_user_id), "coins", 0) or 0

@@ -1,3 +1,4 @@
+from .account_lock import account_action
 import json
 import math
 import random
@@ -451,6 +452,7 @@ class FishingService:
 
         return None
 
+    @account_action
     def go_fish(self, user_id: str) -> Dict[str, Any]:
         """
         执行一次完整的钓鱼动作。
@@ -1373,6 +1375,7 @@ class FishingService:
         # 从高稀有度中随机选择一个
         return random.choice(list(high_rarities))
 
+    @account_action
     def set_user_fishing_zone(self, user_id: str, zone_id: int) -> Dict[str, Any]:
         """
         设置用户的钓鱼区域。

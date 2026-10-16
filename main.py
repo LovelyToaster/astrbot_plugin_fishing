@@ -471,6 +471,10 @@ class FishingPlugin(Star):
             fishing_zone_service=self.fishing_zone_service,
             daily_reset_hour=self.game_config.get("daily_reset_hour", 0),
             config=config.get("hextech", {}),
+            ai_actor_id=(self.game_config.get("ai_player", {}).get("user_id", "AI_FISHER_001")
+                         if self.game_config.get("ai_player", {}).get("enabled", False)
+                         and self.game_config.get("ai_player", {}).get("hextech_enabled", True)
+                         else None),
         )
         self.fishing_service.hextech_service = self.hextech_service
         self.game_mechanics_service.hextech_service = self.hextech_service
@@ -648,6 +652,7 @@ class FishingPlugin(Star):
 
         # --- 6.1. 初始化 AI 玩家服务 ---
         ai_feature_extractor = FeatureExtractor(db_path)
+        from .core.repositories.sqlite_ai_budget_repo import SqliteAIBudgetRepository
         self.ai_player_service = AIPlayerService(
             user_repo=self.user_repo,
             inventory_repo=self.inventory_repo,
@@ -664,6 +669,8 @@ class FishingPlugin(Star):
             notification_service=self.notification_service,
             config=self.game_config,
             broadcast_callback=self._ai_broadcast_sync,
+            hextech_service=self.hextech_service,
+            budget_repo=SqliteAIBudgetRepository(db_path),
         )
         ai_cfg = self.game_config.get("ai_player", {})
         if ai_cfg.get("enabled", False):

@@ -44,6 +44,9 @@ class StatsStub:
 
 
 class ItemStrategyStub:
+    def coin_reserve(self):
+        return 0
+
     def estimate_social_item_cost(self, operation, features):
         return 0
 
@@ -58,6 +61,11 @@ class ContextStub:
         self.global_config = {"electric_fish": {"base_success_rate": 0.6}}
         self.statistics_repo = StatsStub()
         self.item_strategy = ItemStrategyStub()
+        self.inventory_repo = SimpleNamespace(get_fish_inventory=lambda user_id: [
+            SimpleNamespace(fish_id=1, quantity=200, unit_value=500, quality_level=0)])
+        self.item_template_repo = SimpleNamespace(get_fish_by_id=lambda fish_id: SimpleNamespace(rarity=2))
+        self.game_mechanics_service = SimpleNamespace(buff_repo=None)
+        self.global_config["electric_fish"]["failure_penalty_max_rate"] = .05
         self._candidates = candidates
 
     def get_candidates(self):

@@ -1,25 +1,14 @@
-"""动作：装备最优饰品（幂等）。
-
-参见 `equip_best_rod.py` 的说明：AI 层显式按**精炼后综合属性评分**
-寻找理论最优，避免 InventoryService 排序把已装备的固定放在最前。
-
-评分函数：在鱼竿评分基础上额外加 `bonus_coin_modifier`
-（缺失值以 0 兜底），不再依赖 rarity / refine_level 排序。
-"""
+"""动作：本轮抽卡与精炼后，按共用有效属性评分装备最优饰品。"""
 
 from astrbot.api import logger
 
 from ..ai_context import AIContext
 from .base import AIAction
+from ..equipment_strategy import EquipmentStrategy
 
 
 def _acc_score(a: dict) -> float:
-    return (
-        (a.get("bonus_fish_quality_modifier") or 0)
-        + (a.get("bonus_fish_quantity_modifier") or 0)
-        + (a.get("bonus_rare_fish_chance") or 0)
-        + (a.get("bonus_coin_modifier") or 0)
-    )
+    return EquipmentStrategy.score(a)
 
 
 class EquipBestAccessoryAction(AIAction):
@@ -31,7 +20,9 @@ class EquipBestAccessoryAction(AIAction):
         if not accessories:
             return
 
-        best = max(accessories, key=_acc_score)
+        best = ctx.equipment_strategy.best("accessory", usable=True)
+        if best is None:
+            return
         if best.get("is_equipped", False):
             return
 

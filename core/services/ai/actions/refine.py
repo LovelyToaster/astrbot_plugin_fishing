@@ -1,15 +1,4 @@
-"""动作：精炼装备（无时间节流 + 预算闸门 + 成功后自动装备）。
-
-决策：
-- 先按 `reserve_coins` 预算闸门过滤（金币 < 储备金则整轮跳过）。
-- 拉取 rod/accessory 库存，按模板（`rod_id`/`accessory_id`）分组，仅视未锁定
-  实例为候选。
-- 候选组：未锁定实例数 ≥ 2 且至少 1 个 `refine_level < 10`。
-- 组内选"精炼等级最高且 < 10"的作精炼目标。
-- 候选目标排序键 `(is_equipped 升序, rarity 降序, refine_level 升序)`——
-  优先精炼未装备的高稀有度、低精炼等级（成功率高、费用低、不冒场上装备被毁风险）。
-- 成功 → 广播 + 自动穿上 + 刷新 + 跳出（本轮只精炼一次）。
-"""
+"""动作：抽卡后精炼一次，遵守持久预算；换装由随后的统一阶段处理。"""
 
 from ..ai_context import AIContext
 from .base import AIAction, record_ai_decision
@@ -67,21 +56,30 @@ class RefineAction(AIAction):
 
         for target in targets:
             item_type = target.get("_item_type")
+            best = ctx.equipment_strategy.best(item_type)
+            key = "rod_id" if item_type == "rod" else "accessory_id"
+            if (best is None or best.get("is_locked") or best.get("refine_level", 1) >= 10
+                    or target.get(key) != best.get(key)):
+                continue
+            base_costs = {1:10000,2:30000,3:50000,4:100000,5:200000,6:500000,7:1000000,8:2000000,9:5000000}
+            costs, _ = ctx.inventory_service._get_refine_config_by_rarity(target.get("rarity", 1), base_costs)
+            cost = costs.get(target.get("refine_level", 1), 0)
+            before = int(ctx.ai_user.coins)
+            reservation = ctx.reserve_spending("refine", cost)
+            if reservation is None:
+                continue
             result = ctx.inventory_service.refine(
                 ctx.ai_user_id, target["instance_id"], item_type
             )
             result = result or {}
+            ctx.budget_repo.complete(reservation)
+            ctx.refresh_ai_user()
             message = result.get("message", "") or ""
 
             # 成功（含 success 且非 failed）
             if result.get("success") and not result.get("failed"):
                 new_level = target["refine_level"] + 1
                 ctx.broadcast.refined(target.get("name", "未知"), new_level)
-                # 精炼成功后自动穿上
-                ctx.inventory_service.equip_item(
-                    ctx.ai_user_id, target["instance_id"], item_type
-                )
-                ctx.refresh_ai_user()
                 record_ai_decision(
                     ctx,
                     self.name,
@@ -93,7 +91,7 @@ class RefineAction(AIAction):
                     },
                     executed=1,
                     success=1,
-                    coins_before=ctx.ai_user.coins,
+                    coins_before=before,
                 )
                 break
 
@@ -103,7 +101,7 @@ class RefineAction(AIAction):
 
             # 材料/满级不匹配 → 试下一个候选
             if "需要至少两个" in message or "最高精炼" in message:
-                continue
+                break
 
             # 随机失败（已扣费）→ 跳出
             if result.get("failed"):
@@ -113,6 +111,7 @@ class RefineAction(AIAction):
                     self.name,
                     "refine_random_failed",
                     features={"instance_id": target.get("instance_id")},
+                    coins_before=before,
                     executed=1,
                     success=0,
                 )

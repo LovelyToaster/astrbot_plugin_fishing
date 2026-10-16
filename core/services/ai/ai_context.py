@@ -33,6 +33,7 @@ from .ai_state_holder import AIStateHolder
 from .broadcast_helper import BroadcastHelper
 from .feature_extractor import FeatureExtractor
 from .gacha_strategy import GachaStrategy
+from .equipment_strategy import EquipmentStrategy
 from .item_strategy import AIItemStrategy
 from .snapshot_writer import SnapshotWriter
 from .target_strategy import SocialTargetScorer
@@ -64,6 +65,8 @@ class AIContext:
         broadcast: BroadcastHelper,
         feature_extractor: FeatureExtractor,
         notification_service: Any = None,
+        hextech_service: Any = None,
+        budget_repo: Any = None,
         # config
         ai_config: Dict[str, Any],
         global_config: Dict[str, Any],
@@ -79,6 +82,13 @@ class AIContext:
         # 需要提供 get_top_attacker_of / get_top_actor 两个方法。
         self.statistics_repo = statistics_repo
         self.notification_service = notification_service
+        self.hextech_service = hextech_service
+        self.budget_repo = budget_repo
+        self.refresh_ok = True
+        self.used_item_categories = set()
+        self.social_targets_used = set()
+        self.failed_repairs = set()
+        self.emergency_sales = 0
 
         self.user_service = user_service
         self.fishing_service = fishing_service
@@ -101,6 +111,7 @@ class AIContext:
         self.item_strategy = AIItemStrategy(self)
         self.target_strategy = SocialTargetScorer(self)
         self.gacha_strategy = GachaStrategy(self)
+        self.equipment_strategy = EquipmentStrategy(self)
 
     # ---------- 用户对象刷新 ----------
 
@@ -111,15 +122,35 @@ class AIContext:
         依赖 AI 自身装备状态，装备变更后旧缓存中的攻击者特征字段会失真。
         拉取失败时保留旧对象并记 debug。
         """
+        self.refresh_ok = False
         try:
             refreshed = self.user_repo.get_by_id(self.ai_user_id)
             if refreshed is not None:
                 self.ai_user = refreshed
+                self.refresh_ok = True
         except Exception as e:
             logger.debug(f"[AI] refresh_ai_user 失败，沿用旧对象: {e}")
         # 装备/金币变化后候选特征缓存不再准确，强制下轮 get_candidates 重新拉取
         self._candidates_cache = None
         return self.ai_user
+
+    def selected_card(self):
+        if self.hextech_service is None:
+            return None
+        return self.hextech_service.get_selected_card(self.ai_user_id)
+
+    def reserve_spending(self, category, amount):
+        # Until source-complete operating accounts exist, only a small shared
+        # development allocation is permitted. Never infer profit from fish EV.
+        repair, refinement = self.equipment_strategy.maintenance_costs()
+        reserve = self.item_strategy.coin_reserve() + repair
+        if category == "paid_gacha":
+            reserve += refinement
+        free = max(0, int(self.ai_user.coins) - reserve)
+        if not self.refresh_ok or self.budget_repo is None or amount > free:
+            return None
+        return self.budget_repo.reserve(self.ai_user_id, category, int(amount),
+                                        int(free * 0.05))
 
     # ---------- 候选特征懒加载 ----------
 

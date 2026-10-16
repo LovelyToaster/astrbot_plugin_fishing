@@ -4,7 +4,7 @@
 将 `create` 和 `complete` 两步操作封装为简单接口，
 统一 JSON 序列化与异常处理，方便动作类调用。
 
-硬规则版：`predicted_prob` 恒为 NULL（保留字段方便日后重新引入模型）。
+策略版本 ai-v3：记录机制概率、预算依据与实际结果，跳过动作的概率可为空。
 """
 
 import json
@@ -33,7 +33,7 @@ class SnapshotWriter:
         coins_before: Optional[int] = None,
         item_id: Optional[int] = None,
         gacha_pool_id: Optional[int] = None,
-        strategy_version: str = "v2",
+        strategy_version: str = "ai-v3",
     ) -> Optional[int]:
         """
         写决策快照，返回 snapshot_id；失败仅记 debug 并返回 None。

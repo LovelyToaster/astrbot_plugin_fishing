@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 import math
 import random
 from typing import Any, Dict, Iterable, List, Optional
+from datetime import datetime
+
+from .social_value import preview
+from ...utils import get_now
 
 
 @dataclass
@@ -46,9 +50,9 @@ class TargetScore:
 class SocialTargetScorer:
     """为偷鱼/电鱼动作提供统一目标评分。"""
 
-    REVENGE_WEIGHT = 0.50
-    VALUE_WEIGHT = 0.30
-    SUCCESS_WEIGHT = 0.20
+    REVENGE_WEIGHT = 0.25
+    VALUE_WEIGHT = 0.60
+    SUCCESS_WEIGHT = 0.15
 
     def __init__(self, context):
         self.ctx = context
@@ -89,24 +93,16 @@ class SocialTargetScorer:
         return actor_counts, victim_counts, targeted, incoming, top_attacker, target_rates
 
     def _success_probability(self, operation: str, target_id: str, target_rates) -> float:
-        data = target_rates.get(target_id) if isinstance(target_rates, dict) else None
-        if data:
-            attempts, successes = data[:2]
-            # Beta(2,2) 平滑，避免历史样本过少导致极端概率。
-            return (float(successes) + 2.0) / (float(attempts) + 4.0)
         if operation == "electric_fish":
-            return float(
-                self.ctx.global_config.get("electric_fish", {}).get(
-                    "base_success_rate", 0.6
-                )
-            )
-        return 0.90
+            return float(self.ctx.global_config.get("electric_fish", {}).get("base_success_rate", .6))
+        return 1.0
 
     def score(
         self,
         operation: str,
         min_target_fish_count: int,
         candidates: Optional[Iterable] = None,
+        card=None,
     ) -> List[TargetScore]:
         candidates = list(
             self.ctx.get_candidates() if candidates is None else candidates
@@ -115,12 +111,8 @@ class SocialTargetScorer:
             return []
 
         _, victim_counts, targeted, incoming, top_attacker, target_rates = self._counts(operation)
-        raw_values = [
-            float(features.get("target_fish_value", 0) or 0)
-            for _, features in candidates
-        ]
-        max_value = max(raw_values or [1.0]) or 1.0
-
+        if card is None:
+            card = self.ctx.selected_card() if hasattr(self.ctx, "selected_card") else None
         results: List[TargetScore] = []
         for target_id, raw_features in candidates:
             features = dict(raw_features)
@@ -130,31 +122,58 @@ class SocialTargetScorer:
 
             layers = int(features.get("target_protection_layers", 0) or 0)
             protected = layers > 0
-            fish_value = float(features.get("target_fish_value", 0) or 0)
-            if operation == "steal":
-                expected_value = fish_value / max(fish_count, 1.0)
-            else:
-                # 电鱼平均抽取约 12.5% 鱼量，使用鱼塘估值作为长期收益近似。
-                expected_value = fish_value * 0.125
-
-            probability = max(
-                0.01, min(0.99, self._success_probability(operation, target_id, target_rates))
-            )
-            penalty_rate = float(
-                self.ctx.global_config.get("electric_fish", {}).get(
-                    "failure_penalty_expected_rate", 0.025
-                )
-            )
-            expected_penalty = (
-                float(getattr(self.ctx.ai_user, "coins", 0) or 0)
-                * penalty_rate
-                * (1.0 - probability)
-                if operation == "electric_fish"
-                else 0.0
-            )
-            item_cost = 0.0
+            if target_id in getattr(self.ctx, "social_targets_used", set()):
+                continue
+            budget_repo = getattr(self.ctx, "budget_repo", None)
+            if budget_repo is not None:
+                count, last = budget_repo.social_window(self.ctx.ai_user_id, target_id)
+                if count >= 3:
+                    continue
+                if last:
+                    last_dt = datetime.fromisoformat(last)
+                    now_dt = get_now()
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=now_dt.tzinfo)
+                    if (now_dt - last_dt).total_seconds() < 7200:
+                        continue
+            # Missing full inventory cannot safely be replaced by a pond-total heuristic.
             try:
-                item_cost = float(
+                estimate = preview(self.ctx, target_id, operation, card)
+            except Exception:
+                continue
+            if estimate is None or estimate["fish_count"] < min_target_fish_count:
+                continue
+            boost_cost = 0.0
+            if operation == "electric_fish" and hasattr(self.ctx.item_strategy, "_find_by_effect"):
+                active = self.ctx.item_strategy._has_active_buff("ELECTRIC_FISH_SUCCESS_BOOST")
+                if not active:
+                    options = self.ctx.item_strategy._find_by_effect("ELECTRIC_FISH_SUCCESS_BOOST")
+                    best_net = estimate["probability"] * estimate["value"] - estimate["penalty"]
+                    for template, quantity in options:
+                        if quantity <= 0:
+                            continue
+                        payload = self.ctx.item_strategy._effect_payload(template)
+                        payload = {"bonus_rate": payload.get("bonus_rate", .2),
+                                   "max_rate": payload.get("max_rate", 1),
+                                   "fish_count_multiplier": payload.get("fish_count_multiplier", 1.1)}
+                        improved = preview(self.ctx, target_id, operation, card, payload)
+                        opportunity = max(0, float(getattr(template, "cost", 0)))
+                        net = improved["probability"] * improved["value"] - improved["penalty"] - opportunity
+                        if net > best_net:
+                            estimate, best_net, boost_cost = improved, net, opportunity
+                            features["boost_item_id"] = template.item_id
+            expected_value = estimate["value"]
+            probability = estimate["probability"]
+            expected_penalty = estimate["penalty"]
+            if operation == "electric_fish":
+                free = max(0, int(self.ctx.ai_user.coins) - self.ctx.item_strategy.coin_reserve())
+                if estimate["tail_loss"] > free * .05:
+                    continue
+                if budget_repo is not None and budget_repo.electric_losses(self.ctx.ai_user_id) >= free * .01:
+                    continue
+            item_cost = boost_cost
+            try:
+                item_cost += float(
                     self.ctx.item_strategy.estimate_social_item_cost(
                         operation, features
                     )
@@ -175,16 +194,12 @@ class SocialTargetScorer:
             )
 
             repeat_count = int(features.get("target_ai_action_count", 0) or 0)
-            repeat_penalty = 1.0 / (1.0 + 0.25 * repeat_count)
-            value_factor = max(0.0, min(1.0, expected_net / max(max_value, 1.0)))
-            success_factor = probability
-            score = (
-                self.REVENGE_WEIGHT * revenge
-                + self.VALUE_WEIGHT * value_factor
-                + self.SUCCESS_WEIGHT * success_factor
-            ) * repeat_penalty
-
             if protected:
+                # A penetration item may only damage a shield and yield no fish.
+                # Only price a protected catch when immediate full removal exists.
+                finder = getattr(self.ctx.item_strategy, "_find_by_effect", None)
+                if finder is None or not finder("STEAL_PROTECTION_REMOVAL"):
+                    continue
                 try:
                     can_handle = self.ctx.item_strategy.can_handle_protection(
                         operation, features
@@ -210,7 +225,7 @@ class SocialTargetScorer:
                 TargetScore(
                     target_id=target_id,
                     operation=operation,
-                    score=score,
+                    score=0.0,
                     revenge_pressure=revenge,
                     expected_value=expected_value,
                     success_probability=probability,
@@ -221,6 +236,13 @@ class SocialTargetScorer:
                     features=features,
                 )
             )
+        # Normalize each action against comparable candidate net values.
+        scale = max((x.expected_net_value for x in results), default=1.0)
+        for result in results:
+            fairness = math.exp(-.15 * int(victim_counts.get(result.target_id, 0) or 0)) / (1 + .25 * result.repeat_count)
+            result.score = (self.REVENGE_WEIGHT * result.revenge_pressure
+                            + self.VALUE_WEIGHT * result.expected_net_value / max(1, scale)
+                            + self.SUCCESS_WEIGHT * result.success_probability) * fairness
         return sorted(results, key=lambda item: item.score, reverse=True)
 
     @staticmethod

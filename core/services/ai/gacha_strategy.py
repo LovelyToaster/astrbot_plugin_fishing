@@ -1,6 +1,10 @@
 """AI 抽卡策略：按卡池用途、库存缺口和装备升级机会评估。"""
 
 from typing import Any, Dict, Iterable, Optional
+from copy import copy
+
+from .equipment_strategy import EquipmentStrategy
+from ..hextech_gacha_balance import draw_probabilities
 
 
 class GachaStrategy:
@@ -142,24 +146,29 @@ class GachaStrategy:
         owned = self._inventory_quantity(item_type, item_id)
 
         if item_type in ("rod", "accessory"):
-            current = self._current_gear_rarity(item_type)
-            if rarity > current:
-                # 直接升级价值独立于出售价值，避免高价终极池永远输给低价池。
-                return 150000.0 + (rarity - current) * 100000.0 + rarity * 10000.0
-            return rarity * 8000.0 / max(1, owned)
+            equipment = EquipmentStrategy(self.ctx)
+            sell = self.ctx.game_mechanics_service.calculate_sell_price(
+                item_type, int(rarity), 1) if template else 0
+            if equipment.improves(template, item_type):
+                best = max((equipment.score(x) for x in equipment.inventory(item_type)), default=1)
+                gain = max(0, equipment.score(equipment.template_entry(template, item_type)) / max(1, best) - 1)
+                casts = 3 * 86400 / max(60, self.ctx.item_strategy._fishing_cooldown())
+                return sell + self._fishing_value_per_cast() * casts * min(.5, gain)
+            return float(sell)
 
         if item_type == "bait":
             deficit = max(0, self.BAIT_TARGET_UNITS - self._total_bait())
             if deficit > 0:
-                return self._fishing_value_per_cast() * quantity + rarity * 2000.0
-            return rarity * 1000.0 * quantity / max(1, owned + 1)
+                return self._fishing_value_per_cast() * min(quantity, deficit)
+            return 0.0
 
         if item_type == "item":
             target = self.ITEM_TARGETS.get(item_id, 0)
             missing = max(0, target - owned)
             if missing > 0:
-                return (20000.0 + rarity * 10000.0) * min(quantity, missing)
-            return rarity * 750.0 * quantity / max(1, owned // 10 + 1)
+                # Shop replacement cost is an upper bound, not invented rarity cash.
+                return max(0, int(getattr(template, "cost", 0) or 0)) * min(quantity, missing)
+            return 0.0
 
         return rarity * 1000.0
 
@@ -179,8 +188,7 @@ class GachaStrategy:
             )
             rarity = int(getattr(template, "rarity", 0) or 0)
             if item_type in ("rod", "accessory"):
-                current_type_rarity = self._current_gear_rarity(item_type)
-                if rarity > current_type_rarity:
+                if EquipmentStrategy(self.ctx).improves(template, item_type):
                     upgrade_weight += weight
                     highest_upgrade_rarity = max(highest_upgrade_rarity, rarity)
             elif item_type == "item":
@@ -211,7 +219,7 @@ class GachaStrategy:
             "target_item_id": target_item_id,
         }
 
-    def score_pool(self, pool) -> Dict[str, Any]:
+    def score_pool(self, pool, card=None) -> Dict[str, Any]:
         items = list(getattr(pool, "items", []) or [])
         total_weight = sum(int(getattr(item, "weight", 0) or 0) for item in items)
         cost = int(getattr(pool, "cost_coins", 0) or 0)
@@ -243,7 +251,7 @@ class GachaStrategy:
         except Exception:
             pass
 
-        threshold = int(getattr(self.ctx.gacha_service, "pity_threshold", 80) or 80)
+        threshold = int(getattr(self.ctx.gacha_service, "pity_threshold", 80))
         draws_to_pity = max(0, threshold - pity) if threshold > 0 else None
         max_rarity = max(
             [
@@ -259,18 +267,35 @@ class GachaStrategy:
             ]
             or [0]
         )
-        best_value = max([self.item_value(item) for item in items] or [0.0])
+        if max_rarity <= 0:
+            threshold = 0
+        daily = self.ctx.gacha_service.get_daily_free_pools() if hasattr(self.ctx.gacha_service, "get_daily_free_pools") else []
+        if cost == 0 or any(x.gacha_pool_id == pool.gacha_pool_id for x in daily):
+            threshold = 0
+        draws_to_pity = max(1, threshold - pity) if threshold > 0 else None
+        rarity_of = lambda item: int(getattr(self._template(item.item_type, item.item_id), "rarity", 0) or 0)
+        # Use the actual guarded effect probabilities when the runtime exposes them.
+        service = self.ctx.gacha_service
+        effect_id, chance, multiplier, refund = None, 0.0, 1.0, 0.0
+        extras, coin_bonus = {}, 0.0
+        up_item = None
+        if hasattr(service, "preview_ai_draw"):
+            effect_id, chance, multiplier, refund, up_item, extras, coin_bonus = service.preview_ai_draw(
+                self.ctx.ai_user_id, pool, threshold > 0, card=card)
+        distribution = draw_probabilities(items, rarity_of, effect_id, chance,
+                                         pity, threshold, multiplier, up_item)
+        expected = refund
+        for item in items:
+            value = self.item_value(item)
+            if chance > 0 and extras.get(id(item), 0) > 0:
+                enlarged = copy(item)
+                enlarged.quantity += int(round(extras[id(item)] / chance))
+                # Extra stacks cannot exceed the actual remaining inventory need.
+                value += chance * max(0, self.item_value(enlarged) - value)
+            if item.item_type == "coins":
+                value += coin_bonus
+            expected += distribution.get(id(item), 0) * value
         pity_bonus = 0.0
-        if draws_to_pity is not None and 0 < draws_to_pity <= 10:
-            pity_bonus = best_value / max(1, draws_to_pity)
-
-        demand_bonus = 0.0
-        if profile["direct_upgrade"]:
-            demand_bonus = 50000.0 + profile["highest_upgrade_rarity"] * 10000.0
-        elif profile["item_deficit_probability"] > 0:
-            demand_bonus = 10000.0 * profile["item_deficit_probability"]
-        elif profile["bait_deficit_probability"] > 0:
-            demand_bonus = 5000.0 * profile["bait_deficit_probability"]
 
         priority = 0
         if profile["direct_upgrade"]:
@@ -294,7 +319,7 @@ class GachaStrategy:
         else:
             decision_reason = "positive_expected_net_value"
 
-        score = expected + pity_bonus + demand_bonus - cost
+        score = expected - cost
         return {
             "score": score,
             "expected_value": expected,

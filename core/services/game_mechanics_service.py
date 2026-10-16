@@ -1,3 +1,4 @@
+from .account_lock import social_action
 import requests
 import random
 import json
@@ -16,7 +17,7 @@ from ..repositories.abstract_repository import (
     AbstractUserBuffRepository,
 )
 from ..domain.models import WipeBombLog, User
-from ...core.utils import get_now, get_today, format_remaining_time, calculate_fish_unit_value, get_user_coins_chance_by_repo
+from ..utils import get_now, get_today, format_remaining_time, calculate_fish_unit_value, get_user_coins_chance_by_repo
 from .hextech_game_balance import (
     WIPE_RETURN_CAPS,
     budgeted_chance,
@@ -1173,6 +1174,7 @@ class GameMechanicsService:
             ]
         }
 
+    @social_action
     def steal_fish(self, thief_id: str, victim_id: str) -> Dict[str, Any]:
         """
         处理"偷鱼"的逻辑。
@@ -1742,6 +1744,7 @@ class GameMechanicsService:
             )
         return result
 
+    @social_action
     def electric_fish(self, thief_id: str, victim_id: str) -> Dict[str, Any]:
         """
         处理"电鱼"的逻辑。

@@ -1047,6 +1047,12 @@
         "hint": "是否允许 AI 玩家自动抽卡",
         "default": true
       },
+      "hextech_enabled": {
+        "description": "允许 AI 每日选择海克斯",
+        "type": "bool",
+        "hint": "每日自动比较并选择可用卡牌，与玩家使用相同候选和次数限制",
+        "default": true
+      },
       "item_strategy_enabled": {
         "description": "启用 AI 道具策略",
         "type": "bool",

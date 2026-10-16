@@ -1,3 +1,4 @@
+from .account_lock import account_action
 import json
 import math
 from datetime import datetime, timedelta
@@ -283,6 +284,7 @@ class InventoryService:
             "items": enriched_items
         }
 
+    @account_action
     def sell_all_fish(self, user_id: str, keep_one: bool = False) -> Dict[str, Any]:
         """
         向系统出售鱼。
@@ -732,6 +734,7 @@ class InventoryService:
 
         return total_gained
 
+    @account_action
     def sell_rod(self, user_id: str, rod_instance_id: int) -> Dict[str, Any]:
         """
         向系统出售指定的鱼竿。
@@ -777,6 +780,7 @@ class InventoryService:
 
         return {"success": True, "message": f"成功出售鱼竿【{rod_template.name}】，获得 {sell_price} 金币"}
 
+    @account_action
     def sell_all_rods(self, user_id: str) -> Dict[str, Any]:
         """
         向系统出售所有鱼竿。
@@ -819,6 +823,7 @@ class InventoryService:
         self.user_repo.update(user)
         return {"success": True, "message": f"💰 成功卖出 {len(rods_to_sell)} 根鱼竿，获得 {total_value} 金币"}
 
+    @account_action
     def sell_accessory(self, user_id: str, accessory_instance_id: int) -> Dict[str, Any]:
         """
         向系统出售指定的饰品。
@@ -862,6 +867,7 @@ class InventoryService:
         self.user_repo.update(user)
         return {"success": True, "message": f"成功出售饰品【{accessory_template.name}】，获得 {sell_price} 金币"}
 
+    @account_action
     def sell_all_accessories(self, user_id: str) -> Dict[str, Any]:
         """
         向系统出售所有饰品。
@@ -921,6 +927,7 @@ class InventoryService:
         else:
             return {"success": False, "message": "❌ 不支持的装备类型"}
 
+    @account_action
     def equip_item(self, user_id: str, instance_id: int, item_type: str) -> Dict[str, Any]:
         """
         装备一个物品（鱼竿或饰品）。
@@ -977,6 +984,7 @@ class InventoryService:
 
         return {"success": True, "message": f"💫 装备 【{equip_item_name}】 成功！"}
 
+    @account_action
     def use_bait(self, user_id: str, bait_id: int) -> Dict[str, Any]:
         """
         使用一个鱼饵。
@@ -1051,6 +1059,7 @@ class InventoryService:
             "new_capacity": user.fish_pond_capacity,
             "cost": cost
         }
+    @account_action
     def refine(self, user_id, instance_id: int, item_type: str):
         """
         精炼鱼竿或饰品，提升其属性。
@@ -1716,6 +1725,7 @@ class InventoryService:
         
         return is_first_infinite
 
+    @account_action
     def use_item(self, user_id: str, item_id: int, quantity: int = 1) -> Dict[str, Any]:
         """
         使用一个或多个道具，并将效果处理委托给 EffectManager。
@@ -2035,6 +2045,7 @@ class InventoryService:
             "message": f"🔓 成功解锁【{accessory_name}】，该饰品现在可以正常操作"
         }
     
+    @account_action
     def repair_rod(self, user_id: str, rod_instance_id: int) -> Dict[str, Any]:
         """
         修复鱼竿耐久度，恢复到最大值。

@@ -5,6 +5,7 @@ import time
 from astrbot.api import logger
 
 from ..ai_context import AIContext
+from ...account_lock import locked_accounts
 from .base import AIAction, parse_int_safe, seconds_since
 
 
@@ -50,6 +51,19 @@ class ElectricFishAction(AIAction):
             self._skip(ctx, "no_profitable_target", {"candidate_count": len(scores)})
             return
 
+        with locked_accounts(ctx.ai_user_id, target.target_id):
+            self._perform_target(ctx, target)
+
+    def _perform_target(self, ctx, target):
+        ctx.refresh_ai_user()
+        if not ctx.refresh_ok:
+            return
+        current = [(uid, f) for uid, f in ctx.get_candidates(force=True) if uid == target.target_id]
+        scores = ctx.target_strategy.score("electric_fish", self.min_target_fish_count, candidates=current)
+        target = next((x for x in scores if x.target_id == target.target_id), None)
+        if target is None:
+            self._skip(ctx, "target_changed_before_preparation")
+            return
         prepare = ctx.item_strategy.prepare_social_target(
             target.target_id, target.features, "electric_fish"
         )
@@ -61,10 +75,24 @@ class ElectricFishAction(AIAction):
             )
             return
 
-        ctx.item_strategy.prepare_electric_fish(
-            target.target_id, target.expected_net_value
-        )
+        boost_id = target.features.get("boost_item_id")
+        if boost_id is not None:
+            result = ctx.item_strategy._use_generic(
+                boost_id, category="social", reason="joint_electric_boost", estimated_value=target.expected_net_value,
+                decision_target_id=target.target_id)
+            if not result.get("success"):
+                self._skip(ctx, "electric_boost_failed")
+                return
 
+        ctx.refresh_ai_user()
+        if not ctx.refresh_ok:
+            return
+        refreshed = [(uid, f) for uid, f in ctx.get_candidates(force=True) if uid == target.target_id]
+        updated = ctx.target_strategy.score("electric_fish", self.min_target_fish_count, candidates=refreshed)
+        target = next((x for x in updated if x.target_id == target.target_id), None)
+        if target is None:
+            self._skip(ctx, "prepared_target_no_longer_profitable")
+            return
         before_coins = int(getattr(ctx.ai_user, "coins", 0) or 0)
         snapshot_id = ctx.snapshot.create(
             action_type=self.name,
@@ -78,6 +106,8 @@ class ElectricFishAction(AIAction):
         result = ctx.game_mechanics_service.electric_fish(
             ctx.ai_user_id, target.target_id
         )
+        ctx.social_targets_used.add(target.target_id)
+        ctx.refresh_ai_user()
         if ctx.notification_service:
             ctx.notification_service.notify_social_result(
                 action_type="electric_fish",
@@ -88,7 +118,7 @@ class ElectricFishAction(AIAction):
             )
         target_nickname = ctx.resolve_target_nickname(target.target_id)
         after_user = ctx.user_repo.get_by_id(ctx.ai_user_id)
-        after_coins = int(getattr(after_user, "coins", before_coins) or before_coins)
+        after_coins = int(getattr(after_user, "coins", before_coins))
         if result.get("success"):
             notification = result.get("victim_notification", {})
             fish_count = notification.get("stolen_count", 0)

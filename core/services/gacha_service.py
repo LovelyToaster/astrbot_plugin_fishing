@@ -1,3 +1,4 @@
+from .account_lock import ACCOUNT_LOCKS
 import random
 import math
 import threading
@@ -66,7 +67,7 @@ def _perform_single_weighted_draw(
 class GachaService:
     """封装与抽卡系统相关的业务逻辑"""
 
-    _account_locks = tuple(threading.RLock() for _ in range(257))
+    _account_locks = ACCOUNT_LOCKS
 
     def __init__(
         self,
@@ -854,6 +855,49 @@ class GachaService:
         if not math.isfinite(number):
             return low
         return min(high, max(low, number))
+
+    def preview_ai_draw(self, actor_id, pool, use_pity, card=None):
+        """Read-only guarded parameters; does not consume UP invalidations or RNG."""
+        cache = {}
+        choice_getter = getattr(self.gacha_repo, "get_user_up", None)
+        choice = choice_getter(str(actor_id), int(pool.gacha_pool_id)) if choice_getter else None
+        up_item = None
+        if choice:
+            up_item, _ = self._validate_user_up(pool, choice.up_pool_item_id, cache)
+        effect = self._get_hextech_gacha_effect(actor_id) if card is None else None
+        if card is not None and int(card.get("balance_version", 0)) >= 3:
+            for item in card.get("effects", []):
+                if item.get("id") in GACHA_HEXTECH_IDS:
+                    effect = {**item, "tier": card.get("tier", "silver"),
+                              "balance_version": card.get("balance_version", 3)}
+                    break
+        effect_id = (effect or {}).get("id")
+        params = (effect or {}).get("params", {})
+        budget = self._hextech_gacha_budget(effect)
+        reference = lambda item: self._hextech_gacha_reward_value(item, cache)
+        chance = self._hextech_gacha_chance(
+            effect_id, params, pool, cache, use_pity,
+            self._get_pool_max_rarity(pool, cache), reference, budget, up_item)
+        multiplier = self._hextech_gacha_weight_multiplier(
+            effect_id, params, pool, cache, use_pity, reference, budget, up_item)
+        refund = 0
+        if effect_id == "S13" and pool.cost_coins > 0 and not pool.cost_premium_currency:
+            baseline = expected_cycle_value(
+                pool.items, lambda item: self._get_item_rarity(item, cache),
+                reference, self.pity_threshold if use_pity else 0, up_item=up_item)
+            fraction = max_coin_refund_fraction(
+                budget, baseline, int(pool.cost_coins), params.get("fraction", 0),
+                int(self._bounded_float(params.get("bonus_cap", 500), 0, 500)))
+            refund = int(math.floor(pool.cost_coins * fraction + 1e-9))
+        quantity_extras, coin_bonus = {}, 0.0
+        if effect_id == "C28":
+            quantity_extras = {id(item): chance * quantity_bonus(item.quantity, params.get("fraction", 0))
+                               for item in pool.items if item.item_type in ("bait", "item")}
+        if effect_id == "S14" and pool.cost_coins > 0 and not pool.cost_premium_currency:
+            amount = int(math.floor(pool.cost_coins * self._bounded_float(params.get("bonus_cap", 0), 0, 1)))
+            chance = self._bounded_coin_bonus_chance(pool, cache, use_pity, budget, chance, amount, up_item)
+            coin_bonus = amount * chance
+        return effect_id, chance, multiplier, refund, up_item, quantity_extras, coin_bonus
 
     def _get_hextech_gacha_effect(self, actor_id: str) -> Optional[Dict[str, Any]]:
         service = getattr(self, "hextech_service", None)

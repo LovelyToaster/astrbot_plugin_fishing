@@ -17,7 +17,10 @@ class SwitchZoneAction(AIAction):
         self,
         upgrade_threshold: int,
         downgrade_threshold: int,
+        safety_only: bool = False,
     ):
+        self.safety_only = safety_only
+        self.name = "safe_zone" if safety_only else "switch_zone"
         self.upgrade_threshold = int(upgrade_threshold)
         self.downgrade_threshold = int(downgrade_threshold)
 
@@ -69,6 +72,8 @@ class SwitchZoneAction(AIAction):
                 self._do_switch(ctx, current_zone_id, fallback)
             return
 
+        if self.safety_only:
+            return
         # 升级判断
         best = self._pick_best_affordable(eligible, coins)
         if best is None:

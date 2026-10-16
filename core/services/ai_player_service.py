@@ -8,6 +8,7 @@ AI 玩家服务 (AIPlayerService)
 
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Callable, List, Optional
 
 from astrbot.api import logger
@@ -26,6 +27,7 @@ from ..services.ai.ai_state_holder import AIStateHolder
 from ..services.ai.broadcast_helper import BroadcastHelper
 from ..services.ai.feature_extractor import FeatureExtractor
 from ..services.ai.snapshot_writer import SnapshotWriter
+from ..services.account_lock import locked_accounts
 from ..services.fishing_service import FishingService
 from ..services.gacha_service import GachaService
 from ..services.game_mechanics_service import GameMechanicsService
@@ -53,6 +55,8 @@ class AIPlayerService:
         config: dict,
         notification_service: Any = None,
         broadcast_callback: Optional[Callable[[Any], None]] = None,
+        hextech_service: Any = None,
+        budget_repo: Any = None,
     ):
         # ---------- 依赖注入 ----------
         self.user_repo = user_repo
@@ -69,6 +73,8 @@ class AIPlayerService:
         # statistics_repo：AI 决策权重需要用它查询 24h 行为窗口
         self.statistics_repo = statistics_repo
         self.notification_service = notification_service
+        self.hextech_service = hextech_service
+        self.budget_repo = budget_repo
 
         # ---------- 配置 ----------
         self.ai_config = config.get("ai_player", {}) or {}
@@ -204,7 +210,14 @@ class AIPlayerService:
 
         ctx = self._build_context(ai_user)
         for action in self.actions:
-            action.run(ctx)
+            # Social actions lock both accounts in stable order after selection.
+            guard = nullcontext() if action.name == "social_actions" else locked_accounts(self.ai_user_id)
+            with guard:
+                ctx.refresh_ai_user()
+                if not ctx.refresh_ok:
+                    logger.warning("[AI] 状态读取失败，停止本轮依赖动作")
+                    break
+                action.run(ctx)
 
     # ==================== 内部工具 ====================
 
@@ -219,6 +232,8 @@ class AIPlayerService:
             item_template_repo=self.item_template_repo,
             statistics_repo=self.statistics_repo,
             notification_service=self.notification_service,
+            hextech_service=self.hextech_service,
+            budget_repo=self.budget_repo,
             user_service=self.user_service,
             fishing_service=self.fishing_service,
             game_mechanics_service=self.game_mechanics_service,

@@ -30,8 +30,10 @@ class HextechService:
         rng=None,
         clock: Optional[Callable[[], datetime]] = None,
         config: Optional[Dict[str, Any]] = None,
+        ai_actor_id: Optional[str] = None,
     ):
         self.repository = repository
+        self.ai_actor_id = str(ai_actor_id) if ai_actor_id is not None else None
         self.user_repo = user_repo
         self.inventory_repo = inventory_repo
         self.item_template_repo = item_template_repo
@@ -221,7 +223,8 @@ class HextechService:
         if self.user_repo:
             try:
                 user = self.user_repo.get_by_id(actor_id)
-                if user is not None and getattr(user, "is_ai", False):
+                if (user is not None and getattr(user, "is_ai", False)
+                        and actor_id != self.ai_actor_id):
                     return None, False
             except Exception:
                 pass

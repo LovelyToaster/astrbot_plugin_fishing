@@ -6,6 +6,7 @@ from statistics import median
 from typing import Any, Dict, Optional
 
 from ...utils import calculate_fish_unit_value
+from ..hextech_game_balance import steal_cooldown
 
 
 
@@ -262,9 +263,7 @@ class AIItemStrategy:
         expected_casts = 86400 // cooldown
         fishing_cost = expected_casts * zone_cost
         electric_cfg = self.ctx.global_config.get("electric_fish", {})
-        penalty_rate = float(
-            electric_cfg.get("failure_penalty_expected_rate", 0.025)
-        )
+        penalty_rate = max(0, float(electric_cfg.get("failure_penalty_max_rate", .5))) / 2
         electric_buffer = int(
             float(getattr(self.ctx.ai_user, "coins", 0) or 0)
             * penalty_rate
@@ -494,6 +493,8 @@ class AIItemStrategy:
             60,
             int(self.ctx.global_config.get("steal", {}).get("cooldown_seconds", 14400)),
         )
+        card = self.ctx.selected_card() if hasattr(self.ctx, "selected_card") else None
+        cooldown, _ = steal_cooldown(cooldown, card)
         try:
             elapsed = max(0.0, now - self.ctx.ai_user.last_steal_time.timestamp())
         except (AttributeError, TypeError, ValueError, OSError):
@@ -517,14 +518,14 @@ class AIItemStrategy:
             decision_target_id=target_id,
         )
 
-    def use_one_utility_item(self) -> Optional[Dict[str, Any]]:
+    def use_one_utility_item(self, phase="all") -> Optional[Dict[str, Any]]:
         """根据当前资源和 Buff 状态选择一个通用道具，不使用人工时间节流。"""
         coins = int(getattr(self.ctx.ai_user, "coins", 0) or 0)
         reserve = self.coin_reserve()
 
         # 只在金币明显低于储备金时补充，并选择接近缺口的面额。
         bag = self._select_coin_bag(coins, reserve)
-        if bag is not None:
+        if phase in ("all", "funding") and bag is not None:
             return self._use_generic(
                 bag.item_id,
                 category="utility",
@@ -542,7 +543,7 @@ class AIItemStrategy:
             )
         except Exception:
             pass
-        if incoming > 0 or pond_value >= 100000:
+        if phase in ("all", "defense") and pond_value > 0 and (incoming > 0 or pond_value >= 100000):
             effect = "STEAL_PROTECTION_BUFF"
             if not self._has_active_buff(effect):
                 max_rarity = 3
@@ -570,7 +571,8 @@ class AIItemStrategy:
         # 稀有鱼配额未耗尽时，使用低级幸运药水；高级圣水只在低级库存不足时使用。
         rare_remaining = self._rare_fish_remaining()
         if (
-            rare_remaining >= self.RARE_FISH_MIN_REMAINING_QUOTA
+            phase in ("all", "buff")
+            and rare_remaining >= self.RARE_FISH_MIN_REMAINING_QUOTA
             and not self._has_active_buff("RARE_FISH_BOOST")
         ):
             options = sorted(
@@ -602,7 +604,7 @@ class AIItemStrategy:
         # 冷却已结束时，让正常钓鱼流程处理，避免把声呐当成固定频率的额外钓鱼券。
         cooldown = float(self._fishing_cooldown())
         cooldown_remaining = self._fishing_cooldown_remaining()
-        if cooldown_remaining > 0 and not self._has_active_buff("RARE_FISH_BOOST"):
+        if phase in ("all", "instant") and cooldown_remaining > 0 and not self._has_active_buff("RARE_FISH_BOOST"):
             sonar = self._find_by_effect("RESET_FISHING_COOLDOWN")
             estimated_net_value = self._estimated_fishing_net_value()
             if (

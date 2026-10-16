@@ -47,8 +47,11 @@ class PaidGachaAction(AIAction):
             return
 
         ctx.refresh_ai_user()
+        if not ctx.refresh_ok:
+            return
         ai_user = ctx.ai_user
-        reserve = ctx.item_strategy.coin_reserve()
+        repair, refinement = ctx.equipment_strategy.maintenance_costs()
+        reserve = ctx.item_strategy.coin_reserve() + repair + refinement
         free_coins = max(0, int(ai_user.coins or 0) - reserve)
         if free_coins <= 0:
             self._record_skip(ctx, "below_operating_reserve", {"reserve": reserve})
@@ -65,107 +68,30 @@ class PaidGachaAction(AIAction):
             self._record_skip(ctx, "no_coin_pool")
             return
 
-        single_budget = free_coins * self.spending_ratio
-        ten_budget = free_coins * self.spending_ratio * self.ten_pull_multiplier
-        ten_budget = min(ten_budget, free_coins * 0.25)
-
-        scored = [(pool, ctx.gacha_strategy.score_pool(pool)) for pool in candidates]
-        scored.sort(
-            key=lambda pair: (
-                pair[1].get("priority", 0),
-                pair[1].get("highest_upgrade_rarity", 0),
-                pair[1].get("score", 0),
-            ),
-            reverse=True,
-        )
         selected = None
-        num_draws = 1
-        is_ten = False
         selected_reason = None
-
-        # 直接提升当前最高装备的卡池优先级最高，即使只能承担单抽也执行。
-        # 这里使用自由金币全额作为一次高阶升级预算，但仍不允许突破运营储备。
-        direct_upgrades = [
-            pair
-            for pair in scored
-            if pair[1].get("direct_upgrade")
-            and int(getattr(pair[0], "cost_coins", 0) or 0) <= free_coins
-        ]
-        direct_upgrades.sort(
-            key=lambda pair: (
-                pair[1].get("highest_upgrade_rarity", 0),
-                pair[1].get("upgrade_probability", 0),
-                -int(pair[1].get("draws_to_pity") or 999),
-                pair[1].get("score", 0),
-            ),
-            reverse=True,
-        )
-        if direct_upgrades:
-            selected, info = direct_upgrades[0]
-            num_draws = 1
-            is_ten = False
-            selected_reason = info.get("decision_reason", "direct_equipment_upgrade")
-
-        # 接近保底时只抽到保底所需次数；否则优先十连，但只使用自由金币。
-        if selected is None:
-            pity_candidates = []
-            for pool, info in scored:
-                cost = int(getattr(pool, "cost_coins", 0) or 0)
-                draws_to_pity = info.get("draws_to_pity")
-                if (
-                    info.get("score", 0) > 0
-                    and draws_to_pity is not None
-                    and 0 < draws_to_pity <= 10
-                    and cost * int(draws_to_pity) <= ten_budget
-                ):
-                    pity_candidates.append((pool, info))
-            pity_candidates.sort(
-                key=lambda pair: (
-                    pair[1].get("max_rarity", 0),
-                    pair[1].get("priority", 0),
-                    -int(pair[1].get("draws_to_pity") or 999),
-                    pair[1].get("score", 0),
-                ),
-                reverse=True,
-            )
-            if pity_candidates:
-                pool, info = pity_candidates[0]
+        num_draws, is_ten = 1, False
+        scored = sorted(
+            [(pool, ctx.gacha_strategy.score_pool(pool)) for pool in candidates],
+            key=lambda pair: pair[1].get("score", 0), reverse=True)
+        # Until operating flows are fully attributed, use only the conservative
+        # development allowance, not an inferred profit reinvestment allowance.
+        for pool, candidate in scored:
+            cost = int(pool.cost_coins or 0)
+            if (candidate.get("net_value", 0) > 0
+                    and (candidate.get("direct_upgrade") or candidate.get("item_deficit_probability", 0) > 0
+                         or candidate.get("bait_deficit_probability", 0) > 0)
+                    and cost <= free_coins * self.spending_ratio):
                 selected = pool
-                num_draws = int(info["draws_to_pity"])
-                is_ten = num_draws == 10
-                selected_reason = "pity_near_threshold"
-
-        if selected is None and self.ten_pull_enabled:
-            ten_candidates = [
-                (pool, info)
-                for pool, info in scored
-                if info.get("score", 0) > 0
-                and int(getattr(pool, "cost_coins", 0) or 0) * 10 <= ten_budget
-            ]
-            if ten_candidates:
-                pool, info = ten_candidates[0]
-                selected, num_draws, is_ten = pool, 10, True
-                selected_reason = info.get("decision_reason", "ten_pull_positive_value")
-
+                selected_reason = "budgeted_inventory_need"
+                break
         if selected is None:
-            for pool, info in scored:
-                cost = int(getattr(pool, "cost_coins", 0) or 0)
-                if cost <= single_budget and info["score"] > 0:
-                    selected = pool
-                    selected_reason = info.get("decision_reason", "single_positive_value")
-                    break
-
-        if selected is None:
-            self._record_skip(
-                ctx,
-                "no_pool_with_positive_expected_value",
-                {"reserve": reserve, "free_coins": free_coins},
-            )
+            self._record_skip(ctx, "no_budgeted_positive_inventory_need", {"reserve": reserve, "free_coins": free_coins})
             return
-
-        cost = int(getattr(selected, "cost_coins", 0) or 0) * num_draws
-        if cost > free_coins:
-            self._record_skip(ctx, "selected_pool_exceeds_free_coins")
+        cost = int(selected.cost_coins)
+        reservation = ctx.reserve_spending("paid_gacha", cost)
+        if reservation is None:
+            self._record_skip(ctx, "rolling_budget_exhausted")
             return
 
         info = ctx.gacha_strategy.score_pool(selected)
@@ -178,6 +104,7 @@ class PaidGachaAction(AIAction):
                 "is_ten": is_ten,
                 "reserve": reserve,
                 "free_coins": free_coins,
+                "budget_reservation_id": reservation,
                 **info,
             },
             predicted_prob=1.0,
@@ -190,6 +117,7 @@ class PaidGachaAction(AIAction):
             coins_before=int(ai_user.coins),
             gacha_pool_id=int(selected.gacha_pool_id),
         )
+        ctx.state.set("last_paid_gacha_ts", now)
         result = ctx.gacha_service.perform_draw(
             ctx.ai_user_id, selected.gacha_pool_id, num_draws
         )
@@ -207,6 +135,7 @@ class PaidGachaAction(AIAction):
             )
             return
 
+        ctx.budget_repo.complete(reservation)
         ctx.state.set("last_paid_gacha_ts", now)
         realized = sum(
             parse_int_safe(reward.get("quantity", 0))
