@@ -115,6 +115,7 @@ class DeepSeaService:
         })
         state.update({
             "user_id": str(user_id),
+            "movement_version": 2,
             "entry_fee": zone_config["fee"],
             "started_at": get_now().isoformat(timespec="seconds"),
             "version": 0,
@@ -172,12 +173,21 @@ class DeepSeaService:
         for direction in self.DIRECTIONS:
             info = previews.get(direction)
             if not info:
+                if int(state.get("movement_version", 1)) >= 2:
+                    pieces.append("{}：已到地图边界".format(direction))
+                continue
+            if not info.get("available", True):
+                pieces.append("{}：该方向已全部探索".format(direction))
                 continue
             label = "已探索" if info["already_visited"] else info["name"]
             if info.get("requires_confirmation") and not info["already_visited"]:
                 label += "⚠️"
+            if info.get("skipped"):
+                label += "（跳过{}个已探索地点）".format(info["skipped"])
             pieces.append("{}（{}点氧气）：{}".format(direction, info["oxygen_cost"], label))
         text = "可选方向：\n" + "\n".join(pieces)
+        if previews and not any(info.get("available", True) for info in previews.values()):
+            text += "\n\n🧭 上下左右均无可直达的新地点，可发送 /回头 结算本次探险。"
         sonar = self._sonar_preview(state)
         if sonar:
             text += "\n\n声呐揭示：\n" + "\n".join(
@@ -248,7 +258,7 @@ class DeepSeaService:
     def _public_state(state: Dict[str, Any]) -> Dict[str, Any]:
         """Return a public snapshot without undiscovered map cells or seeds."""
         keys = (
-            "session_id", "user_id", "rules_version", "zone", "entry_fee", "position",
+            "session_id", "user_id", "rules_version", "movement_version", "zone", "entry_fee", "position",
             "oxygen", "actions", "max_actions", "base_coins", "cargo", "status", "version",
             "pending_target", "pending_settlement", "started_at", "entry_fee_refund",
             "buffs", "sonar_revealed",
@@ -271,6 +281,9 @@ class DeepSeaService:
     def _step_summary(result: Dict[str, Any]) -> str:
         rewards = result.get("rewards") or {}
         detail = rewards.get("message") or "移动完成。"
+        if result.get("skipped"):
+            detail = "已跳过{}个已探索地点，直达{}。\n{}".format(
+                result["skipped"], result["event"]["name"], detail)
         return "{}\n本步基础打捞 +{}金币。".format(
             detail, int(rewards.get("base_coins", 0)))
 
@@ -344,7 +357,7 @@ class DeepSeaService:
     def get_lobby(self, user_id: Optional[str] = None) -> str:
         ratio = self._rule_config()["base_reward_ratio"]
         lines = [
-            "🌊【深海探险】亲自选择方向，每次移动一格；每个新地点只探索和领取一次。",
+            "🌊【深海探险】亲自选择方向，沿直线跳过已探索地点；每个新地点只探索和领取一次。新规则在新开局生效。",
             "浅海区：{}金币；深海区：{}金币；深渊区：{}金币。".format(
                 self._zone_config("浅海区")["fee"], self._zone_config("深海区")["fee"],
                 self._zone_config("深渊区")["fee"]),
@@ -546,6 +559,8 @@ class DeepSeaService:
                         "requires_confirmation": True,
                     }
                 if not result["success"] and not result.get("auto_return"):
+                    if next_state.get("pending_target") != state.get("pending_target"):
+                        state = tx.save(next_state)
                     body = result.get("message", "本次移动未执行。")
                     alert = self._oxygen_alert(state)
                     cost = rules.preview(state).get(direction, {}).get("oxygen_cost")
@@ -565,6 +580,8 @@ class DeepSeaService:
                         (result.get("rewards") or {}).get("rescue_loss") or {}
                     )
                     kind = "rescued"
+                elif result.get("auto_complete"):
+                    kind = "completed"
                 elif result.get("auto_return") or next_state.get("status") == "returned":
                     kind = "returned"
                 else:
@@ -574,7 +591,7 @@ class DeepSeaService:
                     body = self._step_summary(result)
                     alert = self._oxygen_alert(next_state)
                     if not result.get("auto_rescue"):
-                        cost = rules.preview(state).get(direction, {}).get("oxygen_cost")
+                        cost = result.get("oxygen_cost", 0)
                         body += "\n氧气剩余{}（本步-{}）".format(
                             int(next_state.get("oxygen", 0)), int(cost or 0))
                     settlement_message = outcome["message"]
@@ -587,7 +604,7 @@ class DeepSeaService:
                 saved = tx.save(next_state)
                 body = self._step_summary(result)
                 alert = self._oxygen_alert(saved)
-                cost = rules.preview(state).get(direction, {}).get("oxygen_cost")
+                cost = result.get("oxygen_cost", 0)
                 return {
                     "success": True,
                     "message": alert + body + "\n\n" + self._status_message(saved, cost),

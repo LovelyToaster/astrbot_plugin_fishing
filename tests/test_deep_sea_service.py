@@ -457,37 +457,70 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.assertIn("55000金币，6轮", lobby)
         self.assertIn("100000金币，8轮", lobby)
 
-    def test_v3_start_is_manual_and_persists_one_cell_per_direction(self):
+    def test_v3_start_is_manual_and_skips_old_cells_in_one_action(self):
         started = self.v3_service.start_adventure("u1", "浅海")
         self.assertTrue(started["success"], started)
-        self.assertEqual(started["adventure"]["rules_version"], 3)
+        self.assertEqual(started["adventure"]["movement_version"], 2)
         self.assertNotIn("cells", started["adventure"])
-        self.assertIn("左游", started["message"])
         self.assertFalse(self.v3_service.explore("u1")["success"])
         self.assertFalse(self.v3_service.choose("u1", "1")["success"])
-
-        moved = self.v3_service.move("u1", "右游")
+        first = self.v3_service.move("u1", "右游")
+        self.assertTrue(first["success"], first)
+        moved = self.v3_service.move("u1", "左游")
         self.assertTrue(moved["success"], moved)
         with self.repo.transaction("u1") as tx:
-            first = tx.get_active()
-        self.assertEqual(first["position"], [0, 3])
-        self.assertEqual(first["oxygen"], 94)
-        self.assertEqual(first["actions"], 1)
-        self.assertEqual(first["base_coins"], 2000)
+            state = tx.get_active()
+        self.assertEqual(state["position"], [0, 1])
+        self.assertEqual(state["oxygen"], 87)
+        self.assertEqual(state["actions"], 2)
+        self.assertEqual(state["base_coins"], 4000)
+        self.assertIn("已跳过1个已探索地点，直达", moved["message"])
+        self.assertIn("本步-7", moved["message"])
 
-        self.assertTrue(self.v3_service.move("u1", "左游")["success"])
+    def test_straight_preview_names_and_explored_direction_failure_panel(self):
+        self.v3_service.start_adventure("u1", "浅海")
         with self.repo.transaction("u1") as tx:
-            returned_to_start = tx.get_active()
-        cash_before_repeat = returned_to_start["cargo"]["coins"]
-        premium_before_repeat = returned_to_start["cargo"]["premium"]
-        repeated = self.v3_service.move("u1", "右游")
-        self.assertTrue(repeated["success"], repeated)
+            state = tx.get_active()
+            state["visited"] += ["1,2"]
+            state["cells"]["2,2"].update(name="宝箱", requires_confirmation=False)
+            state = tx.save(state)
+        panel = self.v3_service._status_message(state)
+        self.assertIn("下潜（15点氧气）：宝箱（跳过1个已探索地点）", panel)
+        self.assertNotIn("未探索", panel)
         with self.repo.transaction("u1") as tx:
-            after_repeat = tx.get_active()
-        self.assertEqual(after_repeat["base_coins"], 2000)
-        self.assertEqual(after_repeat["cargo"]["coins"], cash_before_repeat)
-        self.assertEqual(after_repeat["cargo"]["premium"], premium_before_repeat)
-        self.assertEqual(after_repeat["oxygen"], 82)
+            state = tx.get_active()
+            state["visited"] += ["0,0", "0,1", "0,3", "0,4", "2,2", "3,2", "4,2"]
+            state = tx.save(state)
+        rejected = self.v3_service.move("u1", "下潜")
+        self.assertFalse(rejected["success"])
+        self.assertIn("下潜：该方向已全部探索", rejected["message"])
+        self.assertIn("上下左右均无可直达", rejected["message"])
+        with self.repo.transaction("u1") as tx:
+            self.assertEqual(tx.get_active(), state)
+
+    def test_cancel_confirmation_on_blocked_direction_is_persisted(self):
+        self.v3_service.start_adventure("u1", "浅海")
+        with self.repo.transaction("u1") as tx:
+            state = tx.get_active()
+            state["cells"]["1,2"]["requires_confirmation"] = True
+            tx.save(state)
+        self.assertTrue(self.v3_service.move("u1", "下潜")["requires_confirmation"])
+        self.assertFalse(self.v3_service.move("u1", "上浮")["success"])
+        with self.repo.transaction("u1") as tx:
+            self.assertIsNone(tx.get_active()["pending_target"])
+        self.assertTrue(self.v3_service.move("u1", "下潜")["requires_confirmation"])
+
+    def test_last_site_settlement_is_completed_and_paid_once(self):
+        self.v3_service.start_adventure("u1", "浅海")
+        with self.repo.transaction("u1") as tx:
+            state = tx.get_active()
+            state["visited"] = [key for key in state["cells"] if key != "1,2"]
+            state["cells"]["1,2"].update(family="fish", name="鱼群", requires_confirmation=False)
+            tx.save(state)
+        result = self.v3_service.move("u1", "下潜")
+        self.assertTrue(result["success"], result)
+        self.assertIn("🏆 探险结束", result["message"])
+        self.assertFalse(self.v3_service.move("u1", "下潜")["success"])
 
     def test_v3_five_new_sites_cover_fee_and_sixth_site_is_profitable(self):
         self.v3_service.config["deep_sea_entry_fee_shallow"] = 10003
@@ -509,7 +542,6 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.assertEqual(len(set(five_sites["visited"]) - {"0,2"}), 5)
         self.assertEqual(five_sites["base_coins"], 10003)
 
-        self.assertTrue(self.v3_service.move("u1", "下潜")["success"])
         sixth = self.v3_service.move("u1", "下潜")
         self.assertTrue(sixth["success"], sixth)
         with self.repo.transaction("u1") as tx:
@@ -748,6 +780,7 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.v3_service.start_adventure("u1", "浅海")
         with self.repo.transaction("u1") as tx:
             state = tx.get_active()
+            state.pop("movement_version", None)  # Persisted old session keeps old movement.
             state["oxygen"] = 6
             state["actions"] = 2
             state["visited"].append("0,3")

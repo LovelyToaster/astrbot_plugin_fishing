@@ -231,5 +231,104 @@ class DeepSeaMapTests(unittest.TestCase):
         self.assertEqual(result["base_coins"], 6000)
 
 
+class StraightMovementTests(unittest.TestCase):
+    def state(self):
+        state = rules.create_map("浅海", "straight", seed=31)
+        state["movement_version"] = 2
+        # Neutralize all event side effects to measure movement alone.
+        for cell in state["cells"].values():
+            cell.update(event_key="fish_school", name="鱼群", family="fish",
+                        dangerous=False, requires_confirmation=False)
+        return state
+
+    def test_skip_multiple_old_cells_without_triggering_supply(self):
+        state = self.state()
+        state["visited"] += ["1,2", "2,2"]
+        state["base_coins"] = 4000
+        state["cells"]["1,2"].update(family="supply", name="补给站")
+        original = copy.deepcopy(state)
+        info = rules.preview(state)["下潜"]
+        self.assertEqual(info["position"], [3, 2])
+        self.assertEqual(info["oxygen_cost"], 16)
+        self.assertEqual(info["name"], "鱼群")
+        result = rules.move(state, "下潜")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["state"]["position"], info["position"])
+        self.assertEqual(result["state"]["oxygen"], 84)
+        self.assertEqual(result["state"]["actions"], 1)
+        self.assertEqual(result["rewards"]["base_coins"], 2000)
+        self.assertEqual(result["state"]["supply_count"], 0)
+        self.assertEqual(state, original)
+        self.assertEqual(rules.preview(copy.deepcopy(state)), rules.preview(state))
+
+    def test_transit_fee_caps_at_three_and_respects_direction_cost(self):
+        state = self.state()
+        state["visited"] += ["1,2", "2,2", "3,2"]
+        state["config"]["oxygen_cost_down"] = 20
+        result = rules.move(state, "下潜")
+        self.assertEqual(result["oxygen_cost"], 23)
+        self.assertEqual(result["state"]["position"], [4, 2])
+        state["position"] = [4, 2]
+        state["visited"] = ["4,2", "3,2", "2,2", "1,2"]
+        self.assertEqual(rules.preview(state)["上浮"]["oxygen_cost"], 11)
+
+    def test_first_new_cell_stops_scan_and_never_turns(self):
+        state = self.state()
+        state["visited"] += ["1,2"]
+        self.assertEqual(rules.preview(state)["下潜"]["position"], [2, 2])
+        state["visited"] += ["2,2", "3,2", "4,2"]
+        result = rules.move(state, "下潜")
+        self.assertFalse(result["success"])
+        self.assertIn("均已探索", result["message"])
+        self.assertEqual(result["state"], state)
+        self.assertFalse(rules.move(state, "上浮")["success"])
+
+    def test_insufficient_oxygen_checks_whole_route(self):
+        state = self.state()
+        state["visited"] += ["1,2"]
+        state["oxygen"] = 14
+        result = rules.move(state, "下潜")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["state"], state)
+        state["oxygen"] = 15
+        result = rules.move(state, "下潜")
+        self.assertTrue(result["auto_rescue"])
+        self.assertEqual(result["oxygen_cost"], 15)
+
+    def test_high_risk_confirmation_binds_destination_and_cost(self):
+        state = self.state()
+        state["visited"] += ["1,2"]
+        state["cells"]["2,2"].update(requires_confirmation=True)
+        first = rules.move(state, "下潜")
+        self.assertTrue(first["requires_confirmation"])
+        self.assertIn("共需15点氧气", first["message"])
+        self.assertEqual(first["state"]["oxygen"], 100)
+        changed = copy.deepcopy(first["state"])
+        changed["config"]["oxygen_cost_down"] = 16
+        retry = rules.move(changed, "下潜", confirmed=True)
+        self.assertTrue(retry["requires_confirmation"])
+        accepted = rules.move(first["state"], "下潜", confirmed=True)
+        self.assertTrue(accepted["success"])
+        self.assertEqual(accepted["state"]["oxygen"], 85)
+        cancelled = rules.move(first["state"], "上浮")
+        self.assertIsNone(cancelled["state"]["pending_target"])
+
+    def test_last_new_cell_completes_without_extra_event(self):
+        state = self.state()
+        state["visited"] = [key for key in state["cells"] if key != "1,2"]
+        result = rules.move(state, "下潜")
+        self.assertTrue(result["auto_complete"])
+        self.assertEqual(result["state"]["status"], "completed")
+
+    def test_old_session_still_moves_one_cell_and_pays_full_cost(self):
+        state = self.state()
+        state.pop("movement_version")
+        state["visited"] += ["1,2"]
+        result = rules.move(state, "下潜")
+        self.assertEqual(result["state"]["position"], [1, 2])
+        self.assertEqual(result["state"]["oxygen"], 86)
+        self.assertEqual(result["rewards"]["base_coins"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

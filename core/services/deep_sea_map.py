@@ -151,7 +151,8 @@ def create_map(zone: str, session_id: str, seed: Optional[int] = None,
         "status": "active",
         "config": {"entry_fee": fee, "base_reward_ratio": 0.20,
                    "oxygen_cost_horizontal": 6, "oxygen_cost_down": 14,
-                   "oxygen_cost_up": 8, "oxygen_supply_amount": 20},
+                   "oxygen_cost_up": 8, "oxygen_supply_amount": 20,
+                   "oxygen_cost_transit": 1, "oxygen_transit_cap": 3},
     }
 
 
@@ -163,7 +164,7 @@ def _direction_cost(state: Mapping[str, Any], direction: str) -> int:
 
 
 def preview(state: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Return adjacent node summaries, without revealing any other cells."""
+    """Preview exact destinations, skipping visited cells for new sessions."""
     row, col = map(int, state["position"])
     cells = state["cells"]
     visited = set(state.get("visited", []))
@@ -172,11 +173,22 @@ def preview(state: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         nr, nc = row + dr, col + dc
         if not (0 <= nr < MAP_SIZE and 0 <= nc < MAP_SIZE):
             continue
+        skipped = 0
+        if int(state.get("movement_version", 1)) >= 2:
+            while 0 <= nr < MAP_SIZE and 0 <= nc < MAP_SIZE and _key(nr, nc) in visited:
+                skipped += 1
+                nr, nc = nr + dr, nc + dc
+            if not (0 <= nr < MAP_SIZE and 0 <= nc < MAP_SIZE):
+                result[direction] = {"available": False, "reason": "explored"}
+                continue
         key = _key(nr, nc)
         cell = cells[key]
         result[direction] = {
             "position": [nr, nc], "name": cell["name"],
-            "event_key": cell["event_key"], "oxygen_cost": _direction_cost(state, direction),
+            "event_key": cell["event_key"], "oxygen_cost": _direction_cost(state, direction) + min(
+                skipped * max(0, int(state.get("config", {}).get("oxygen_cost_transit", 1))),
+                max(0, int(state.get("config", {}).get("oxygen_transit_cap", 3)))),
+            "skipped": skipped, "available": True,
             "already_visited": key in visited,
             "dangerous": bool(cell["dangerous"]),
             "requires_confirmation": bool(cell.get("requires_confirmation")),
@@ -445,27 +457,40 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
         new_state.setdefault("config", {}).update(config)
     if direction not in DELTAS or new_state.get("status") != "active":
         return {"success": False, "state": new_state, "message": "方向无效或本局已结束。", "event": None, "rewards": {}}
+    pending = new_state.get("pending_target")
+    if pending and pending.get("direction") != direction:
+        new_state["pending_target"] = None
     info = preview(new_state).get(direction)
     if info is None:
         return {"success": False, "state": new_state, "message": "该方向已到地图边界。", "event": None, "rewards": {}}
+    if not info.get("available", True):
+        return {"success": False, "state": new_state,
+                "message": "该方向直到地图边界均已探索。本次未移动，不消耗氧气和行动次数。",
+                "event": None, "rewards": {}}
     target_key = _key(*info["position"])
     if new_state["actions"] >= int(new_state.get("max_actions", MAX_MOVES)):
         new_state["status"] = "returned"
         return {"success": False, "state": new_state, "message": "已达到本局移动上限，自动返航。", "event": None, "rewards": {}, "auto_return": True}
-    cost = _direction_cost(new_state, direction)
+    cost = info["oxygen_cost"]
     if int(new_state["oxygen"]) < cost:
         new_state["pending_target"] = None
         low = "🚨 氧气不足！剩余{}，该方向需要{}氧气，请寻找补给或 /回头结算。\n".format(new_state["oxygen"], cost) if int(new_state["oxygen"]) < 20 else ""
         return {"success": False, "state": new_state, "message": low + "氧气不足以移动{}。".format(direction), "event": None, "rewards": {}}
+    binding = {"direction": direction, "position": info["position"],
+               "origin": list(state["position"]), "oxygen_cost": cost,
+               "skipped": info.get("skipped", 0)}
+    if int(state.get("movement_version", 1)) >= 2:
+        confirmed = confirmed and state.get("pending_target") == binding
     if info["requires_confirmation"] and target_key not in set(new_state.get("visited", [])) and not confirmed:
-        new_state["pending_target"] = {"direction": direction, "position": info["position"]}
+        new_state["pending_target"] = binding
         alert = "🚨 氧气不足！剩余{}，请寻找补给或 /回头结算。\n".format(new_state["oxygen"]) if int(new_state["oxygen"]) < 20 else ""
+        route_hint = ""
+        if info.get("skipped"):
+            route_hint = "跳过{}个已探索地点，直达{}，共需{}点氧气。\n".format(
+                info["skipped"], info["name"], cost)
         return {"success": False, "state": new_state,
-                "message": alert + "⚠️ 前方{}，确认前进会挑战高风险地点；再次发送{}确认，确认不额外耗氧或行动。".format(info["name"], direction),
+                "message": alert + route_hint + "⚠️ 前方{}，确认前进会挑战高风险地点；再次发送{}确认，确认不额外耗氧或行动。".format(info["name"], direction),
                 "event": None, "rewards": {}, "requires_confirmation": True}
-    old_pending = new_state.get("pending_target")
-    if old_pending and old_pending.get("direction") != direction:
-        new_state["pending_target"] = None
     new_state["oxygen"] -= cost
     new_state["actions"] += 1
     new_state["position"] = list(info["position"])
@@ -503,6 +528,9 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
         rescued = rescue(new_state)
         new_state = rescued["state"]
         rescue_loss = rescued["actual_loss"]
+    elif (int(new_state.get("movement_version", 1)) >= 2
+          and len(set(new_state["visited"])) == len(new_state["cells"])):
+        new_state["status"] = "completed"
     elif new_state["actions"] >= int(new_state["max_actions"]):
         new_state["status"] = "returned"
     warning = "🚨 氧气不足！剩余{}，请寻找补给或 /回头结算。\n".format(new_state["oxygen"]) if 0 < int(new_state["oxygen"]) < 20 else ""
@@ -510,6 +538,8 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
     rewards["rescue_loss"] = rescue_loss
     return {"success": True, "state": new_state, "message": message,
             "event": event, "rewards": rewards, "auto_rescue": auto_rescue,
+            "oxygen_cost": cost, "skipped": info.get("skipped", 0),
+            "auto_complete": new_state["status"] == "completed",
             "rescue_loss": rescue_loss,
             "auto_return": new_state["status"] == "returned"}
 
