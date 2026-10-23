@@ -1,6 +1,7 @@
 """Daily offer generation, persistence, and presentation for Hextech cards."""
 
 import random
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from math import isfinite
@@ -254,9 +255,34 @@ class HextechService:
             return None
         return self.repository.get_daily_state(str(actor_id), self.get_game_day(now))
 
-    def reset_all_users(self) -> Dict[str, int]:
-        """Administrative reset; permission is checked against the real sender."""
-        return self.repository.reset_all_users()
+    def get_reset_balance(self, actor_id):
+        return self.repository.get_reset_balance(str(actor_id))
+
+    def grant_reset_credits(self, operator_id, target, amount, batch_id=None):
+        return self.repository.grant_reset_credits(
+            str(operator_id), str(target), amount, batch_id or uuid.uuid4().hex,
+            self._timestamp())
+
+    def reset_for_user(self, actor_id, now=None):
+        actor_id = str(actor_id)
+        if self.get_reset_balance(actor_id) < 1:
+            return None, "no_credits"
+        game_day = self.get_game_day(now)
+        expected = self.repository.get_latest_daily_state(actor_id, game_day)
+        offers = self._make_offers(actor_id, game_day)
+        return self.repository.consume_reset_and_replace_today(
+            actor_id, game_day, offers, self._now(now).isoformat(timespec="microseconds"),
+            expected, uuid.uuid4().hex,
+            self._visible_effect_counts(offers) if self.history_enabled else {},
+            self.config["history_window_days"])
+
+    def get_selected_card_in_transaction(self, actor_id, conn):
+        """Read the current card using the adventure's existing write transaction."""
+        state = self.repository.get_latest_daily_state_in_transaction(
+            str(actor_id), self.get_game_day(), conn)
+        if state is None or state["selected_index"] is None:
+            return None
+        return effective_card(state["offers"][state["selected_index"]])
 
     def reroll(self, actor_id: str, now: Optional[datetime] = None) -> Tuple[Optional[Dict[str, Any]], str]:
         state, created = self.ensure_daily_state(actor_id, now)
@@ -322,6 +348,8 @@ class HextechService:
 
     def render_offers(self, state: Dict[str, Any], actor_id: str) -> str:
         lines = ["🎴 今日海克斯候选"]
+        lines.append("可用重置次数：{}（/海克斯 重置 消耗1次，重新选卡）".format(
+            self.get_reset_balance(actor_id)))
         lines.append("每张卡独立抽取品质：白银50%、黄金35%、棱彩15%。")
         if state["selected_index"] is not None:
             selected = state["selected_index"]
@@ -329,7 +357,7 @@ class HextechService:
             lines.append(self.render_card(state["offers"][selected], actor_id, selected + 1))
             return "\n".join(lines)
 
-        lines.append(f"免费刷新：{state['reroll_count']}/2 次；选择后今日不可更改。")
+        lines.append(f"免费刷新：{state['reroll_count']}/2 次；选择后可消耗重置次数重新选卡。")
         lines.extend(
             self.render_card(card, actor_id, index, reveal_gifts=False)
             for index, card in enumerate(state["offers"], start=1)

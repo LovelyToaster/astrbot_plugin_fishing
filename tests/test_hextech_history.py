@@ -189,16 +189,24 @@ class HextechHistoryTests(unittest.TestCase):
             {row["effect_id"]: row["shown_count"] for row in rows}, dict(expected)
         )
 
-    def test_reset_clears_exposure_history(self):
+    def test_personal_reset_preserves_exposure_history(self):
+        conn = self.repo._get_connection()
+        with conn:
+            importlib.import_module("core.database.migrations.069_add_hextech_reset_credits").up(conn.cursor())
+            conn.execute("CREATE TABLE users(user_id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO users VALUES ('reset-player')")
         offer = card_with_effects("C01")
         self.repo.create_daily_state(
             "reset-player", "2026-10-09", "silver", [offer] * 3, "now",
-            shown_effect_counts={"C01": 3},
-        )
-        self.repo.reset_all_users()
-        self.assertEqual(
-            self.repo.get_offer_history_weights("reset-player", "2026-10-09"), {}
-        )
+            shown_effect_counts={"C01": 3})
+        before = self.repo.get_offer_history_weights("reset-player", "2026-10-09")
+        self.repo.grant_reset_credits("admin", "reset-player", 1, "grant", "now")
+        expected = self.repo.get_latest_daily_state("reset-player", "2026-10-09")
+        result = self.repo.consume_reset_and_replace_today("reset-player", "2026-10-09",
+            [offer] * 3, "later", expected, "consume", {"C01": 3})
+        self.assertEqual(result[1], "reset")
+        self.assertEqual(self.repo.get_offer_history_weights("reset-player", "2026-10-09"), before)
+        self.assertEqual(conn.execute("SELECT shown_count FROM hextech_offer_history WHERE actor_id='reset-player'").fetchone()[0], 6)
 
     def test_zero_history_window_disables_history_without_changing_card_count(self):
         now = datetime(2026, 10, 9, 12, tzinfo=timezone(timedelta(hours=8)))

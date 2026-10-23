@@ -84,9 +84,13 @@ def _choose(state, strategy, rng):
     return rng.choice(list(options))
 
 
-def play(zone, strategy, seed, catalogs):
+def play(zone, strategy, seed, catalogs, hextech_snapshot=None):
     rng = random.Random(seed ^ 0x5DEECE66D)
     state = rules.create_map(zone, "sim-{}".format(seed), seed=seed)
+    if hextech_snapshot is not None:
+        state["hextech_snapshot"] = dict(hextech_snapshot)
+        state["hextech_runtime"] = {"oxygen_used": False, "premium_granted": 0}
+        state["oxygen"] = hextech_snapshot["oxygen_max"]
     if strategy == "early_return":
         target = rng.randint(1, 4)
     else:
@@ -130,6 +134,7 @@ def play(zone, strategy, seed, catalogs):
             "oxygen_left": state["oxygen"], "net_coins": settled["net_coins"],
             "base_coins": settled["base_coins"], "extra_coins": state["cargo"]["coins"],
             "fish": fish_count, "premium": state["cargo"]["premium"],
+            "hextech_premium": state.get("hextech_runtime", {}).get("premium_granted", 0),
             "fish_rarity_sum": fish_rarity_sum, "items": item_count, "baits": bait_count,
             "sonar_cells": len(state.get("sonar_revealed", [])),
             "shield_grants": shield_grants, "sonar_awards": sonar_awards,

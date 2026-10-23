@@ -107,6 +107,7 @@ class HextechV4Tests(unittest.TestCase):
             connection = sqlite3.connect(path)
             with connection:
                 migration.up(connection.cursor())
+                importlib.import_module("core.database.migrations.069_add_hextech_reset_credits").up(connection.cursor())
             connection.close()
             repo = SqliteHextechRepository(path)
             now = datetime(2026, 10, 1, 12, tzinfo=timezone(timedelta(hours=8)))

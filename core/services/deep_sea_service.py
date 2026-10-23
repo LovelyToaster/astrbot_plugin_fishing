@@ -15,6 +15,7 @@ from ..repositories.sqlite_deep_sea_repo import (
     SqliteDeepSeaRepository,
 )
 from ..utils import get_now, get_today
+from .deep_sea_hextech import build_deep_sea_snapshot
 from . import deep_sea_map as rules
 from .deep_sea_events import ITEM_EFFECT_WHITELIST
 from .deep_sea_legacy_service import DeepSeaLegacyService
@@ -45,8 +46,10 @@ class DeepSeaService:
         buff_repo: Any,
         config: Dict[str, Any],
         adventure_repo: Any = None,
+        hextech_service: Any = None,
     ):
         # Retain the old constructor contract for existing plugin wiring.
+        self.hextech_service = hextech_service
         self.user_repo = user_repo
         self.inventory_repo = inventory_repo
         self.item_template_repo = item_template_repo
@@ -222,7 +225,8 @@ class DeepSeaService:
             ).format(status_name)
         counts = self._cargo_counts(state)
         row, col = map(int, state.get("position", [0, 2]))
-        oxygen_label = "氧气：{}".format(int(state.get("oxygen", 0)))
+        oxygen_label = "氧气：{}/{}".format(int(state.get("oxygen", 0)),
+            state.get("hextech_snapshot", {}).get("oxygen_max", 100))
         if oxygen_cost is not None:
             oxygen_label += "（本步-{}）".format(int(oxygen_cost))
         lines = [
@@ -234,6 +238,9 @@ class DeepSeaService:
             self._projected_net(state), int(state.get("base_coins", 0)),
             counts["fish"], counts["baits"], counts["items"], counts["premium"],
         )
+        hint = self._hextech_hint(state)
+        if hint:
+            text += "\n\n" + hint
         text += "\n\n" + self._preview_line(state)
         if int(state.get("rules_version", 0)) == 3:
             ratio = (state.get("config") or {}).get("base_reward_ratio", 0.2)
@@ -255,13 +262,35 @@ class DeepSeaService:
         return labels.get(str(key), str(key))
 
     @staticmethod
+    def _hextech_hint(state):
+        snapshot = state.get("hextech_snapshot", {})
+        if not snapshot.get("sources"):
+            return ""
+        runtime = state.get("hextech_runtime", {})
+        lines = ["本局海克斯：" + "、".join(snapshot["sources"])]
+        if snapshot.get("coin_bonus"):
+            lines.append("额外金币加成：+{:.0%}".format(snapshot["coin_bonus"]))
+        if snapshot.get("extra_oxygen"):
+            lines.append("初始氧气与上限：+{}".format(snapshot["extra_oxygen"]))
+        if snapshot.get("rescue_loss_percent", 10) < 10:
+            lines.append("救援损失：额外金币和鱼的{}%".format(snapshot["rescue_loss_percent"]))
+        if snapshot.get("emergency_oxygen"):
+            lines.append("应急补氧：+{}，剩余{}次".format(
+                snapshot["emergency_oxygen"], 0 if runtime.get("oxygen_used") else 1))
+        if snapshot.get("premium_limit"):
+            lines.append("秘藏额外高级货币：{}/{}（新地点触发概率{:.0%}）".format(
+                runtime.get("premium_granted", 0), snapshot["premium_limit"],
+                snapshot["premium_chance"]))
+        return "\n".join(lines)
+
+    @staticmethod
     def _public_state(state: Dict[str, Any]) -> Dict[str, Any]:
         """Return a public snapshot without undiscovered map cells or seeds."""
         keys = (
             "session_id", "user_id", "rules_version", "movement_version", "zone", "entry_fee", "position",
             "oxygen", "actions", "max_actions", "base_coins", "cargo", "status", "version",
             "pending_target", "pending_settlement", "started_at", "entry_fee_refund",
-            "buffs", "sonar_revealed",
+            "buffs", "sonar_revealed", "hextech_snapshot", "hextech_runtime",
         )
         result = {key: state[key] for key in keys if key in state and key != "pending_settlement"}
         pending = state.get("pending_settlement")
@@ -429,6 +458,11 @@ class DeepSeaService:
                 coins = int(self._row_value(user, "coins", 0) or 0)
                 if coins < zone_config["fee"]:
                     return {"success": False, "message": "❌ 金币不足，进入{}需要{}金币。".format(zone, zone_config["fee"])}
+                if self.hextech_service is not None:
+                    card = self.hextech_service.get_selected_card_in_transaction(user_id, tx.conn)
+                    state["hextech_snapshot"] = build_deep_sea_snapshot(card)
+                    state["hextech_runtime"] = {"oxygen_used": False, "premium_granted": 0}
+                    state["oxygen"] = state["hextech_snapshot"]["oxygen_max"]
                 started = tx.start(state, zone_config["fee"], get_today().isoformat(), limit)
         except ValueError as exc:
             errors = {
@@ -447,11 +481,12 @@ class DeepSeaService:
         return {
             "success": True,
             "message": (
-                "{}🌊 {}\n门票：{}金币\n氧气：100\n\n"
+                "{}🌊 {}\n门票：{}金币\n氧气：{}\n{}\n"
                 "基础打捞比例：{:.0%}，{}\n\n"
                 "{}\n\n发送方向指令移动，/回头结算"
             ).format(
-                note, zone, started["entry_fee"], start_ratio,
+                note, zone, started["entry_fee"], started["oxygen"],
+                self._hextech_hint(started), start_ratio,
                 self._break_even_hint(start_ratio, started.get("max_actions", 20)),
                 self._preview_line(started),
             ),

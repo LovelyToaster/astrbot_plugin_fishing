@@ -57,6 +57,9 @@ def _copy_state(state: Mapping[str, Any]) -> Dict[str, Any]:
     result["buffs"] = copy.deepcopy(state.get("buffs", []))
     result["sonar_revealed"] = copy.deepcopy(state.get("sonar_revealed", []))
     result["pending_target"] = copy.deepcopy(state.get("pending_target"))
+    for key in ("hextech_snapshot", "hextech_runtime"):
+        if key in state:
+            result[key] = copy.deepcopy(state[key])
     # Cell specifications and seeds are immutable after map creation.
     result["cells"] = state["cells"]
     return result
@@ -337,7 +340,9 @@ def _reward_cell(state: Dict[str, Any], cell: Mapping[str, Any], catalogs: Tuple
                 items.append({"item_id": int(_value(selected_item, "item_id")),
                               "name": str(_value(selected_item, "name", "消耗道具")), "quantity": 1})
     elif family == "supply":
-        oxygen = min(MAX_OXYGEN - int(state["oxygen"]), int(state.get("config", {}).get("oxygen_supply_amount", 20)))
+        oxygen_max = int(state.get("hextech_snapshot", {}).get("oxygen_max", MAX_OXYGEN))
+        oxygen = min(oxygen_max - int(state["oxygen"]),
+                     int(state.get("config", {}).get("oxygen_supply_amount", 20)))
         state["oxygen"] += max(0, oxygen)
         state["supply_count"] = int(state.get("supply_count", 0)) + 1
         if _grant_buff(state, "shield"):
@@ -385,6 +390,17 @@ def _reward_cell(state: Dict[str, Any], cell: Mapping[str, Any], catalogs: Tuple
         p = {"浅海区": 0.40, "深海区": 0.55, "深渊区": 0.70}[zone]
         if rng.random() < p:
             premium += 1
+    snapshot = state.get("hextech_snapshot", {})
+    if coins > 0:
+        coins += int(Decimal(coins) * Decimal(str(snapshot.get("coin_bonus", 0))))
+    runtime = state.setdefault("hextech_runtime", {}) if snapshot else {}
+    if (snapshot.get("premium_chance", 0) > 0
+            and runtime.get("premium_granted", 0) < snapshot.get("premium_limit", 0)
+            and rng.random() < snapshot["premium_chance"]):
+        premium += 1
+        runtime["premium_granted"] = runtime.get("premium_granted", 0) + 1
+        details.append("海克斯·深海秘藏：额外获得1点高级货币（本局{}/{}）".format(
+            runtime["premium_granted"], snapshot["premium_limit"]))
     state["cargo"]["coins"] = int(state["cargo"].get("coins", 0)) + coins
     state["cargo"]["fish"].extend(fish)
     state["cargo"].setdefault("baits", []).extend(baits)
@@ -521,6 +537,14 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
         rewards["message"] = earned["message"]
     else:
         rewards["message"] = "已探索地点：{}，没有重复奖励。".format(event["name"])
+    snapshot = new_state.get("hextech_snapshot", {})
+    runtime = new_state.setdefault("hextech_runtime", {}) if snapshot else {}
+    emergency = int(snapshot.get("emergency_oxygen", 0))
+    if emergency and not runtime.get("oxygen_used") and int(new_state["oxygen"]) <= 20:
+        restored = min(emergency, int(snapshot.get("oxygen_max", 100)) - int(new_state["oxygen"]))
+        new_state["oxygen"] += restored
+        runtime["oxygen_used"] = True
+        rewards["message"] += "\n海克斯·应急氧舱：氧气+{}（本局已用）".format(restored)
     auto_rescue = int(new_state["oxygen"]) <= 0
     rescue_loss = {"coins": 0, "fish": 0}
     if auto_rescue:
@@ -545,9 +569,10 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
 
 
 def rescue(state: Mapping[str, Any]) -> Dict[str, Any]:
-    """Lose 10% of extra coins/fish; protected base and premium are untouched."""
+    """Apply snapshotted insurance to extra coins/fish, preserving base/premium."""
     new_state = _copy_state(state)
-    result = _lose_extra_cargo(new_state, 10, allow_buffs=False, coins_and_fish_only=True)
+    percent = int(new_state.get("hextech_snapshot", {}).get("rescue_loss_percent", 10))
+    result = _lose_extra_cargo(new_state, percent, allow_buffs=False, coins_and_fish_only=True)
     actual_loss = {key: int(result["lost"].get(key, 0)) for key in ("coins", "fish")}
     return {"state": new_state, "lost": actual_loss, "actual_loss": actual_loss,
             "rescue_loss": actual_loss, "base_coins": int(new_state.get("base_coins", 0)),

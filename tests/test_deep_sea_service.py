@@ -194,6 +194,8 @@ class DeepSeaServiceTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        if hasattr(self, "hextech_repo"):
+            self.hextech_repo._get_connection().close()
         os.unlink(self.db_path)
 
     def user(self):
@@ -801,9 +803,11 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.assertNotIn("寻找补给", result["message"])
 
     def test_v3_capacity_failure_freezes_rewards_and_retry_grants_once(self):
+        self.enable_hextech()
         self.v3_service.start_adventure("u1", "浅海")
         with self.repo.transaction("u1") as tx:
             state = tx.get_active()
+            state["hextech_runtime"]["premium_granted"] = 1
             state["actions"] = 1
             state["visited"].append("0,3")
             state["position"] = [0, 3]
@@ -825,6 +829,8 @@ class DeepSeaServiceTests(unittest.TestCase):
         with self.repo.transaction("u1") as tx:
             frozen = tx.get_active()
             snapshot = json.loads(json.dumps(frozen["pending_settlement"]["state"]))
+            self.assertEqual(snapshot["hextech_runtime"]["premium_granted"], 1)
+            self.assertEqual(snapshot["hextech_snapshot"]["premium_limit"], 4)
         still_full = self.v3_service.retreat("u1")
         self.assertFalse(still_full["success"])
         with self.repo.transaction("u1") as tx:
@@ -895,6 +901,73 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.assertEqual(settled["settlement"]["base_coins"], 0)
         self.assertEqual(settled["settlement"]["coins"], 111)
         self.assertEqual(settled["settlement"]["wallet_delta"], -9889)
+
+    def enable_hextech(self, ids=("DS04", "DS05")):
+        from core.repositories.sqlite_hextech_repo import SqliteHextechRepository
+        from core.services.hextech_service import HextechService
+        from core.services.deep_sea_hextech import roll_deep_sea_params
+        conn = sqlite3.connect(self.db_path)
+        with conn:
+            for migration in ("062_add_hextech_daily", "069_add_hextech_reset_credits"):
+                importlib.import_module("core.database.migrations." + migration).up(conn.cursor())
+        conn.close()
+        repo = SqliteHextechRepository(self.db_path)
+        self.hextech_repo = repo
+        service = HextechService(repo)
+        card = {"tier": "gold", "effects": [{"id": key, "tier": "gold",
+            "params": roll_deep_sea_params(key, "gold")} for key in ids]}
+        repo.create_daily_state("u1", service.get_game_day(), "gold", [card] * 3, "start")
+        service.choose("u1", 1)
+        self.v3_service.hextech_service = service
+        return service
+
+    def test_hextech_snapshot_survives_reset_restart_and_settlement(self):
+        service = self.enable_hextech()
+        result = self.v3_service.start_adventure("u1", "浅海")
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["adventure"]["oxygen"], 120)
+        self.assertIn("扩容氧瓶", result["message"])
+        service.grant_reset_credits("admin", "u1", 1)
+        self.assertEqual(service.reset_for_user("u1")[1], "reset")
+        with self.repo.transaction("u1") as tx:
+            state = tx.get_active()
+            state["hextech_snapshot"]["premium_chance"] = 1
+            state["cells"]["0,3"].update({"family": "fish", "dangerous": False,
+                                          "requires_confirmation": False})
+            tx.save(state)
+        result = self.v3_service.move("u1", "右游")
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["adventure"]["hextech_runtime"]["premium_granted"], 1)
+        self.v3_service.adventure_repo = SqliteDeepSeaRepository(self.db_path)
+        active = self.v3_service.get_status("u1")
+        self.assertIn("秘藏额外高级货币：1/4", active["message"])
+        before = self.user()["premium_currency"]
+        result = self.v3_service.retreat("u1")
+        self.assertTrue(result["success"], result)
+        self.assertGreaterEqual(self.user()["premium_currency"], before + 1)
+        after = self.user()["premium_currency"]
+        self.v3_service.retreat("u1")
+        self.assertEqual(self.user()["premium_currency"], after)
+
+    def test_hextech_read_failure_does_not_charge(self):
+        from unittest.mock import Mock
+        self.v3_service.hextech_service = SimpleNamespace(
+            get_selected_card_in_transaction=Mock(side_effect=RuntimeError("database")))
+        before = self.user()
+        result = self.v3_service.start_adventure("u1", "浅海")
+        self.assertFalse(result["success"])
+        self.assertEqual(self.user(), before)
+        with self.repo.transaction("u1") as tx:
+            self.assertIsNone(tx.get_active())
+
+    def test_hextech_zero_step_return_does_not_award_currency(self):
+        self.enable_hextech()
+        before = self.user()
+        self.assertTrue(self.v3_service.start_adventure("u1", "浅海")["success"])
+        self.assertTrue(self.v3_service.retreat("u1")["success"])
+        after = self.user()
+        self.assertEqual(after["premium_currency"], before["premium_currency"])
+        self.assertEqual(after["coins"], before["coins"])
 
 
 class DeepSeaEventRuleTests(unittest.TestCase):
@@ -1067,6 +1140,7 @@ class DeepSeaEventRuleTests(unittest.TestCase):
         )
         self.assertEqual(count, 1)
         self.assertLessEqual(deep_sea_events.cargo_value(state), 500)
+
 
 
 if __name__ == "__main__":

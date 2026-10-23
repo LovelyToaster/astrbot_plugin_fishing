@@ -47,12 +47,16 @@ class SqliteHextechRepository:
     def get_latest_daily_state(self, actor_id: str, game_day: str) -> Optional[Dict[str, Any]]:
         """The newest offer set is a barrier even when no card was selected."""
         with self._get_connection() as conn:
-            row = conn.execute(
-                """SELECT * FROM hextech_daily_choices
-                WHERE actor_id = ? AND game_day <= ?
-                ORDER BY game_day DESC LIMIT 1""",
-                (str(actor_id), game_day),
-            ).fetchone()
+            return self.get_latest_daily_state_in_transaction(actor_id, game_day, conn)
+
+    def get_latest_daily_state_in_transaction(self, actor_id, game_day, conn):
+        """Read without committing or opening another caller's transaction."""
+        row = conn.execute(
+            """SELECT * FROM hextech_daily_choices
+            WHERE actor_id = ? AND game_day <= ?
+            ORDER BY game_day DESC LIMIT 1""",
+            (str(actor_id), game_day),
+        ).fetchone()
         return self._row_to_state(row)
 
     @staticmethod
@@ -286,35 +290,100 @@ class SqliteHextechRepository:
             conn.rollback()
             raise
 
-    def reset_all_users(self) -> Dict[str, int]:
-        """Clear all offer history so carried cards cannot reappear after reset.
+    def get_reset_balance(self, actor_id: str) -> int:
+        row = self._get_connection().execute(
+            "SELECT balance FROM hextech_reset_balances WHERE actor_id=?",
+            (str(actor_id),),
+        ).fetchone()
+        return int(row[0]) if row else 0
 
-        The wheel snapshot is also a Hextech effect; clear it while preserving
-        the player's round, stake, prize and progress. Everything commits once.
-        """
+    @staticmethod
+    def _eligible_reset_users(conn, target):
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        ai_clause = "COALESCE(is_ai,0)=0" if "is_ai" in columns else "1=1"
+        if target == "全体":
+            return [str(row[0]) for row in conn.execute(
+                "SELECT user_id FROM users WHERE " + ai_clause)]
+        row = conn.execute(
+            "SELECT user_id FROM users WHERE user_id=? AND " + ai_clause,
+            (str(target),),
+        ).fetchone()
+        return [str(row[0])] if row else []
+
+    def grant_reset_credits(self, operator_id, target, amount, batch_id, timestamp):
+        if type(amount) is not int or not 1 <= amount <= 100:
+            raise ValueError("invalid_amount")
         conn = self._get_connection()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            actors = {row[0] for row in conn.execute(
-                "SELECT DISTINCT actor_id FROM hextech_daily_choices"
-            )}
-            records = conn.execute("DELETE FROM hextech_daily_choices").rowcount
-            if self._has_history_table(conn):
-                actors.update(row[0] for row in conn.execute(
-                    "SELECT DISTINCT actor_id FROM hextech_offer_history"
-                ))
-                conn.execute("DELETE FROM hextech_offer_history")
-            snapshots = 0
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-            if "wof_hextech_snapshot" in columns:
-                actors.update(row[0] for row in conn.execute(
-                    "SELECT user_id FROM users WHERE wof_hextech_snapshot IS NOT NULL"
-                ))
-                snapshots = conn.execute(
-                    "UPDATE users SET wof_hextech_snapshot = NULL WHERE wof_hextech_snapshot IS NOT NULL"
-                ).rowcount
+            # An internal retry reuses its batch, including its original recipients.
+            prior = conn.execute(
+                "SELECT actor_id,operator_id,delta,reason FROM hextech_reset_ledger WHERE batch_id=?",
+                (batch_id,),
+            ).fetchall()
+            if prior:
+                if any(row["operator_id"] != str(operator_id)
+                       or row["delta"] != amount or row["reason"] != "grant" for row in prior):
+                    raise ValueError("batch_conflict")
+                conn.rollback()
+                return {"users": len(prior), "amount": amount, "batch_id": batch_id}
+            actors = self._eligible_reset_users(conn, target)
+            if not actors:
+                raise ValueError("no_eligible_users")
+            for actor in actors:
+                conn.execute("""INSERT INTO hextech_reset_balances(actor_id,balance)
+                    VALUES (?,?) ON CONFLICT(actor_id) DO UPDATE
+                    SET balance=balance+excluded.balance""", (actor, amount))
+                conn.execute("""INSERT INTO hextech_reset_ledger
+                    (batch_id,actor_id,operator_id,delta,reason,created_at)
+                    VALUES (?,?,?,?,'grant',?)""",
+                             (batch_id, actor, str(operator_id), amount, timestamp))
             conn.commit()
-            return {"users": len(actors), "records": records, "wheel_snapshots": snapshots}
+            return {"users": len(actors), "amount": amount, "batch_id": batch_id}
+        except Exception:
+            conn.rollback()
+            raise
+
+    def consume_reset_and_replace_today(self, actor_id, game_day, offers,
+                                       timestamp, expected_state, batch_id,
+                                       history_counts=None, history_window_days=7):
+        conn = self._get_connection()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._eligible_reset_users(conn, actor_id):
+                conn.rollback()
+                return None, "unavailable"
+            row = conn.execute("""SELECT * FROM hextech_daily_choices
+                WHERE actor_id=? AND game_day<=? ORDER BY game_day DESC LIMIT 1""",
+                               (str(actor_id), game_day)).fetchone()
+            current = self._row_to_state(row)
+            if current != expected_state:
+                conn.rollback()
+                return None, "conflict"
+            changed = conn.execute("""UPDATE hextech_reset_balances
+                SET balance=balance-1 WHERE actor_id=? AND balance>=1""",
+                                   (str(actor_id),)).rowcount
+            if changed != 1:
+                conn.rollback()
+                return None, "no_credits"
+            conn.execute("""INSERT INTO hextech_daily_choices
+                (actor_id,game_day,tier,offers_json,created_at)
+                VALUES (?,?,?,?,?) ON CONFLICT(actor_id,game_day) DO UPDATE SET
+                tier=excluded.tier, offers_json=excluded.offers_json,
+                created_at=excluded.created_at, reroll_count=0,
+                selected_index=NULL, selected_at=NULL""",
+                         (str(actor_id), game_day, offers[0]["tier"],
+                          json.dumps(offers, ensure_ascii=False), timestamp))
+            self._record_offer_history(conn, actor_id, game_day, history_counts, timestamp)
+            self._prune_offer_history(conn, actor_id, game_day, history_window_days)
+            conn.execute("""INSERT INTO hextech_reset_ledger
+                (batch_id,actor_id,operator_id,delta,reason,game_day,created_at)
+                VALUES (?,?,?,-1,'consume',?,?)""",
+                         (batch_id, str(actor_id), str(actor_id), game_day, timestamp))
+            row = conn.execute("""SELECT * FROM hextech_daily_choices
+                WHERE actor_id=? AND game_day=?""", (str(actor_id), game_day)).fetchone()
+            conn.commit()
+            return self._row_to_state(row), "reset"
         except Exception:
             conn.rollback()
             raise

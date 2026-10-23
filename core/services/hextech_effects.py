@@ -11,6 +11,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 
+from .deep_sea_hextech import DEEP_SEA_EFFECTS, roll_deep_sea_params, describe_deep_sea
+
+
 TIERS = ("silver", "gold", "prismatic")
 SLOT_COUNTS = {"silver": 2, "gold": 3, "prismatic": 4}
 # 福袋赠卡保持旧版数量，主卡新增效果槽位不会扩大赠卡奖励。
@@ -21,6 +24,7 @@ GIFT_STRENGTH = 0.25
 
 TIER_LABELS = {"silver": "白银", "gold": "黄金", "prismatic": "棱彩"}
 OPERATION_LABELS = {
+    "deep_sea": "深海探险",
     "fishing": "钓鱼",
     "steal": "偷鱼",
     "electric": "电鱼",
@@ -180,6 +184,11 @@ for _premium_id in PREMIUM_EFFECT_IDS:
     EFFECTS[_premium_id]["operation"] = "fishing"
 
 
+for _deep_id, (_deep_name, _deep_text) in DEEP_SEA_EFFECTS.items():
+    EFFECTS[_deep_id] = _entry(_deep_id, _deep_name, "common", _deep_text)
+    EFFECTS[_deep_id]["operation"] = "deep_sea"
+
+
 EXPANSION_IDS = frozenset(effect_id for group in EXPANSION_GROUPS.values() for effect_id in group)
 
 
@@ -313,6 +322,8 @@ def _price_params(tier: str, rng: Any, targeted: bool = False,
 
 def _roll_params(effect_id: str, tier: str, rng: Any,
                  balance_version: int = 2) -> Dict[str, Any]:
+    if effect_id in DEEP_SEA_EFFECTS:
+        return roll_deep_sea_params(effect_id, tier)
     if effect_id in EXPANSION_IDS:
         return _roll_expansion_params(effect_id, tier, rng)
     if effect_id in PREMIUM_EFFECT_IDS:
@@ -427,6 +438,8 @@ def _choose(rng: Any, pool: Sequence[str], excluded: Set[str]) -> str:
 
 
 def _v4_params(effect_id: str, tier: str, rng: Any, gift: bool = False) -> Dict[str, Any]:
+    if effect_id in DEEP_SEA_EFFECTS:
+        return roll_deep_sea_params(effect_id, tier)
     if effect_id == "C33":
         return {"gift_count": GIFT_SLOT_COUNTS[tier]}
     if effect_id in PREMIUM_EFFECT_IDS:
@@ -793,9 +806,11 @@ def _expansion_description(effect: Dict[str, Any]) -> str:
 def _effect_description_body(effect: Dict[str, Any], tier: str, eligible: Sequence[int],
                         balance_version: int = 1) -> str:
     effect_id = effect.get("id")
+    if effect_id in DEEP_SEA_EFFECTS:
+        return describe_deep_sea(effect)
     if effect_id == "C33":
         count = (effect.get("params") or {}).get("gift_count", 1)
-        return f"海克斯福袋：随机获得{count}张额外海克斯；品质概率为白银50%、黄金35%、棱彩15%；赠卡额外强度为普通卡的25%"
+        return f"海克斯福袋：随机获得{count}张额外海克斯；品质概率为白银50%、黄金35%、棱彩15%；一般赠卡额外强度为普通卡的25%；深海词条按标注参数生效，同名效果取最大值"
     if effect_id in EXPANSION_IDS:
         return _expansion_description(effect)
     if effect_id in PREMIUM_EFFECT_IDS:

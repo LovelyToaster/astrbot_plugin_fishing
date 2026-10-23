@@ -57,6 +57,7 @@ class HextechSelectionTests(unittest.TestCase):
         conn = sqlite3.connect(self.db_path)
         try:
             hextech_migration.up(conn.cursor())
+            importlib.import_module("core.database.migrations.069_add_hextech_reset_credits").up(conn.cursor())
             conn.commit()
         finally:
             conn.close()

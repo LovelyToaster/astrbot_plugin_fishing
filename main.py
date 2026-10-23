@@ -133,7 +133,7 @@ def _hextech_prompt_after_command(handler):
             if command_parts:
                 first = command_parts[0].lstrip("/")
                 action = command_parts[1] if first == "海克斯" and len(command_parts) > 1 else first
-                is_hextech_reset = action == "重置"
+                is_hextech_reset = action in {"重置", "发放重置"}
 
         if handler.__name__ in _HEXTECH_ADMIN_COMMANDS or is_hextech_reset:
             effective_user_id = sender_id
@@ -596,6 +596,7 @@ class FishingPlugin(Star):
             log_repo=self.log_repo,
             buff_repo=self.buff_repo,
             config=self.game_config,
+            hextech_service=self.hextech_service,
         )
 
 
@@ -1133,7 +1134,7 @@ class FishingPlugin(Star):
     @filter.command("海克斯")
     @_hextech_prompt_after_command
     async def hextech(self, event: AstrMessageEvent):
-        """查看、刷新或选择今日海克斯卡。用法：/海克斯 [刷新/1/2/3/重置]"""
+        """海克斯查看、刷新、选择、自主重置；管理员可发放重置次数。"""
         raw_text = (getattr(event, "message_str", "") or "").strip()
         parts = raw_text.split()
         action = ""
@@ -1141,31 +1142,77 @@ class FishingPlugin(Star):
             first = parts[0].lstrip("/")
             if first == "海克斯":
                 action = parts[1] if len(parts) > 1 else ""
-            elif first in {"刷新", "重抽", "1", "2", "3", "重置"}:
+            elif first in {"刷新", "重抽", "1", "2", "3", "重置", "发放重置", "查看"}:
                 action = first
 
-        if action == "重置":
-            # Check the real event's AstrBot permission, never the proxy actor.
+        if action == "发放重置":
             if not event.is_admin():
-                yield event.plain_result("❌ 只有管理员可以重置所有用户的海克斯。")
+                yield event.plain_result("❌ 只有管理员可以发放海克斯重置次数。")
                 return
-            if len(parts) > 2:
+            usage = "用法：/海克斯 发放重置 全体 1，或 /海克斯 发放重置 @用户/用户ID 2"
+            args = parts[2:] if parts and parts[0].lstrip("/") == "海克斯" else parts[1:]
+            mentions = []
+            for component in event.get_messages() if hasattr(event, "get_messages") else []:
+                if isinstance(component, Comp.At):
+                    mentions.append(str(component.qq))
+            # Structured mentions may be omitted from the plain message string.
+            if len(mentions) == 1 and len(args) == 1:
+                args = [mentions[0], args[0]]
+            if (len(args) != 2 or len(mentions) > 1
+                    or len(args[1]) > 3 or not args[1].isascii() or not args[1].isdigit()
+                    or not 1 <= int(args[1]) <= 100):
+                yield event.plain_result(usage)
+                return
+            target = args[0]
+            if mentions:
+                if target not in {mentions[0], "@" + mentions[0],
+                                  "[At:qq=" + mentions[0] + "]"}:
+                    yield event.plain_result(usage)
+                    return
+                target = mentions[0]
+            elif target != "全体":
+                target = target.lstrip("@")
+            try:
+                result = self.hextech_service.grant_reset_credits(
+                    str(event.get_sender_id()), target, int(args[1]))
+                logger.info(f"管理员 {event.get_sender_id()} 发放海克斯重置次数: {result}")
+                yield event.plain_result(
+                    f"✅ 已为 {result['users']} 位用户各增加 {result['amount']} 次海克斯重置。\n"
+                    f"批次：{result['batch_id']}\n使用 /海克斯 重置 自行消耗，当前卡片保持生效。")
+            except ValueError:
+                yield event.plain_result("❌ 未找到可发放的已注册非AI用户。")
+            except Exception as exc:
+                logger.error(f"发放海克斯重置次数失败: {exc}")
+                yield event.plain_result("❌ 发放失败，请检查日志后重试。")
+            return
+
+        if action == "重置":
+            if len(parts) > (2 if parts[0].lstrip("/") == "海克斯" else 1):
                 yield event.plain_result("用法：/海克斯 重置")
                 return
+            actor_id = str(event.get_sender_id())
             try:
-                result = self.hextech_service.reset_all_users()
-                logger.info(f"管理员 {event.get_sender_id()} 重置全部海克斯: {result}")
-                yield event.plain_result(
-                    f"✅ 已重置全部用户的海克斯和刷新次数（涉及 {result['users']} 位用户）。\n"
-                    "用户下次操作时会重新触发选择，免费刷新恢复为2次。"
-                )
+                state, status = self.hextech_service.reset_for_user(actor_id)
+                if status == "reset":
+                    message = "✅ 已消耗1次重置，免费刷新恢复为2次，请重新选卡。\n\n"
+                    try:
+                        message += self.hextech_service.render_offers(state, actor_id)
+                    except Exception as exc:
+                        logger.error(f"重置成功但展示候选失败: {exc}")
+                        message += "候选已保存，请使用 /海克斯 查看；无需再次重置。"
+                else:
+                    message = {"no_credits": "❌ 没有可用的海克斯重置次数。",
+                               "conflict": "❌ 海克斯状态刚刚发生变化，本次未扣次数，请重试。",
+                               "unavailable": "❌ 请先注册，AI账号不能使用重置次数。"}.get(
+                                   status, "❌ 当前无法重置，本次未扣次数。")
+                yield event.plain_result(message)
             except Exception as exc:
-                logger.error(f"重置全部海克斯失败: {exc}")
+                logger.error(f"个人海克斯重置失败: {exc}")
                 yield event.plain_result("❌ 重置失败，请检查日志后重试。")
             return
 
         actor_id = self._get_effective_user_id(event)
-        if not action:
+        if action in {"", "查看"}:
             state, _ = self.hextech_service.ensure_daily_state(actor_id)
             if state is None:
                 yield event.plain_result("❌ 当前无法生成海克斯候选卡。")
@@ -1201,7 +1248,7 @@ class FishingPlugin(Star):
                 message = f"✅ 已选择第 {int(action)} 张海克斯卡，今日效果已生效。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "already_selected" and state is not None:
-                message = "今日已经选择过海克斯卡，不能更改。\n\n"
+                message = "今日已经选择过海克斯卡，可消耗重置次数重新选卡。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "invalid_index" and state is not None:
                 message = "❌ 卡片编号无效，请使用 1、2 或 3。\n\n"
@@ -1211,7 +1258,7 @@ class FishingPlugin(Star):
             yield event.plain_result(message)
             return
 
-        yield event.plain_result("用法：/海克斯 查看，/海克斯 刷新，或 /海克斯 1、2、3 选择卡片。")
+        yield event.plain_result("用法：/海克斯 查看、刷新、1/2/3、重置；管理员：/海克斯 发放重置 全体/用户ID 次数。")
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
     async def notify_internal_update(self, event: AstrMessageEvent):
