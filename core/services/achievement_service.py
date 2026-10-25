@@ -266,7 +266,7 @@ class AchievementService:
         user = self.user_repo.get_by_id(user_id)
         user_context = self._build_user_context(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         user_progress = self.achievement_repo.get_user_progress(user_id)
         achievements_data = []

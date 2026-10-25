@@ -309,7 +309,7 @@ class GachaService:
         try:
             target_id = int(item_pool_id)
         except (TypeError, ValueError):
-            return None, "UP奖品条目编号无效"
+            return None, "找不到这个UP奖品，请查看卡池中的奖品编号"
         target = next(
             (item for item in pool.items
              if int(getattr(item, "gacha_pool_item_id", -1)) == target_id),
@@ -410,7 +410,7 @@ class GachaService:
         user_id = str(user_id)
         with self._account_lock(user_id):
             if not self.user_repo.get_by_id(user_id):
-                return {"success": False, "message": "您还没有注册，请先使用 /注册 命令注册。"}
+                return {"success": False, "message": "你还没有注册，请先使用 /注册 命令注册。"}
             pool = self.gacha_repo.get_pool_by_id(int(pool_id))
             if not pool:
                 return {"success": False, "message": "该卡池不存在"}
@@ -434,7 +434,7 @@ class GachaService:
         user_id = str(user_id)
         with self._account_lock(user_id):
             if not self.user_repo.get_by_id(user_id):
-                return {"success": False, "message": "您还没有注册，请先使用 /注册 命令注册。"}
+                return {"success": False, "message": "你还没有注册，请先使用 /注册 命令注册。"}
             if not self.gacha_repo.get_pool_by_id(int(pool_id)):
                 return {"success": False, "message": "该卡池不存在"}
             delete_choice = getattr(self.gacha_repo, "delete_user_up", None)
@@ -472,7 +472,7 @@ class GachaService:
         try:
             num_draws = int(num_draws)
         except (TypeError, ValueError):
-            return {"success": False, "message": "抽卡数量无效"}
+            return {"success": False, "message": "抽卡次数没填对，请输入正整数"}
         if num_draws <= 0:
             return {"success": False, "message": "抽卡数量必须大于0"}
         if num_draws > self.max_draws_per_request:
@@ -490,7 +490,7 @@ class GachaService:
     ) -> Dict[str, Any]:
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         pool = self.gacha_repo.get_pool_by_id(pool_id)
         if not pool or not pool.items:

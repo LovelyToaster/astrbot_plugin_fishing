@@ -126,11 +126,11 @@ async def shop(plugin: "FishingPlugin", event: AstrMessageEvent):
             )
             status = "🟢 营业中" if s.get("is_active") else "🔴 已关闭"
             msg += (
-                f" - {s.get('name')} (ID: {s.get('shop_id')}) [{type_name}] {status}\n"
+                f" - {s.get('name')} (编号：{s.get('shop_id')}) [{type_name}] {status}\n"
             )
             if s.get("description"):
                 msg += f"   - {s.get('description')}\n"
-        msg += "\n💡 使用「商店 商店ID」查看详情；使用「商店购买 商店ID 商品ID [数量]」购买\n"
+        msg += "\n💡 使用「商店 商店编号」查看详情；使用「商店购买 商店编号 商品编号 [数量]」购买\n"
 
         # 检查消息长度，如果太长则分多次发送
         if len(msg) > 1500:
@@ -150,7 +150,7 @@ async def shop(plugin: "FishingPlugin", event: AstrMessageEvent):
     # /商店 <ID> → 详情
     shop_id = args[1]
     if not shop_id.isdigit():
-        yield event.plain_result("❌ 商店ID必须是数字")
+        yield event.plain_result("❌ 商店编号必须是数字")
         return
     detail = plugin.shop_service.get_shop_details(int(shop_id))
     if not detail.get("success"):
@@ -158,7 +158,7 @@ async def shop(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
     shop = detail["shop"]
     items = detail.get("items", [])
-    msg = f"【🛒 {shop.get('name')}】(ID: {shop.get('shop_id')})\n"
+    msg = f"【🛒 {shop.get('name')}】(编号：{shop.get('shop_id')})\n"
     if shop.get("description"):
         msg += f"📖 {shop.get('description')}\n"
     if not items:
@@ -388,7 +388,7 @@ async def shop(plugin: "FishingPlugin", event: AstrMessageEvent):
         msg += f"┌─ {item_emoji} {item['name']} {rarity_stars}\n"
         msg += f"├─ 价格: {cost_str}\n"
         msg += f"├─ 库存: {stock_str}\n"
-        msg += f"├─ ID: {item['item_id']}\n"
+        msg += f"├─ 编号：{item['item_id']}\n"
 
         # 添加限购信息
         limit_info = []
@@ -503,7 +503,7 @@ async def shop(plugin: "FishingPlugin", event: AstrMessageEvent):
         if i < len(items) - 1:
             msg += "─" * 30 + "\n"
     msg += "═" * 50 + "\n"
-    msg += "💡 购买：商店购买 商店ID 商品ID [数量]\n"
+    msg += "💡 购买：商店购买 商店编号 商品编号 [数量]\n"
     msg += "示例：商店购买 1 2 5"
     yield event.plain_result(msg)
 
@@ -513,11 +513,11 @@ async def buy_in_shop(plugin: "FishingPlugin", event: AstrMessageEvent):
     user_id = plugin._get_effective_user_id(event)
     args = event.message_str.split(" ")
     if len(args) < 3:
-        yield event.plain_result("❌ 用法：商店购买 商店ID 商品ID [数量]\n💡 支持中文数字，如：商店购买 1 2 五")
+        yield event.plain_result("❌ 用法：商店购买 商店编号 商品编号 [数量]\n💡 支持中文数字，如：商店购买 1 2 五")
         return
     shop_id, item_id = args[1], args[2]
     if not shop_id.isdigit() or not item_id.isdigit():
-        yield event.plain_result("❌ 商店ID与商品ID必须是数字")
+        yield event.plain_result("❌ 商店编号与商品编号必须是数字")
         return
     # 默认购买1个，如果指定了数量则使用指定数量
     qty = 1
@@ -591,7 +591,7 @@ async def market(plugin: "FishingPlugin", event: AstrMessageEvent):
             if item.item_type == "fish" and hasattr(item, "quality_level") and item.quality_level == 1:
                 quality_str = " ✨高品质"
             
-            msg += f" - {item.item_name}{quality_str}{refine_level_str}{quantity_text} (ID: {display_code}) - 价格: {item.price} 金币\n"
+            msg += f" - {item.item_name}{quality_str}{refine_level_str}{quantity_text} (编号：{display_code}) - 价格: {item.price} 金币\n"
             msg += f" - 售卖人： {seller_display}"
 
             # 为大宗商品添加腐败时间显示
@@ -670,7 +670,7 @@ async def list_any(
     args = event.message_str.split(" ")
     if len(args) < 3:
         yield event.plain_result(
-            "❌ 用法：/上架 ID 价格 [数量] [匿名]\n示例：/上架 R2N9C 1000、/上架 D1 1万 10、/上架 F3 五十 5 匿名\n💡 挂单有效期为5天，过期将自动下架返还\n💡 匿名参数必须在最后\n💡 支持中文数字，如：一千、1万、五十等"
+            "❌ 用法：/上架 编号 价格 [数量] [匿名]\n示例：/上架 R2N9C 1000、/上架 D1 1万 10、/上架 F3 五十 5 匿名\n💡 挂单有效期为5天，过期将自动下架返还\n💡 匿名上架时，请把“匿名”写在最后\n💡 支持中文数字，如：一千、1万、五十等"
         )
         return
     token = args[1].strip().upper()
@@ -719,7 +719,7 @@ async def list_any(
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n• F开头：鱼类（如 F3）\n• C开头：大宗商品（如 C1234）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n• F开头：鱼类（如 F3）\n• C开头：大宗商品（如 C1234）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -732,7 +732,7 @@ async def list_any(
     if token.startswith("R"):
         instance_id = plugin.inventory_service.resolve_rod_instance_id(user_id, token)
         if instance_id is None:
-            yield event.plain_result("❌ 无效的鱼竿ID，请检查后重试。")
+            yield event.plain_result("❌ 鱼竿编号没填对，请核对后再试。")
             return
         result = plugin.market_service.put_item_on_sale(
             user_id,
@@ -747,7 +747,7 @@ async def list_any(
             user_id, token
         )
         if instance_id is None:
-            yield event.plain_result("❌ 无效的饰品ID，请检查后重试。")
+            yield event.plain_result("❌ 饰品编号没填对，请核对后再试。")
             return
         result = plugin.market_service.put_item_on_sale(
             user_id,
@@ -761,7 +761,7 @@ async def list_any(
         try:
             item_id = int(token[1:])
         except Exception:
-            yield event.plain_result("❌ 无效的道具ID，请检查后重试。")
+            yield event.plain_result("❌ 道具编号没填对，请核对后再试。")
             return
         result = plugin.market_service.put_item_on_sale(
             user_id,
@@ -781,7 +781,7 @@ async def list_any(
             else:
                 fish_id = int(token[1:])  # 去掉F前缀
         except Exception:
-            yield event.plain_result("❌ 无效的鱼类ID，请检查后重试。\n💡 支持格式：F3（普通品质）、F3H（✨高品质）")
+            yield event.plain_result("❌ 鱼类编号没填对，请核对后再试。\n💡 支持格式：F3（普通品质）、F3H（✨高品质）")
             return
         result = plugin.market_service.put_item_on_sale(
             user_id,
@@ -796,7 +796,7 @@ async def list_any(
         try:
             instance_id = _from_base36(token[1:])
         except Exception:
-            yield event.plain_result("❌ 无效的大宗商品ID，请检查后重试。")
+            yield event.plain_result("❌ 大宗商品编号没填对，请核对后再试。")
             return
         result = plugin.market_service.put_item_on_sale(
             user_id,
@@ -807,7 +807,7 @@ async def list_any(
             quantity=quantity,
         )
     else:
-        yield event.plain_result("❌ 无效ID，请使用以 R/A/D/F/C 开头的短码")
+        yield event.plain_result("❌ 物品编号没填对，请填写以 R/A/D/F/C 开头的编号")
         return
 
     if result:
@@ -828,7 +828,7 @@ async def buy_item(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要购买的商品ID，例如：/购买 MC 或 /购买 R1A2B\n💡 使用「市场」命令查看商品列表"
+            "❌ 请指定要购买的商品编号，例如：/购买 MC 或 /购买 R1A2B\n💡 使用「市场」命令查看商品列表"
         )
         return
 
@@ -855,7 +855,7 @@ async def my_listings(plugin: "FishingPlugin", event: AstrMessageEvent):
     if result["success"]:
         listings = result["listings"]
         if not listings:
-            yield event.plain_result("📦 您还没有在市场上架任何商品。")
+            yield event.plain_result("📦 你还没有在市场上架任何商品。")
             return
 
         total_count = len(listings)
@@ -876,7 +876,7 @@ async def my_listings(plugin: "FishingPlugin", event: AstrMessageEvent):
             message = f"【🛒 我的上架商品】第 {page + 1}/{total_pages} 页 (共 {total_count} 件，显示前 {display_count} 件)\n\n"
 
             for listing in page_listings:
-                message += f"🆔 ID: {listing.market_id}\n"
+                message += f"🆔 编号：{listing.market_id}\n"
                 message += f"📦 {listing.item_name}"
                 if listing.refine_level > 1:
                     message += f" 精{listing.refine_level}"
@@ -898,7 +898,7 @@ async def delist_item(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要下架的商品 ID或ID，例如：/下架 MC 或 /下架 R2N9C\n💡 使用「我的上架」命令查看您的商品列表"
+            "❌ 请指定要下架的商品编号，例如：/下架 MC 或 /下架 R2N9C\n💡 使用「我的上架」命令查看你的商品列表"
         )
         return
     code = args[1]
@@ -909,7 +909,7 @@ async def delist_item(plugin: "FishingPlugin", event: AstrMessageEvent):
         try:
             market_id = _parse_market_code(code, plugin.market_service)
         except ValueError as e:
-            yield event.plain_result(f"❌ {e}\n💡 使用「我的上架」命令查看您的商品列表")
+            yield event.plain_result(f"❌ {e}\n💡 使用「我的上架」命令查看你的商品列表")
             return
     result = plugin.market_service.delist_item(user_id, market_id)
     if result:
@@ -980,7 +980,7 @@ def _parse_market_code(code: str, market_service=None) -> int:
         try:
             return _from_base36(code[1:])
         except ValueError:
-            raise ValueError(f"无效的市场ID: {code}")
+            raise ValueError(f"商品编号没填对：{code}")
     elif code.startswith("R") and len(code) > 1:
         # R开头的ID，需要根据实例ID查找市场ID
         try:
@@ -992,11 +992,11 @@ def _parse_market_code(code: str, market_service=None) -> int:
                 if market_id is not None:
                     return market_id
                 else:
-                    raise ValueError(f"未找到鱼竿ID {code} 对应的市场商品")
+                    raise ValueError(f"未找到鱼竿编号 {code} 对应的市场商品")
             else:
-                raise ValueError("无法解析鱼竿ID，请稍后重试")
+                raise ValueError("无法识别鱼竿编号，请稍后重试")
         except ValueError as e:
-            raise ValueError(f"无效的鱼竿ID: {code}")
+            raise ValueError(f"鱼竿编号没填对：{code}")
     elif code.startswith("A") and len(code) > 1:
         # A开头的ID，需要根据实例ID查找市场ID
         try:
@@ -1008,11 +1008,11 @@ def _parse_market_code(code: str, market_service=None) -> int:
                 if market_id is not None:
                     return market_id
                 else:
-                    raise ValueError(f"未找到饰品ID {code} 对应的市场商品")
+                    raise ValueError(f"未找到饰品编号 {code} 对应的市场商品")
             else:
-                raise ValueError("无法解析饰品ID，请稍后重试")
+                raise ValueError("无法识别饰品编号，请稍后重试")
         except ValueError as e:
-            raise ValueError(f"无效的饰品ID: {code}")
+            raise ValueError(f"饰品编号没填对：{code}")
     elif code.startswith("C") and len(code) > 1:
         # C开头的ID，需要根据实例ID查找市场ID
         try:
@@ -1024,12 +1024,12 @@ def _parse_market_code(code: str, market_service=None) -> int:
                 if market_id is not None:
                     return market_id
                 else:
-                    raise ValueError(f"未找到大宗商品ID {code} 对应的市场商品")
+                    raise ValueError(f"未找到大宗商品编号 {code} 对应的市场商品")
             else:
-                raise ValueError("无法解析大宗商品ID，请稍后重试")
+                raise ValueError("无法识别大宗商品编号，请稍后重试")
         except ValueError as e:
-            raise ValueError(f"无效的大宗商品ID: {code}")
+            raise ValueError(f"大宗商品编号没填对：{code}")
     else:
         raise ValueError(
-            f"无效的市场ID: {code}，请使用短码（如 R1A2B、A3C4D、MC、C5E6F）"
+            f"商品编号没填对：{code}，请填写商品编号（如 R1A2B、A3C4D、MC、C5E6F）"
         )

@@ -139,7 +139,7 @@ class SicboService:
     def set_message_mode(self, mode: str) -> Dict[str, Any]:
         """设置消息模式"""
         if mode not in ["image", "text"]:
-            return {"success": False, "message": "❌ 无效的消息模式，请使用 'image' 或 'text'"}
+            return {"success": False, "message": "❌ 显示方式没填对，请使用 'image' 或 'text'"}
         
         self.message_mode = mode
         mode_name = "图片模式" if mode == "image" else "文本模式"
@@ -185,7 +185,7 @@ class SicboService:
         if banker_user_id:
             banker = self.user_repo.get_by_id(banker_user_id)
             if not banker:
-                return {"success": False, "message": "❌ 庄家用户不存在，请先注册"}
+                return {"success": False, "message": "❌ 庄家还没有玩家资料，请先发送 /注册"}
             if banker.coins < self.min_banker_coins:
                 return {
                     "success": False, 
@@ -259,7 +259,7 @@ class SicboService:
         # 验证用户
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在，请先注册"}
+            return {"success": False, "message": "❌ 还没有玩家资料，请先发送 /注册"}
         
         # 玩家开庄时，庄家不能给自己下注
         if current_game.banker_user_id and user_id == current_game.banker_user_id:
@@ -276,7 +276,7 @@ class SicboService:
         # 验证下注类型
         normalized_bet_type = self._normalize_bet_type(bet_type)
         if not normalized_bet_type:
-            return {"success": False, "message": f"❌ 无效的下注类型：{bet_type}"}
+            return {"success": False, "message": f"❌ 无法识别的下注类型：{bet_type}"}
         
         odds = self._get_odds(normalized_bet_type)
         
@@ -309,7 +309,7 @@ class SicboService:
                           f"📈 原有下注：{original_amount:,} 金币\n"
                           f"🏆 合并后总额：{existing_bet.amount:,} 金币\n"
                           f"📊 赔率：1:{odds}\n"
-                          f"💳 您本局总下注：{user_total_bet:,} 金币\n"
+                          f"💳 你本局总下注：{user_total_bet:,} 金币\n"
                           f"⏰ 剩余时间：{int(remaining_time)} 秒",
                 "remaining_time": int(remaining_time),
                 "merged": True,
@@ -339,7 +339,7 @@ class SicboService:
                     f"🎯 下注类型：{normalized_bet_type}\n"
                     f"💰 下注金额：{amount:,} 金币\n"
                     f"📊 赔率：1:{odds}\n"
-                    f"💳 您本局总下注：{user_total_bet:,} 金币\n"
+                    f"💳 你本局总下注：{user_total_bet:,} 金币\n"
                     f"⏰ 剩余时间：{int(remaining_time)} 秒"
                 ),
                 "remaining_time": int(remaining_time),

@@ -54,7 +54,7 @@ def draw_user_statistics_image(data: Dict[str, Any], output_path: str) -> None:
         font_small = ImageFont.load_default()
         font_value = ImageFont.load_default()
 
-    nickname = data.get("nickname", "未知用户")
+    nickname = data.get("nickname", "未知玩家")
     if len(nickname) > 16:
         nickname = nickname[:14] + "..."
 
@@ -309,7 +309,7 @@ def draw_statistics_ranking_image(
             radius=10, fill=COLOR_CARD_BG, outline=COLOR_CARD_BORDER, width=2,
         )
 
-        nickname = user.get("nickname", "未知用户")
+        nickname = user.get("nickname", "未知玩家")
         if len(nickname) > 12:
             nickname = nickname[:10] + "..."
 
@@ -451,7 +451,7 @@ def draw_period_report_image(
     def name_lines(row, max_width, max_lines=2):
         if not row:
             return ["暂无数据"]
-        name = str(row.get("nickname") or row.get("user_id") or "未知用户")
+        name = str(row.get("nickname") or row.get("user_id") or "未知玩家")
         if get_text_metrics(name, font_name, draw)[1][0] <= max_width:
             return [name]
 

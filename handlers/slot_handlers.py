@@ -239,7 +239,7 @@ async def slot_help(plugin: "FishingPlugin", event: AstrMessageEvent):
 /拉杆记录 - 查看最近记录
 /拉杆帮助 - 查看本帮助
 
-祝您好运！🍀"""
+祝你好运！🍀"""
             yield event.plain_result(help_text)
 
     except Exception as e:

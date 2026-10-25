@@ -37,7 +37,7 @@
         {% for zone in zones %}
         <div class="card mb-4" id="zone-card-{{ zone.id }}">
             <div class="card-header d-flex justify-content-between align-items-center">
-                <h4>{{ zone.name }} (ID: {{ zone.id }})</h4>
+                <h4>{{ zone.name }} (编号： {{ zone.id }})</h4>
                 <div>
                     <button class="btn btn-sm btn-primary me-2" data-bs-toggle="modal" data-bs-target="#editZoneModal" data-bs-id="{{ zone.id }}"><i class="fas fa-edit"></i> 编辑</button>
                     <button class="btn btn-sm btn-danger" onclick="deleteZone({{ zone.id }})"><i class="fas fa-trash"></i> 删除</button>
@@ -75,7 +75,7 @@
                             <ul class="list-group list-group-flush">
                                 {% for fish_id in zone.specific_fish_ids %}
                                     {% for fish in all_fish if fish.fish_id == fish_id %}
-                                        <li class="list-group-item">{{ fish.name }} (ID: {{ fish.fish_id }})</li>
+                                        <li class="list-group-item">{{ fish.name }} (编号： {{ fish.fish_id }})</li>
                                     {% endfor %}
                                 {% endfor %}
                             </ul>
@@ -88,7 +88,7 @@
                                     <ul class="list-group list-group-flush">
                                         {% for fish_id in zone.specific_fish_ids %}
                                             {% for fish in all_fish if fish.fish_id == fish_id %}
-                                                <li class="list-group-item">{{ fish.name }} (ID: {{ fish.fish_id }})</li>
+                                                <li class="list-group-item">{{ fish.name }} (编号： {{ fish.fish_id }})</li>
                                             {% endfor %}
                                         {% endfor %}
                                     </ul>

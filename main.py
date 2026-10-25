@@ -1199,7 +1199,7 @@ class FishingPlugin(Star):
                         message += self.hextech_service.render_offers(state, actor_id)
                     except Exception as exc:
                         logger.error(f"重置成功但展示候选失败: {exc}")
-                        message += "候选已保存，请使用 /海克斯 查看；无需再次重置。"
+                        message += "卡片已备好，请发送 /海克斯 查看，无需再次重置。"
                 else:
                     message = {"no_credits": "❌ 没有可用的海克斯重置次数。",
                                "conflict": "❌ 海克斯状态刚刚发生变化，本次未扣次数，请重试。",
@@ -1215,7 +1215,7 @@ class FishingPlugin(Star):
         if action in {"", "查看"}:
             state, _ = self.hextech_service.ensure_daily_state(actor_id)
             if state is None:
-                yield event.plain_result("❌ 当前无法生成海克斯候选卡。")
+                yield event.plain_result("❌ 暂时无法准备海克斯卡片，请稍后再试。")
             else:
                 yield event.plain_result(self.hextech_service.render_offers(state, str(actor_id)))
             return
@@ -1223,10 +1223,10 @@ class FishingPlugin(Star):
         if action in {"刷新", "重抽"}:
             state, status = self.hextech_service.reroll(actor_id)
             if status == "created" and state is not None:
-                message = "今日候选已生成，首次展示不消耗刷新次数。\n\n"
+                message = "今天的海克斯已备好，首次查看不消耗刷新次数。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "rerolled" and state is not None:
-                message = "✅ 已刷新整组三张候选卡。\n\n"
+                message = "✅ 三张海克斯已全部换新。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "limit_reached" and state is not None:
                 message = "今日两次刷新机会已用完。\n\n"
@@ -1235,14 +1235,14 @@ class FishingPlugin(Star):
                 message = "已选择今日海克斯卡，不能再刷新。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             else:
-                message = "❌ 当前无法刷新海克斯候选卡。"
+                message = "❌ 暂时无法刷新海克斯，请稍后再试。"
             yield event.plain_result(message)
             return
 
         if action in {"1", "2", "3"}:
             state, status = self.hextech_service.choose(actor_id, int(action))
             if status == "created" and state is not None:
-                message = "今日候选刚生成，请先查看卡片后再选择。\n\n"
+                message = "今天的海克斯刚刚备好，请先看看卡片再选择。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "selected" and state is not None:
                 message = f"✅ 已选择第 {int(action)} 张海克斯卡，今日效果已生效。\n\n"
@@ -1496,7 +1496,7 @@ class FishingPlugin(Star):
     @filter.command("修复", alias={"修复鱼竿"})
     @_hextech_prompt_after_command
     async def repair_rod(self, event: AstrMessageEvent):
-        """修复鱼竿耐久度。用法：修复 [鱼竿ID]"""
+        """修复鱼竿耐久度。用法：修复 [鱼竿编号]"""
         async for r in inventory_handlers.repair_rod(self, event):
             yield r
 
@@ -1784,14 +1784,14 @@ class FishingPlugin(Star):
     @filter.command("红包详情", alias={"查看红包"})
     @_hextech_prompt_after_command
     async def red_packet_details(self, event: AstrMessageEvent):
-        """查看红包详情。用法：红包详情 [红包ID]"""
+        """查看红包详情。用法：红包详情 [红包编号]"""
         async for r in red_packet_handlers.red_packet_details(self, event):
             yield r
 
     @filter.command("撤回红包", alias={"撤销红包", "取消红包"})
     @_hextech_prompt_after_command
     async def revoke_red_packet(self, event: AstrMessageEvent):
-        """撤回红包并退还未领取的金额。用法：撤回红包 [红包ID]"""
+        """撤回红包并退还未领取的金额。用法：撤回红包 [红包编号]"""
         async for r in red_packet_handlers.revoke_red_packet(self, event):
             yield r
 
@@ -2512,7 +2512,7 @@ class FishingPlugin(Star):
     @filter.command("全体发放道具")
     @_hextech_prompt_after_command
     async def reward_all_items(self, event: AstrMessageEvent):
-        """[管理员] 给所有玩家发放道具。用法：全体发放道具 道具ID 数量"""
+        """[管理员] 给所有玩家发放道具。用法：全体发放道具 道具编号 数量"""
         async for r in admin_handlers.reward_all_items(self, event):
             yield r
 
@@ -2639,7 +2639,7 @@ class FishingPlugin(Star):
     @filter.command("确认借款")
     @_hextech_prompt_after_command
     async def confirm_loan(self, event: AstrMessageEvent):
-        """确认别人发起的借款申请。用法：确认借款 #借条ID"""
+        """确认别人发起的借款申请。用法：确认借款 #借条编号"""
         async for r in self.loan_handlers.handle_confirm_loan(event, []):
             yield r
 
@@ -2683,14 +2683,14 @@ class FishingPlugin(Star):
     @filter.command("放入展示柜", alias={"展示柜放入"})
     @_hextech_prompt_after_command
     async def put_in_showcase(self, event: AstrMessageEvent):
-        """将装备放入展示柜。用法：/放入展示柜 <装备短码>"""
+        """将装备放入展示柜。用法：/放入展示柜 <装备编号>"""
         async for r in showcase_handlers.put_in_showcase(self, event):
             yield r
 
     @filter.command("取出展示柜", alias={"展示柜取出"})
     @_hextech_prompt_after_command
     async def take_out_showcase(self, event: AstrMessageEvent):
-        """将装备从展示柜移回背包。用法：/取出展示柜 <装备短码>"""
+        """将装备从展示柜移回背包。用法：/取出展示柜 <装备编号>"""
         async for r in showcase_handlers.take_out_showcase(self, event):
             yield r
 
@@ -2704,7 +2704,7 @@ class FishingPlugin(Star):
     @filter.command("展示柜颜色", alias={"展示柜主题", "设置展示柜颜色"})
     @_hextech_prompt_after_command
     async def set_showcase_theme(self, event: AstrMessageEvent):
-        """设置单个展示位置颜色。用法：/展示柜颜色 <位置编号或装备短码> <颜色>"""
+        """设置单个展示位置颜色。用法：/展示柜颜色 <位置编号或装备编号> <颜色>"""
         async for r in showcase_handlers.set_showcase_theme(self, event):
             yield r
 

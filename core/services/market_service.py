@@ -218,7 +218,7 @@ class MarketService:
         if not user_commodity or user_commodity.user_id != user_id:
             return {"success": False, "message": "大宗商品不存在或不属于你"}
         if user_commodity.quantity < quantity:
-            return {"success": False, "message": f"数量不足，您只有 {user_commodity.quantity} 份"}
+            return {"success": False, "message": f"数量不足，你只有 {user_commodity.quantity} 份"}
         
         commodity_template = self.exchange_repo.get_commodity_by_id(user_commodity.commodity_id)
         item_template_id = user_commodity.commodity_id
@@ -287,7 +287,7 @@ class MarketService:
 
         seller = self.user_repo.get_by_id(user_id)
         if not seller:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 计算并检查上架税
         tax_rate = self.config.get("market", {}).get("listing_tax_rate", 0.02)
@@ -432,7 +432,7 @@ class MarketService:
         """
         buyer = self.user_repo.get_by_id(buyer_id)
         if not buyer:
-            return {"success": False, "message": "购买者用户不存在"}
+            return {"success": False, "message": "找不到买家的玩家资料"}
 
         listing = self.market_repo.get_listing_by_id(market_id)
         if not listing:
@@ -468,7 +468,7 @@ class MarketService:
                     seller.coins -= listing.price
                     self.user_repo.update(buyer)
                     self.user_repo.update(seller)
-                    return {"success": False, "message": "您需要先开通交易所账户才能购买大宗商品"}
+                    return {"success": False, "message": "你需要先开通交易所账户才能购买大宗商品"}
 
                 # 如果没有腐败时间，使用默认值（兼容旧数据）
                 expires_at = listing.expires_at or datetime.now() + timedelta(days=3)
@@ -519,7 +519,7 @@ class MarketService:
             message = f"✅ 成功购买【{listing.item_name}{quality_text}】{quantity_text}，花费 {listing.price} 金币！"
             # 如果是鱼类，提示用户去水族箱查收
             if listing.item_type == "fish":
-                message += "\n🐠 请前往水族箱查收您的鱼类！"
+                message += "\n🐠 请前往水族箱查收你的鱼类！"
             
             return {"success": True, "message": message}
 
@@ -582,7 +582,7 @@ class MarketService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         listing = self.market_repo.get_listing_by_id(market_id)
         if not listing:

@@ -472,7 +472,7 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
     if config:
         new_state.setdefault("config", {}).update(config)
     if direction not in DELTAS or new_state.get("status") != "active":
-        return {"success": False, "state": new_state, "message": "方向无效或本局已结束。", "event": None, "rewards": {}}
+        return {"success": False, "state": new_state, "message": "无法朝这个方向移动，或本次探险已经结束。", "event": None, "rewards": {}}
     pending = new_state.get("pending_target")
     if pending and pending.get("direction") != direction:
         new_state["pending_target"] = None
@@ -558,7 +558,7 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
     elif new_state["actions"] >= int(new_state["max_actions"]):
         new_state["status"] = "returned"
     warning = "🚨 氧气不足！剩余{}，请寻找补给或 /回头结算。\n".format(new_state["oxygen"]) if 0 < int(new_state["oxygen"]) < 20 else ""
-    message = "🛟 氧气耗尽，已触发救援。" if auto_rescue else warning + "{}｜氧气{} (-{})".format(rewards["message"], new_state["oxygen"], cost)
+    message = "🛟 氧气耗尽，救援队已将你带回。" if auto_rescue else warning + "{}｜氧气{} (-{})".format(rewards["message"], new_state["oxygen"], cost)
     rewards["rescue_loss"] = rescue_loss
     return {"success": True, "state": new_state, "message": message,
             "event": event, "rewards": rewards, "auto_rescue": auto_rescue,

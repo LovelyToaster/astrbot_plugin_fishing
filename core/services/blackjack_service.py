@@ -235,7 +235,7 @@ class BlackjackService:
     def set_message_mode(self, mode: str) -> Dict[str, Any]:
         """设置消息模式"""
         if mode not in ["image", "text"]:
-            return {"success": False, "message": "❌ 无效的消息模式，请使用 'image' 或 'text'"}
+            return {"success": False, "message": "❌ 显示方式没填对，请使用 'image' 或 'text'"}
         
         self.message_mode = mode
         mode_name = "图片模式" if mode == "image" else "文本模式"
@@ -336,7 +336,7 @@ class BlackjackService:
         
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在，请先注册"}
+            return {"success": False, "message": "❌ 还没有玩家资料，请先发送 /注册"}
         
         if is_player_banker:
             # 玩家开庄模式
@@ -494,7 +494,7 @@ class BlackjackService:
         
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在，请先注册"}
+            return {"success": False, "message": "❌ 还没有玩家资料，请先发送 /注册"}
         
         if not user.can_afford(bet_amount):
             return {"success": False, "message": f"❌ 金币不足！当前 {user.coins:,} 金币"}
@@ -1089,7 +1089,7 @@ class BlackjackService:
         # 检查余额
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在"}
+            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
         
         double_cost = current.split_bet if current.playing_split_hand else current.bet_amount
         if not user.can_afford(double_cost):
@@ -1185,7 +1185,7 @@ class BlackjackService:
         # 检查余额
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在"}
+            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
         
         split_cost = current.bet_amount
         if not user.can_afford(split_cost):
@@ -1273,7 +1273,7 @@ class BlackjackService:
         insurance_cost = player.bet_amount // 2
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在"}
+            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
         
         if not user.can_afford(insurance_cost):
             return {"success": False, "message": f"❌ 保险费用 {insurance_cost:,} 金币，余额不足"}

@@ -284,7 +284,7 @@ class GameMechanicsService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 检查是否已有预测结果
         if user.wipe_bomb_forecast:
@@ -388,7 +388,7 @@ class GameMechanicsService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证投入金额
         if contribution_amount <= 0:
@@ -902,7 +902,7 @@ class GameMechanicsService:
     def start_wheel_of_fate(self, user_id: str, entry_fee: int) -> Dict[str, Any]:
         """开始一局“命运之轮”游戏。"""
         user = self.user_repo.get_by_id(user_id)
-        if not user: return {"success": False, "message": "用户不存在"}
+        if not user: return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         # 检查 User 对象是否具有所需属性，提供向后兼容性
         if not all(hasattr(user, attr) for attr in ['in_wheel_of_fate', 'wof_last_action_time', 'last_wof_play_time', 'wof_plays_today', 'last_wof_date']):
@@ -1138,7 +1138,7 @@ class GameMechanicsService:
                        f"你失去了本局累计的所有金币，本次入场费 {entry} 金币已损失。")
         else:
             message = (f"✅ [CQ:at,qq={user_id}] 明智的选择！ "
-                       f"你成功将 {prize} 金币带回了家，本次游戏净赚 {prize - entry} 金币。")
+                       f"你已将 {prize} 金币带回了家，本次游戏净赚 {prize - entry} 金币。")
         if extra > 0:
             word = "返还" if is_awaiting else "额外结算"
             message += f"\n🎴 海克斯{word} {extra} 金币。"
@@ -1198,7 +1198,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "thief_not_found"},
             )
-            return {"success": False, "message": "偷窃者用户不存在"}
+            return {"success": False, "message": "偷窃者找不到玩家资料，请确认已注册"}
 
         victim = self.user_repo.get_by_id(victim_id)
         if not victim:
@@ -1209,7 +1209,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "victim_not_found"},
             )
-            return {"success": False, "message": "目标用户不存在"}
+            return {"success": False, "message": "找不到这位玩家"}
 
         # 0. 首先检查偷窃CD
         cooldown_seconds = self.config.get("steal", {}).get("cooldown_seconds", 14400) # 默认4小时
@@ -1430,7 +1430,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "empty_pond"},
             )
-            return {"success": False, "message": f"目标用户【{victim.nickname}】的鱼塘是空的！"}
+            return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘是空的！"}
 
         # 3. 随机选择一条鱼偷取
         victim_coins_chance = get_user_coins_chance_by_repo(
@@ -1773,7 +1773,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "user_not_found"},
             )
-            return {"success": False, "message": "使用者用户不存在"}
+            return {"success": False, "message": "使用者找不到玩家资料，请确认已注册"}
     
         victim = self.user_repo.get_by_id(victim_id)
         if not victim:
@@ -1784,7 +1784,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "victim_not_found"},
             )
-            return {"success": False, "message": "目标用户不存在"}
+            return {"success": False, "message": "找不到这位玩家"}
     
         # 0. 检查电鱼CD
         cooldown_seconds = self.config.get("electric_fish", {}).get("cooldown_seconds", 7200) # 默认2小时
@@ -1995,7 +1995,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "empty_pond"},
             )
-            return {"success": False, "message": f"目标用户【{victim.nickname}】的鱼塘是空的！"}
+            return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘是空的！"}
         
         total_fish_count = sum(item.quantity for item in victim_inventory)
         if total_fish_count < 100:
@@ -2006,7 +2006,7 @@ class GameMechanicsService:
                 success=False,
                 details={"reason": "not_enough_fish", "fish_count": total_fish_count},
             )
-            return {"success": False, "message": f"目标用户【{victim.nickname}】的鱼塘里鱼太少了（{total_fish_count}/100），电不到什么好东西，还是放过他吧。"}
+            return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘里鱼太少了（{total_fish_count}/100），电不到什么好东西，还是放过他吧。"}
 
         fish_templates = None
         victim_coins_chance = None
@@ -2568,7 +2568,7 @@ class GameMechanicsService:
         """
         target = self.user_repo.get_by_id(target_id)
         if not target:
-            return {"success": False, "message": "目标用户不存在"}
+            return {"success": False, "message": "找不到这位玩家"}
 
         protection_buff = self.buff_repo.get_active_by_user_and_type(
             target_id, "STEAL_PROTECTION_BUFF"
@@ -2629,7 +2629,7 @@ class GameMechanicsService:
         """
         target = self.user_repo.get_by_id(target_id)
         if not target:
-            return {"has_protection": False, "target_name": "未知用户", "message": "目标用户不存在"}
+            return {"has_protection": False, "target_name": "未知玩家", "message": "找不到这位玩家"}
 
         protection_buff = self.buff_repo.get_active_by_user_and_type(
             target_id, "STEAL_PROTECTION_BUFF"
@@ -2684,7 +2684,7 @@ class GameMechanicsService:
         """处理骰宝（押大小）游戏的核心逻辑"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在。"}
+            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册。"}
 
         # 1. 冷却时间检查 (例如：5秒)
         cooldown_seconds = 5

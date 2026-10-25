@@ -349,7 +349,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         current_accessory = self.inventory_repo.get_user_equipped_accessory(user_id)
         if not current_accessory:
             return {"success": True, "accessory": None}
@@ -371,7 +371,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         owned_titles = self.inventory_repo.get_user_titles(user_id)
         if not owned_titles:
             return {"success": True, "titles": []}
@@ -393,7 +393,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         owned_titles = self.inventory_repo.get_user_titles(user_id)
         if title_id not in owned_titles:
             return {"success": False, "message": "你没有这个称号，无法使用"}
@@ -411,7 +411,7 @@ class UserService:
         
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         title = self.item_template_repo.get_title_by_name(title_name)
         if not title:
@@ -434,7 +434,7 @@ class UserService:
         
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         title = self.item_template_repo.get_title_by_name(title_name)
         if not title:
@@ -477,7 +477,7 @@ class UserService:
         }
         
         self.item_template_repo.add_title_template(title_data)
-        return {"success": True, "message": f"✅ 成功创建称号 '{name}' (ID: {next_id})", "title_id": next_id}
+        return {"success": True, "message": f"✅ 成功创建称号 '{name}' (编号：{next_id})", "title_id": next_id}
 
     def get_all_titles_for_admin(self) -> Dict[str, Any]:
         """
@@ -500,7 +500,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在", "coins": 0, "premium_currency": 0}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册", "coins": 0, "premium_currency": 0}
         return {
             "success": True,
             "coins": user.coins,
@@ -518,7 +518,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         user.coins = amount
         self.user_repo.update(user)
         return {
@@ -547,12 +547,12 @@ class UserService:
         # 获取转账方用户
         from_user = self.user_repo.get_by_id(from_user_id)
         if not from_user:
-            return {"success": False, "message": "转账方用户不存在"}
+            return {"success": False, "message": "找不到转账方的玩家资料"}
         
         # 获取接收方用户
         to_user = self.user_repo.get_by_id(to_user_id)
         if not to_user:
-            return {"success": False, "message": "接收方用户不存在"}
+            return {"success": False, "message": "找不到收款方的玩家资料"}
         
         # 计算转账手续费
         tax_config = self.config.get("tax", {})
@@ -603,7 +603,7 @@ class UserService:
         if tax_amount > 0:
             message += f"💸 转账手续费（{int(transfer_tax_rate*100)}%）：{tax_amount} 金币\n"
             message += f"📊 扣除总计：{total_cost} 金币\n"
-        message += f"💳 您的余额：{from_user.coins} 金币"
+        message += f"💳 你的余额：{from_user.coins} 金币"
         
         return {
             "success": True,
@@ -613,7 +613,7 @@ class UserService:
     def get_tax_record(self, user_id: str) -> Dict[str, Any]:
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         tax_records = self.log_repo.get_tax_records(user_id)
         if not tax_records:
             return {"success": True, "records": []}
@@ -673,7 +673,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         equipped_rod = None
         if user.equipped_rod_instance_id:
@@ -738,7 +738,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         allowed_fields = [
             'nickname', 'coins', 'premium_currency', 'total_fishing_count',
@@ -784,7 +784,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌ 用户不存在，请先注册"}
+            return {"success": False, "message": "❌ 还没有玩家资料，请先发送 /注册"}
         
         # 验证新昵称
         if not isinstance(new_nickname, str) or len(new_nickname.strip()) == 0:
@@ -797,7 +797,7 @@ class UserService:
         
         # 检查是否与当前昵称相同
         if user.nickname == new_nickname:
-            return {"success": False, "message": f"❌ 您的昵称已经是 {new_nickname}，无需更改"}
+            return {"success": False, "message": f"❌ 你的昵称已经是 {new_nickname}，无需更改"}
         
         old_nickname = user.nickname or user_id
         user.nickname = new_nickname
@@ -822,7 +822,7 @@ class UserService:
             包含操作结果的字典
         """
         if not self.user_repo.check_exists(user_id):
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         success = self.user_repo.delete_user(user_id)
         if success:
             return {"success": True, "message": "用户删除成功"}
@@ -842,7 +842,7 @@ class UserService:
         try:
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 获取鱼类库存
             fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
@@ -978,7 +978,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         try:
             if item_type == "fish":
@@ -1048,7 +1048,7 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         try:
             if item_type == "fish":
@@ -1166,11 +1166,11 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, rod_instance_id)
         if not instance:
-            return {"success": False, "message": "鱼竿实例不存在或不属于该用户"}
+            return {"success": False, "message": "鱼竿实例不存在或不属于这位玩家"}
 
         if "refine_level" in updates:
             rl = updates.get("refine_level")
@@ -1211,11 +1211,11 @@ class UserService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         instance = self.inventory_repo.get_user_accessory_instance_by_id(user_id, accessory_instance_id)
         if not instance:
-            return {"success": False, "message": "饰品实例不存在或不属于该用户"}
+            return {"success": False, "message": "饰品实例不存在或不属于这位玩家"}
 
         if "refine_level" in updates:
             rl = updates.get("refine_level")

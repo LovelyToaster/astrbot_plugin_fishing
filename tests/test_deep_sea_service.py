@@ -365,7 +365,7 @@ class DeepSeaServiceTests(unittest.TestCase):
         with patch.object(deep_sea_legacy_service_module, "select_event", return_value="fish_school") as draw:
             failed = self.service.explore("u1", "safe")
             self.assertFalse(failed["success"])
-            self.assertIn("终态与货舱已冻结", failed["message"])
+            self.assertIn("本次收获已保留", failed["message"])
             self.assertEqual(draw.call_count, 1)
             with self.repo.transaction("u1") as tx:
                 frozen = tx.get_active()
@@ -378,7 +378,7 @@ class DeepSeaServiceTests(unittest.TestCase):
 
             still_full = self.service.explore("u1", "adventure")
             self.assertFalse(still_full["success"])
-            self.assertIn("终态保持冻结", still_full["message"])
+            self.assertIn("本次收获已保留", still_full["message"])
             self.assertEqual(draw.call_count, 1)
             with self.repo.transaction("u1") as tx:
                 after_retry_failure = tx.get_active()
@@ -798,7 +798,7 @@ class DeepSeaServiceTests(unittest.TestCase):
         self.assertEqual(result["settlement"]["base_coins"], 500)
         self.assertEqual(result["settlement"]["extra_coins"], 91)
         self.assertEqual(result["settlement"]["premium"], 3)
-        self.assertTrue(result["message"].startswith("🛟 氧气耗尽，已触发救援"))
+        self.assertTrue(result["message"].startswith("🛟 氧气耗尽，救援队已将你带回"))
         self.assertIn("救援损失额外战利品：金币10", result["message"])
         self.assertNotIn("寻找补给", result["message"])
 
@@ -825,7 +825,7 @@ class DeepSeaServiceTests(unittest.TestCase):
             conn.close()
         failed = self.v3_service.retreat("u1")
         self.assertFalse(failed["success"])
-        self.assertIn("全部奖励已冻结", failed["message"])
+        self.assertIn("本次收获已保留", failed["message"])
         with self.repo.transaction("u1") as tx:
             frozen = tx.get_active()
             snapshot = json.loads(json.dumps(frozen["pending_settlement"]["state"]))

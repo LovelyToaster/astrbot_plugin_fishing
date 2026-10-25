@@ -33,9 +33,9 @@ async def user_backpack(plugin: "FishingPlugin", event: AstrMessageEvent):
             
             if total_items > 200:
                 yield event.plain_result(
-                    f"⚠️ 检测到您的背包有 {total_items} 个物品！\n"
+                    f"⚠️ 检测到你的背包有 {total_items} 个物品！\n"
                     "💡 物品过多可能导致图片生成较慢或失败，建议先清理背包。\n"
-                    "📝 您也可以使用「鱼竿」「饰品」「鱼饵」「道具」命令分类查看。\n"
+                    "📝 你也可以使用「鱼竿」「饰品」「鱼饵」「道具」命令分类查看。\n"
                     "⏳ 正在生成背包图片，请稍候..."
                 )
 
@@ -63,7 +63,7 @@ async def user_backpack(plugin: "FishingPlugin", event: AstrMessageEvent):
                     "🧹 建议及时清理背包：\n"
                     "• /出售所有鱼竿 - 快速清理鱼竿\n"
                     "• /出售所有饰品 - 快速清理饰品\n"
-                    "• /出售 [ID] - 出售指定装备\n\n"
+                    "• /出售 [编号] - 出售指定装备\n\n"
                     "📝 使用分类命令查看完整列表：\n"
                     "• /鱼竿 - 查看所有鱼竿（自动过滤）\n"
                     "• /饰品 - 查看所有饰品（自动过滤）\n"
@@ -88,7 +88,7 @@ async def user_backpack(plugin: "FishingPlugin", event: AstrMessageEvent):
                 "• 如果问题持续存在，请联系管理员"
             )
     else:
-        yield event.plain_result("❌ 您还没有注册，请先使用 /注册 命令注册。")
+        yield event.plain_result("❌ 你还没有注册，请先使用 /注册 命令注册。")
 
 
 async def pond(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -122,12 +122,12 @@ async def pond(plugin: "FishingPlugin", event: AstrMessageEvent):
                     quality_display = ""
                     if quality_level == 1:
                         quality_display = " ✨高品质"
-                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{fish['actual_value']}金币 / 个） ID: {fcode}\n"
+                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{fish['actual_value']}金币 / 个） 编号：{fcode}\n"
         message += f"\n🐟 总鱼数：{pond_fish['stats']['total_count']} 条\n"
         message += f"💰 总价值：{pond_fish['stats']['total_value']} 金币\n"
         yield event.plain_result(message)
     else:
-        yield event.plain_result("🐟 您的鱼塘是空的，快去钓鱼吧！")
+        yield event.plain_result("🐟 你的鱼塘是空的，快去钓鱼吧！")
 
 
 async def peek_pond(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -198,7 +198,7 @@ async def peek_pond(plugin: "FishingPlugin", event: AstrMessageEvent):
                     if quality_level == 1:
                         quality_display = " ✨高品质"
                     actual_value = fish.get('actual_value', fish.get('base_value', 0))
-                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{actual_value}金币 / 个） ID: {fcode}\n"
+                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{actual_value}金币 / 个） 编号：{fcode}\n"
         message += f"\n🐟 总鱼数：{pond_fish['stats']['total_count']} 条\n"
         message += f"💰 总价值：{pond_fish['stats']['total_value']} 金币\n"
         yield event.plain_result(message)
@@ -211,7 +211,7 @@ async def pond_capacity(plugin: "FishingPlugin", event: AstrMessageEvent):
     user_id = plugin._get_effective_user_id(event)
     pond_capacity = plugin.inventory_service.get_user_fish_pond_capacity(user_id)
     if pond_capacity["success"]:
-        message = f"🐠 您的鱼塘容量为 {pond_capacity['current_fish_count']} / {pond_capacity['fish_pond_capacity']} 条鱼。"
+        message = f"🐠 你的鱼塘容量为 {pond_capacity['current_fish_count']} / {pond_capacity['fish_pond_capacity']} 条鱼。"
         yield event.plain_result(message)
     else:
         yield event.plain_result("❌ 出错啦！请稍后再试。")
@@ -281,11 +281,11 @@ async def rod(plugin: "FishingPlugin", event: AstrMessageEvent):
         if is_filtered:
             message += "\n\n🧹 建议及时清理低品质鱼竿：\n"
             message += "• /出售所有鱼竿 - 快速清理低品质鱼竿\n"
-            message += "• /出售 [鱼竿ID] - 出售指定鱼竿"
+            message += "• /出售 [鱼竿编号] - 出售指定鱼竿"
 
         yield event.plain_result(message)
     else:
-        yield event.plain_result("🎣 您还没有鱼竿，快去商店购买或抽奖获得吧！")
+        yield event.plain_result("🎣 你还没有鱼竿，快去商店购买或抽奖获得吧！")
 
 
 async def bait(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -299,7 +299,7 @@ async def bait(plugin: "FishingPlugin", event: AstrMessageEvent):
         for bait in bait_info["baits"]:
             bait_id = int(bait.get("bait_id", 0) or 0)
             bcode = f"B{bait_id}" if bait_id else "B0"
-            message += f" - {bait['name']} x {bait['quantity']} (稀有度: {format_rarity_display(bait['rarity'])}) ID: {bcode}\n"
+            message += f" - {bait['name']} x {bait['quantity']} (稀有度: {format_rarity_display(bait['rarity'])}) 编号：{bcode}\n"
             if bait["duration_minutes"] > 0:
                 message += f"   - 持续时间: {bait['duration_minutes']} 分钟\n"
             if bait["effect_description"]:
@@ -307,7 +307,7 @@ async def bait(plugin: "FishingPlugin", event: AstrMessageEvent):
             message += "\n"
         yield event.plain_result(message)
     else:
-        yield event.plain_result("🐟 您还没有鱼饵，快去商店购买或抽奖获得吧！")
+        yield event.plain_result("🐟 你还没有鱼饵，快去商店购买或抽奖获得吧！")
 
 
 async def items(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -320,13 +320,13 @@ async def items(plugin: "FishingPlugin", event: AstrMessageEvent):
             item_id = int(it.get("item_id", 0) or 0)
             dcode = f"D{item_id}" if item_id else "D0"
             consumable_text = "消耗品" if it.get("is_consumable") else "非消耗"
-            message += f" - {it['name']} x {it['quantity']} (稀有度: {format_rarity_display(it['rarity'])}，{consumable_text}) ID: {dcode}\n"
+            message += f" - {it['name']} x {it['quantity']} (稀有度: {format_rarity_display(it['rarity'])}，{consumable_text}) 编号：{dcode}\n"
             if it.get("effect_description"):
                 message += f"   - 效果: {it['effect_description']}\n"
             message += "\n"
         yield event.plain_result(message)
     else:
-        yield event.plain_result("📦 您还没有道具。")
+        yield event.plain_result("📦 你还没有道具。")
 
 
 async def use_item(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -424,26 +424,26 @@ async def accessories(plugin: "FishingPlugin", event: AstrMessageEvent):
         if is_filtered:
             message += "\n\n🧹 建议及时清理低品质饰品：\n"
             message += "• /出售所有饰品 - 快速清理低品质饰品\n"
-            message += "• /出售 [饰品ID] - 出售指定饰品"
+            message += "• /出售 [饰品编号] - 出售指定饰品"
 
         yield event.plain_result(message)
     else:
-        yield event.plain_result("💍 您还没有饰品，快去商店购买或抽奖获得吧！")
+        yield event.plain_result("💍 你还没有饰品，快去商店购买或抽奖获得吧！")
 
 
 async def refine_help(plugin: "FishingPlugin", event: AstrMessageEvent):
     """精炼系统帮助（当前版本）"""
-    help_message = """🔨 精炼系统指南（当前版本）
+    help_message = """🔨 精炼指南
 
 ═══════════════════════════════════
 📖 核心规则
 ═══════════════════════════════════
 
-• 精炼对象：鱼竿、饰品（同模板之间精炼）
+• 可精炼鱼竿和饰品，需要同款装备作为材料
 • 等级范围：1级 → 10级（目前的满级）
-• 消耗条件：同模板材料 + 金币
+• 消耗条件：同款装备 + 金币
 • 每次只升1级：精N → 精N+1
-• 材料选择：优先使用"未装备、精炼等级最低"的同模板实例；永不使用正在装备的作为材料
+• 材料选择：优先使用"未装备、精炼等级最低"的同款装备；永不使用正在装备的作为材料
 
 成功：
 • 目标等级+1，消耗1件材料与对应金币
@@ -482,7 +482,7 @@ async def refine_help(plugin: "FishingPlugin", event: AstrMessageEvent):
 • 售价 = 基础价(按稀有度) × 精炼等级乘数
 • 基础价（示例）：1★=100，2★=500，3★=2000，4★=5000，5★=10000
 • 精炼乘数（示例）：1→10级：1.0, 1.6, 3.0, 6.0, 12.0, 25.0, 55.0, 125.0, 280.0, 660.0
-• 设计目标：收益随等级近指数增长，高精炼装备可覆盖成本并获得显著利润
+• 装备回收价随精炼等级提高
 • 出售所有会逐件按该规则计价，跳过正在装备的物品
 • 玩家市场价格由卖家自定，不受该公式限制
 
@@ -515,10 +515,10 @@ async def refine_help(plugin: "FishingPlugin", event: AstrMessageEvent):
 📝 命令用法
 ═══════════════════════════════════
 
-• /精炼鱼竿 [鱼竿ID]
-• /精炼饰品 [饰品ID]
-• 需要至少两件同模板装备（目标 + 材料）
-• 查看背包以确认实例ID：/背包、/鱼竿、/饰品
+• /精炼鱼竿 [鱼竿编号]
+• /精炼饰品 [饰品编号]
+• 需要至少两件同款装备（一件精炼，一件作材料）
+• 查看装备编号：/背包、/鱼竿、/饰品
 
 """
 
@@ -531,7 +531,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要使用的物品ID，例如：/使用 R1A2B（鱼竿）、/使用 A3C4D（饰品）、/使用 D1（道具）、/使用 B2（鱼饵）\n💡 道具支持数量参数：/使用 D1 10（使用10个道具）"
+            "❌ 请指定要使用的物品编号，例如：/使用 R1A2B（鱼竿）、/使用 A3C4D（饰品）、/使用 D1（道具）、/使用 B2（鱼饵）\n💡 道具支持数量：/使用 D1 10（使用10个道具）"
         )
         return
 
@@ -540,7 +540,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n• B开头：鱼饵（如 B2）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n• B开头：鱼饵（如 B2）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -564,7 +564,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
             type_name = "鱼竿" if equipment_type == "rod" else "饰品"
         else:
             yield event.plain_result(
-                "❌ 请使用正确的物品ID：R开头为鱼竿，A开头为饰品，D开头为道具，B开头为鱼饵"
+                "❌ 请使用正确的物品编号：R开头为鱼竿，A开头为饰品，D开头为道具，B开头为鱼饵"
             )
             return
 
@@ -580,7 +580,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
         if not equipment_info or not equipment_info.get(
             "rods" if target_type == "rod" else "accessories"
         ):
-            yield event.plain_result(f"❌ 您还没有{type_name}，请先购买或抽奖获得。")
+            yield event.plain_result(f"❌ 你还没有{type_name}，请先购买或抽奖获得。")
             return
 
         # 解析实例ID
@@ -592,7 +592,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
             )
 
         if instance_id is None:
-            yield event.plain_result(f"❌ 无效的{type_name}ID，请检查后重试。")
+            yield event.plain_result(f"❌ {type_name}编号没填对，请查看背包中的编号。")
             return
 
         # 装备物品
@@ -611,7 +611,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
         try:
             item_id = int(token[1:])
         except Exception:
-            yield event.plain_result("❌ 无效的道具ID，请检查后重试。")
+            yield event.plain_result("❌ 道具编号没填对，请核对后再试。")
             return
 
         # 处理数量参数
@@ -636,7 +636,7 @@ async def use_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equipm
         try:
             bait_id = int(token[1:])
         except Exception:
-            yield event.plain_result("❌ 无效的鱼饵ID，请检查后重试。")
+            yield event.plain_result("❌ 鱼饵编号没填对，请核对后再试。")
             return
 
         # 使用鱼饵
@@ -654,7 +654,7 @@ async def use_bait(plugin: "FishingPlugin", event: AstrMessageEvent):
     user_id = plugin._get_effective_user_id(event)
     bait_info = plugin.inventory_service.get_user_bait_inventory(user_id)
     if not bait_info or not bait_info["baits"]:
-        yield event.plain_result("❌ 您还没有鱼饵，请先购买或抽奖获得。")
+        yield event.plain_result("❌ 你还没有鱼饵，请先购买或抽奖获得。")
         return
     args = event.message_str.split(" ")
     if len(args) < 2:
@@ -688,7 +688,7 @@ async def refine_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -705,7 +705,7 @@ async def refine_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
             target_type = equipment_type
             type_name = "鱼竿" if equipment_type == "rod" else "饰品"
         else:
-            yield event.plain_result("❌ 请使用正确的装备ID：R开头为鱼竿，A开头为饰品")
+            yield event.plain_result("❌ 请使用正确的装备编号：R开头为鱼竿，A开头为饰品")
             return
 
     # 解析实例ID
@@ -717,7 +717,7 @@ async def refine_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
         )
 
     if instance_id is None:
-        yield event.plain_result(f"❌ 无效的{type_name}ID，请检查后重试。")
+        yield event.plain_result(f"❌ {type_name}编号没填对，请查看背包中的编号。")
         return
 
     # 精炼物品
@@ -736,7 +736,7 @@ async def sell_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要出售的物品ID，例如：/出售 R1A2B（鱼竿）、/出售 A3C4D（饰品）、/出售 D1（道具）\n💡 道具支持数量参数：/出售 D1 10（出售10个道具）或 /出售 D1 一千（支持中文数字）"
+            "❌ 请指定要出售的物品编号，例如：/出售 R1A2B（鱼竿）、/出售 A3C4D（饰品）、/出售 D1（道具）\n💡 道具支持数量：/出售 D1 10（出售10个道具）或 /出售 D1 一千（支持中文数字）"
         )
         return
 
@@ -745,7 +745,7 @@ async def sell_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n• D开头：道具（如 D1）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -766,7 +766,7 @@ async def sell_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
             type_name = "鱼竿" if equipment_type == "rod" else "饰品"
         else:
             yield event.plain_result(
-                "❌ 请使用正确的物品ID：R开头为鱼竿，A开头为饰品，D开头为道具"
+                "❌ 请使用正确的物品编号：R开头为鱼竿，A开头为饰品，D开头为道具"
             )
             return
 
@@ -776,7 +776,7 @@ async def sell_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
         try:
             item_id = int(token[1:])
         except ValueError:
-            yield event.plain_result("❌ 无效的道具ID，请检查后重试。")
+            yield event.plain_result("❌ 道具编号没填对，请核对后再试。")
             return
 
         # 解析数量参数
@@ -811,7 +811,7 @@ async def sell_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
         )
 
     if instance_id is None:
-        yield event.plain_result(f"❌ 无效的{type_name}ID，请检查后重试。")
+        yield event.plain_result(f"❌ {type_name}编号没填对，请查看背包中的编号。")
         return
 
     # 出售物品
@@ -832,7 +832,7 @@ async def lock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要锁定的装备ID，例如：/锁定 R1A2B 或 /锁定 A3C4D"
+            "❌ 请指定要锁定的装备编号，例如：/锁定 R1A2B 或 /锁定 A3C4D"
         )
         return
 
@@ -841,7 +841,7 @@ async def lock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -858,7 +858,7 @@ async def lock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
             target_type = equipment_type
             type_name = "鱼竿" if equipment_type == "rod" else "饰品"
         else:
-            yield event.plain_result("❌ 请使用正确的装备ID：R开头为鱼竿，A开头为饰品")
+            yield event.plain_result("❌ 请使用正确的装备编号：R开头为鱼竿，A开头为饰品")
             return
 
     # 解析实例ID
@@ -870,7 +870,7 @@ async def lock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equip
         )
 
     if instance_id is None:
-        yield event.plain_result(f"❌ 无效的{type_name}ID，请检查后重试。")
+        yield event.plain_result(f"❌ {type_name}编号没填对，请查看背包中的编号。")
         return
 
     # 锁定物品
@@ -891,7 +891,7 @@ async def unlock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
     args = event.message_str.split(" ")
     if len(args) < 2:
         yield event.plain_result(
-            "❌ 请指定要解锁的装备ID，例如：/解锁 R1A2B 或 /解锁 A3C4D"
+            "❌ 请指定要解锁的装备编号，例如：/解锁 R1A2B 或 /解锁 A3C4D"
         )
         return
 
@@ -900,7 +900,7 @@ async def unlock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的物品ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看您的物品短码"
+            "❌ 请填写背包中显示的物品编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n• A开头：饰品（如 A7K3Q）\n\n💡 提示：使用 /背包 查看你的物品编号"
         )
         return
 
@@ -917,7 +917,7 @@ async def unlock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
             target_type = equipment_type
             type_name = "鱼竿" if equipment_type == "rod" else "饰品"
         else:
-            yield event.plain_result("❌ 请使用正确的装备ID：R开头为鱼竿，A开头为饰品")
+            yield event.plain_result("❌ 请使用正确的装备编号：R开头为鱼竿，A开头为饰品")
             return
 
     # 解析实例ID
@@ -929,7 +929,7 @@ async def unlock_equipment(plugin: "FishingPlugin", event: AstrMessageEvent, equ
         )
 
     if instance_id is None:
-        yield event.plain_result(f"❌ 无效的{type_name}ID，请检查后重试。")
+        yield event.plain_result(f"❌ {type_name}编号没填对，请查看背包中的编号。")
         return
 
     # 解锁物品
@@ -948,7 +948,7 @@ async def coins(plugin: "FishingPlugin", event: AstrMessageEvent):
     """查看用户金币信息"""
     user_id = plugin._get_effective_user_id(event)
     if user := plugin.user_repo.get_by_id(user_id):
-        msg = f"💰 您的金币余额：{user.coins:,} 金币"
+        msg = f"💰 你的金币余额：{user.coins:,} 金币"
         
         # 检查是否有欠款
         total_debt = plugin.loan_service.get_total_debt(user_id)
@@ -959,16 +959,16 @@ async def coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         
         yield event.plain_result(msg)
     else:
-        yield event.plain_result("❌ 您还没有注册，请先使用 /注册 命令注册。")
+        yield event.plain_result("❌ 你还没有注册，请先使用 /注册 命令注册。")
 
 
 async def premium(plugin: "FishingPlugin", event: AstrMessageEvent):
     """查看用户高级货币信息"""
     user_id = plugin._get_effective_user_id(event)
     if user := plugin.user_repo.get_by_id(user_id):
-        yield event.plain_result(f"💎 您的高级货币余额：{user.premium_currency}")
+        yield event.plain_result(f"💎 你的高级货币余额：{user.premium_currency}")
     else:
-        yield event.plain_result("❌ 您还没有注册，请先使用 /注册 命令注册。")
+        yield event.plain_result("❌ 你还没有注册，请先使用 /注册 命令注册。")
 
 async def repair_rod(plugin: "FishingPlugin", event: AstrMessageEvent):
     """修复鱼竿耐久度"""
@@ -992,11 +992,11 @@ async def repair_rod(plugin: "FishingPlugin", event: AstrMessageEvent):
 📝 命令用法
 ══════════════════════════════════
 
-• /修复 [鱼竿ID]
+• /修复 [鱼竿编号]
 • 示例：/修复 R1A2B
 
 💡 提示：
-• 使用 /鱼竿 查看您的鱼竿列表和ID
+• 使用 /鱼竿 查看你的鱼竿列表和编号
 • 精炼成功会自动恢复耐久度
 • 5星及以上鱼竿精炼到10级可获得无限耐久
 """
@@ -1008,20 +1008,20 @@ async def repair_rod(plugin: "FishingPlugin", event: AstrMessageEvent):
     # 检查是否为数字ID（旧格式）
     if token.isdigit():
         yield event.plain_result(
-            "❌ 请使用正确的鱼竿ID！\n\n📝 短码格式：\n• R开头：鱼竿（如 R2N9C）\n\n💡 提示：使用 /鱼竿 查看您的鱼竿短码"
+            "❌ 请填写鱼竿列表中显示的编号。\n\n📝 编号说明：\n• R开头：鱼竿（如 R2N9C）\n\n💡 提示：使用 /鱼竿 查看你的鱼竿编号"
         )
         return
 
     # 检查是否为鱼竿
     if not token.startswith("R"):
-        yield event.plain_result("❌ 只能修复鱼竿，请使用R开头的鱼竿ID")
+        yield event.plain_result("❌ 只能修复鱼竿，请使用R开头的鱼竿编号")
         return
 
     # 解析鱼竿实例ID
     instance_id = plugin.inventory_service.resolve_rod_instance_id(user_id, token)
 
     if instance_id is None:
-        yield event.plain_result("❌ 无效的鱼竿ID，请检查后重试。")
+        yield event.plain_result("❌ 鱼竿编号没填对，请核对后再试。")
         return
 
     # 修复鱼竿

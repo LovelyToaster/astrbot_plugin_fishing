@@ -47,7 +47,7 @@ class ShowcaseService:
 
     @staticmethod
     def _invalid_token_message() -> str:
-        return "无效的装备短码！格式如：R1（鱼竿）或 A1（饰品）"
+        return "装备编号没填对，例如：R1（鱼竿）或 A1（饰品）"
 
     @staticmethod
     def _capacity(user: Any) -> int:
@@ -80,7 +80,7 @@ class ShowcaseService:
         """将一件未展示的装备放入第一个空槽位。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         item_type, instance_id = self.resolve_token(token)
         if not item_type or instance_id is None:
@@ -139,14 +139,14 @@ class ShowcaseService:
 
         return {
             "success": True,
-            "message": f"成功将装备【{item_name}】（短码：{str(token).strip().upper()}）放入展示柜！",
+            "message": f"已将装备【{item_name}】（编号：{str(token).strip().upper()}）放入展示柜！",
         }
 
     def take_out_showcase(self, user_id: str, token: str) -> Dict[str, Any]:
         """将装备从展示柜取回背包，并恢复放入前的锁定状态。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         item_type, instance_id = self.resolve_token(token)
         if not item_type or instance_id is None:
@@ -164,14 +164,14 @@ class ShowcaseService:
 
         return {
             "success": True,
-            "message": f"已成功将装备（短码：{str(token).strip().upper()}）从展示柜取出，已移回背包。",
+            "message": f"已将装备（编号：{str(token).strip().upper()}）取回背包。",
         }
 
     def set_signature(self, user_id: str, signature: str) -> Dict[str, Any]:
         """设置展示柜个性签名。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         value = (signature or "").strip()
         if len(value) > 30:
@@ -213,7 +213,7 @@ class ShowcaseService:
         """设置指定展示位置的预设主题；支持位置编号或装备短码。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         value = str(theme or "").strip()
         if not value:
@@ -230,7 +230,7 @@ class ShowcaseService:
         if slot_index is None:
             return {
                 "success": False,
-                "message": "未找到该展示位置。请使用1开始的位置编号，或使用展示柜中的装备短码。",
+                "message": "找不到这个展示位置。请填写从1开始的位置编号，或展示柜里的装备编号。",
             }
 
         normalized = normalize_showcase_theme(value)
@@ -290,7 +290,7 @@ class ShowcaseService:
         """组装渲染所需数据；无效关系只跳过，不让图片生成失败。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         capacity = self._capacity(user)
         slots = [None] * capacity

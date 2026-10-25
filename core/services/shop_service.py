@@ -179,7 +179,7 @@ class ShopService:
         # 获取用户信息
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         # 库存检查
         if item.get("stock_total") is not None:
@@ -193,7 +193,7 @@ class ShopService:
             if purchased_total + quantity > item["per_user_limit"]:
                 remaining = item["per_user_limit"] - purchased_total
                 if remaining <= 0:
-                    return {"success": False, "message": f"该商品限购 {item['per_user_limit']} 个，您已购买完毕"}
+                    return {"success": False, "message": f"该商品限购 {item['per_user_limit']} 个，你已购买完毕"}
                 else:
                     return {"success": False, "message": f"超过个人限购，还可购买 {remaining} 个"}
         
@@ -207,7 +207,7 @@ class ShopService:
             if purchased_today + quantity > item["per_user_daily_limit"]:
                 remaining = item["per_user_daily_limit"] - purchased_today
                 if remaining <= 0:
-                    return {"success": False, "message": f"该商品每日限购 {item['per_user_daily_limit']} 个，您今日已购买完毕"}
+                    return {"success": False, "message": f"该商品每日限购 {item['per_user_daily_limit']} 个，你今日已购买完毕"}
                 else:
                     return {"success": False, "message": f"超过今日限购，今日还可购买 {remaining} 个"}
         

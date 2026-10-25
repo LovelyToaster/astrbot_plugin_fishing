@@ -557,7 +557,7 @@ class ExchangeHandlers:
 
             if not user or not user.exchange_account_status:
                 yield event.plain_result(
-                    "您尚未开通交易所账户，请使用【交易所 开户】命令开户。"
+                    "你尚未开通交易所账户，请使用【交易所 开户】命令开户。"
                 )
                 return
 
@@ -734,7 +734,7 @@ class ExchangeHandlers:
 
             inventory = result["inventory"]
             if not inventory:
-                yield event.plain_result("您的交易所库存为空。")
+                yield event.plain_result("你的交易所库存为空。")
                 return
 
             market_status = self.exchange_service.get_market_status()
@@ -934,7 +934,7 @@ class ExchangeHandlers:
                 ]
 
                 if not commodity_items:
-                    yield event.plain_result(f"❌ 您没有 {commodity_name}")
+                    yield event.plain_result(f"❌ 你没有 {commodity_name}")
                     return
 
                 total_quantity = sum(item.quantity for item in commodity_items)

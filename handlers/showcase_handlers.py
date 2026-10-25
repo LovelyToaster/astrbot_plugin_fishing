@@ -74,7 +74,7 @@ async def put_in_showcase(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.strip().split()
 
     if len(args) < 2:
-        yield event.plain_result("❌ 用法：/放入展示柜 <装备短码>\n💡 示例：/放入展示柜 R1 或 /放入展示柜 A2\n说明：使用 /背包 查看装备短码。")
+        yield event.plain_result("❌ 用法：/放入展示柜 <装备编号>\n💡 示例：/放入展示柜 R1 或 /放入展示柜 A2\n说明：使用 /背包 查看装备编号。")
         return
 
     token = args[1].strip()
@@ -92,7 +92,7 @@ async def take_out_showcase(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.strip().split()
 
     if len(args) < 2:
-        yield event.plain_result("❌ 用法：/取出展示柜 <装备短码>\n💡 示例：/取出展示柜 R1 或 /取出展示柜 A2")
+        yield event.plain_result("❌ 用法：/取出展示柜 <装备编号>\n💡 示例：/取出展示柜 R1 或 /取出展示柜 A2")
         return
 
     token = args[1].strip()
@@ -132,7 +132,7 @@ async def set_showcase_theme(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
     if len(args) < 3:
         yield event.plain_result(
-            "❌ 用法：/展示柜颜色 <位置编号或装备短码> <颜色>\n"
+            "❌ 用法：/展示柜颜色 <位置编号或装备编号> <颜色>\n"
             "💡 示例：/展示柜颜色 1 樱粉 或 /展示柜颜色 R1 樱粉\n\n"
             + plugin.showcase_service.get_theme_options()
         )

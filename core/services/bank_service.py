@@ -338,7 +338,7 @@ class BankService:
 
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return False, "❌ 用户不存在", None
+            return False, "❌ 找不到玩家资料，请确认已注册", None
 
         if user.coins < amount:
             return False, f"❌ 金币不足，当前金币：{user.coins:,}", None
@@ -394,7 +394,7 @@ class BankService:
 
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return False, "❌ 用户不存在", None
+            return False, "❌ 找不到玩家资料，请确认已注册", None
 
         if user.coins < amount:
             return False, f"❌ 金币不足，当前金币：{user.coins:,}", None
@@ -440,7 +440,7 @@ class BankService:
                 f"🕐 到期时间：{self.game_day_hours * days:.1f} 现实小时\n"
                 f"📈 执行利率：{interest_rate*100:.2f}%\n"
                 f"🎁 预计利息：{estimated_interest:,} 金币\n"
-                f"🔖 存款 ID: #{record_id}\n"
+                f"🔖 存款 编号：#{record_id}\n"
                 f"📊 定期余额：{account.fixed_balance:,} 金币"
             ), record
         except Exception as e:
@@ -504,7 +504,7 @@ class BankService:
         )
 
         if not fixed_records:
-            return False, "❌ 您没有定期存款"
+            return False, "❌ 你没有定期存款"
 
         # 找出已到期的存款
         matured_records = [r for r in fixed_records if r.is_matured()]
@@ -512,7 +512,7 @@ class BankService:
         if not matured_records:
             # 没有到期的，显示最近 5 条快到期的
             sorted_records = sorted(fixed_records, key=lambda r: r.end_date or datetime.now())[:5]
-            message = "💡 您的定期存款尚未到期\n\n📅 最近到期的定期存款:\n"
+            message = "💡 你的定期存款尚未到期\n\n📅 最近到期的定期存款:\n"
             for i, record in enumerate(sorted_records, 1):
                 if record.end_date:
                     # 确保两个 datetime 都是时区无知的再相减
@@ -578,7 +578,7 @@ class BankService:
         # 防御性检查
         if account.fixed_balance < total_fixed_amount:
             logger.error(f"定期余额不足：{account.fixed_balance} < {total_fixed_amount}")
-            return False, "❌ 系统错误：定期余额不足"
+            return False, "❌ 定期存款余额不足，暂时无法取出，请联系管理员核对"
 
         account.fixed_balance -= total_fixed_amount
         self.bank_repo.update_account(account)

@@ -186,7 +186,7 @@ class DeepSeaHandlerTests(unittest.TestCase):
             with self.subTest(direction=direction):
                 self.plugin = FakePlugin()
                 result = self.run_handler(handler, f"{direction} 多余参数")
-                self.assertIn("不接受参数", result[0])
+                self.assertIn("直接发送这条指令即可", result[0])
                 self.assertEqual(self.plugin.deep_sea_service.calls, [])
 
     def test_retreat_and_status_commands(self):

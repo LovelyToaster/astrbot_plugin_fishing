@@ -77,7 +77,7 @@ class ExchangeInventoryService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 检查商品是否存在
             if commodity_id not in self.commodities:
@@ -164,7 +164,7 @@ class ExchangeInventoryService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 检查商品是否存在
             if commodity_id not in self.commodities:
@@ -175,7 +175,7 @@ class ExchangeInventoryService:
             commodity_items = [item for item in inventory if item.commodity_id == commodity_id]
             
             if not commodity_items:
-                return {"success": False, "message": f"您没有 {self.commodities[commodity_id]['name']}"}
+                return {"success": False, "message": f"你没有 {self.commodities[commodity_id]['name']}"}
             
             # 检查商品是否已腐败，并分别计算价值
             now = datetime.now()
@@ -311,7 +311,7 @@ class ExchangeInventoryService:
             # 获取商品实例
             commodity_item = self.exchange_repo.get_user_commodity_by_instance_id(instance_id)
             if not commodity_item:
-                return {"success": False, "message": "商品实例不存在"}
+                return {"success": False, "message": "找不到这件商品，请查看交易所背包"}
             
             # 检查数量
             if commodity_item.quantity < quantity:
@@ -329,7 +329,7 @@ class ExchangeInventoryService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 获取用户库存
             inventory = self.exchange_repo.get_user_commodities(user_id)
@@ -504,7 +504,7 @@ class ExchangeInventoryService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 检查商品是否存在
             if commodity_id not in self.commodities:
@@ -515,7 +515,7 @@ class ExchangeInventoryService:
             commodity_items = [item for item in inventory if item.commodity_id == commodity_id]
             
             if not commodity_items:
-                return {"success": False, "message": f"您没有 {self.commodities[commodity_id]['name']}"}
+                return {"success": False, "message": f"你没有 {self.commodities[commodity_id]['name']}"}
             
             # 获取当前市场价格：先查今日，无则查昨日；仍无则失败
             today = datetime.now().date()

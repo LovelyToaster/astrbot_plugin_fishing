@@ -62,7 +62,7 @@ async def state(self: "FishingPlugin", event: AstrMessageEvent):
     )
 
     if not user_data:
-        yield event.plain_result('❌ 用户不存在，请先发送"注册"来开始游戏')
+        yield event.plain_result('❌ 还没有玩家资料，请先发送"注册"来开始游戏')
         return
     # 生成状态图像
     image = await draw_state_image(user_data, self.data_dir, avatar_config)
@@ -78,7 +78,7 @@ async def fishing_log(self: "FishingPlugin", event: AstrMessageEvent):
         if result["success"]:
             records = result["records"]
             if not records:
-                yield event.plain_result("❌ 您还没有钓鱼记录。")
+                yield event.plain_result("❌ 你还没有钓鱼记录。")
                 return
             message = "【📜 钓鱼记录】：\n"
             for record in records:

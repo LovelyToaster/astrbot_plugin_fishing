@@ -452,7 +452,7 @@ async def sicbo_help(plugin: "FishingPlugin", event: AstrMessageEvent):
 ⚠️ 豹子杀大小：出现豹子时，大小单双全输
 💰 支持中文数字：如 "10万" = "100000"
 
-祝您好运！🍀"""
+祝你好运！🍀"""
             yield event.plain_result(help_message)
     except Exception as e:
         yield event.plain_result(f"❌ 获取帮助失败：{str(e)}")

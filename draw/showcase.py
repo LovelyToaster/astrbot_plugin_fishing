@@ -357,7 +357,7 @@ def draw_showcase_image(
     # 区域标题
     section_y = outer + header_height + 18
     draw.text((outer, section_y + 6), "展示物件", font=name_font, fill=text_primary)
-    hint = "展示柜装备不会计入背包，可用短码取回"
+    hint = "柜中装备可按编号取回背包"
     hint_x = IMG_WIDTH - outer - _text_size(draw, hint, tiny_font)[0]
     draw.text((hint_x, section_y + 10), hint, font=tiny_font, fill=text_muted)
 
@@ -403,14 +403,14 @@ def draw_showcase_image(
             )
             draw.text(
                 (center_x, y1 + 101),
-                f"位置 {index + 1} · 空槽位",
+                f"位置 {index + 1} · 待展示",
                 font=body_font,
                 fill=slot_colors["text_secondary"],
                 anchor="mm",
             )
             draw.text(
                 (center_x, y1 + 128),
-                "/放入展示柜 短码",
+                "/放入展示柜 编号",
                 font=tiny_font,
                 fill=slot_colors["text_muted"],
                 anchor="mm",
@@ -461,14 +461,14 @@ def draw_showcase_image(
             for line_index, line in enumerate(attributes):
                 draw.text((x1 + 17, y1 + 103 + line_index * 18), line, font=tiny_font, fill=slot_accent)
         else:
-            draw.text((x1 + 17, y1 + 106), "基础属性稳定", font=tiny_font, fill=slot_text_muted)
+            draw.text((x1 + 17, y1 + 106), "暂无额外属性", font=tiny_font, fill=slot_text_muted)
         draw.line((x1 + 17, y2 - 35, x2 - 17, y2 - 35), fill=slot_colors["divider"], width=1)
-        draw.text((x1 + 17, y2 - 24), "展示保护中", font=tiny_font, fill=slot_colors["lock_text"])
+        draw.text((x1 + 17, y2 - 24), "展示中，防止误售", font=tiny_font, fill=slot_colors["lock_text"])
 
     footer_y = grid_y + grid_height + 20
     footer = (outer, footer_y, IMG_WIDTH - outer, footer_y + footer_height)
     draw.rounded_rectangle(footer, radius=14, fill=colors["footer_fill"], outline=colors["footer_border"], width=1)
-    footer_text = "取出装备：/取出展示柜 短码    |    修改宣言：/展示柜签名 文本"
+    footer_text = "取出装备：/取出展示柜 编号    |    修改宣言：/展示柜签名 文本"
     draw.text(((footer[0] + footer[2]) // 2, footer[1] + footer_height // 2), footer_text, font=tiny_font, fill=text_secondary, anchor="mm")
 
     return image

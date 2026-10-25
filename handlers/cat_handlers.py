@@ -41,7 +41,7 @@ class CatHandlers:
 • /领养猫咪 [名字] - 花费500金币领养一只猫咪
 • /我的猫咪 - 查看你拥有的所有猫咪
 • /猫咪状态 [编号] - 查看指定猫咪的详细状态
-• /喂猫 [编号] [鱼ID] - 用鱼喂猫（高星级鱼可能触发升星）
+• /喂猫 [编号] [鱼类编号] - 用鱼喂猫（高星级鱼可能触发升星）
 • /逗猫 [编号] - 陪猫咪玩耍恢复心情
 • /一键喂猫 - 自动用最高星鱼喂所有猫咪
 • /一键逗猫 - 逗所有猫咪恢复心情
@@ -55,7 +55,7 @@ class CatHandlers:
 经验: 鱼稀有度
 心情: 4星以上开始有
 
-使用「鱼塘」命令查看鱼ID"""
+使用「鱼塘」命令查看鱼类编号"""
         yield event.plain_result(message)
 
     async def adopt_cat(self, event: AstrMessageEvent):
@@ -74,7 +74,7 @@ class CatHandlers:
 
         msg = f"""【领养猫咪】
 
-恭喜！您领养了一只 {cat_tpl.name}
+恭喜！你领养了一只 {cat_tpl.name}
 
 名字: {cat.nickname}
 星级: {cat.star}星
@@ -92,7 +92,7 @@ class CatHandlers:
         cats = self.cat_service.list_user_cats(user_id)
 
         if not cats:
-            yield event.plain_result("【我的猫咪】\n\n您还没有领养猫咪，使用「领养猫咪」开始吧")
+            yield event.plain_result("【我的猫咪】\n\n你还没有领养猫咪，使用「领养猫咪」开始吧")
             return
 
         msg = "【我的猫咪】\n\n"
@@ -131,7 +131,7 @@ class CatHandlers:
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
@@ -195,7 +195,7 @@ class CatHandlers:
             return
 
         if len(args) < 3:
-            yield event.plain_result("请指定要喂的鱼ID，使用「鱼塘」命令查看鱼ID")
+            yield event.plain_result("请指定要喂的鱼类编号，使用「鱼塘」命令查看鱼类编号")
             return
 
         try:
@@ -210,12 +210,12 @@ class CatHandlers:
             else:
                 fish_id = int(fish_id_str)
         except ValueError:
-            yield event.plain_result("鱼类ID格式错误")
+            yield event.plain_result("鱼类编号格式错误")
             return
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
@@ -279,7 +279,7 @@ class CatHandlers:
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
@@ -322,7 +322,7 @@ class CatHandlers:
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
@@ -355,14 +355,14 @@ class CatHandlers:
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
         cat.nickname = new_name
         self.cat_service.cat_repo.update_cat_instance(cat)
 
-        yield event.plain_result(f"✨ 您的猫咪改名为「{new_name}」了")
+        yield event.plain_result(f"✨ 你的猫咪改名为「{new_name}」了")
 
     async def release_cat(self, event: AstrMessageEvent):
         user_id = self.plugin._get_effective_user_id(event)
@@ -380,13 +380,13 @@ class CatHandlers:
 
         cats = self.cat_service.list_user_cats(user_id)
         if cat_index < 0 or cat_index >= len(cats):
-            yield event.plain_result("猫咪编号不存在")
+            yield event.plain_result("找不到这只猫咪，请查看猫窝中的编号。")
             return
 
         cat = cats[cat_index]
         self.cat_service.cat_repo.remove_cat_instance(cat.cat_instance_id)
 
-        yield event.plain_result(f"您放生了「{cat.nickname}」，愿它找到好的归宿")
+        yield event.plain_result(f"你放生了「{cat.nickname}」，愿它找到好的归宿")
 
     async def batch_play_with_cats(self, event: AstrMessageEvent):
         user_id = self.plugin._get_effective_user_id(event)

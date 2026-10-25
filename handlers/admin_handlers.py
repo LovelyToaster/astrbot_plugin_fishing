@@ -69,7 +69,7 @@ async def modify_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     user = plugin.user_repo.get_by_id(target_user_id)
     if not user:
-        yield event.plain_result("❌ 用户不存在或未注册，请检查后重试。")
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     user.premium_currency = int(premium)
     plugin.user_repo.update(user)
@@ -100,7 +100,7 @@ async def reward_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     user = plugin.user_repo.get_by_id(target_user_id)
     if not user:
-        yield event.plain_result("❌ 用户不存在或未注册，请检查后重试。")
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     user.premium_currency += int(premium)
     plugin.user_repo.update(user)
@@ -131,7 +131,7 @@ async def deduct_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     user = plugin.user_repo.get_by_id(target_user_id)
     if not user:
-        yield event.plain_result("❌ 用户不存在或未注册，请检查后重试。")
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     if int(premium) > user.premium_currency:
         yield event.plain_result("❌ 扣除的高级货币不能超过用户当前拥有数量")
@@ -298,7 +298,7 @@ async def reward_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
 
     if (current_coins := plugin.user_service.get_user_currency(target_user_id)) is None:
-        yield event.plain_result("❌ 用户不存在或未注册，请检查后重试。")
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     if result := plugin.user_service.modify_user_coins(
         target_user_id, int(current_coins.get("coins") + coins)
@@ -331,7 +331,7 @@ async def deduct_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
 
     if (current_coins := plugin.user_service.get_user_currency(target_user_id)) is None:
-        yield event.plain_result("❌ 用户不存在或未注册，请检查后重试。")
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     if int(coins) > current_coins.get("coins"):
         yield event.plain_result("❌ 扣除的金币数量不能超过用户当前拥有的金币数量")
@@ -430,8 +430,8 @@ async def impersonate_start(plugin: "FishingPlugin", event: AstrMessageEvent):
     if admin_id in plugin.impersonation_map:
         target_user_id = plugin.impersonation_map[admin_id]
         target_user = plugin.user_repo.get_by_id(target_user_id)
-        nickname = target_user.nickname if target_user else "未知用户"
-        yield event.plain_result(f"您当前正在代理用户: {nickname} ({target_user_id})")
+        nickname = target_user.nickname if target_user else "未知玩家"
+        yield event.plain_result(f"你当前正在代理用户: {nickname} ({target_user_id})")
         return
 
     # 解析目标用户ID（支持@和用户ID两种方式）
@@ -444,13 +444,13 @@ async def impersonate_start(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     target_user = plugin.user_repo.get_by_id(target_user_id)
     if not target_user:
-        yield event.plain_result("❌ 目标用户不存在。")
+        yield event.plain_result("❌ 找不到这位玩家。")
         return
 
     plugin.impersonation_map[admin_id] = target_user_id
     nickname = target_user.nickname
     yield event.plain_result(
-        f"✅ 您已成功代理用户: {nickname} ({target_user_id})。\n现在您发送的所有游戏指令都将以该用户的身份执行。\n使用 /代理下线 结束代理。"
+        f"✅ 你已成功代理用户: {nickname} ({target_user_id})。\n现在你发送的所有游戏指令都将以这位玩家的身份执行。\n使用 /代理下线 结束代理。"
     )
 
 
@@ -459,9 +459,9 @@ async def impersonate_stop(plugin: "FishingPlugin", event: AstrMessageEvent):
     admin_id = event.get_sender_id()
     if admin_id in plugin.impersonation_map:
         del plugin.impersonation_map[admin_id]
-        yield event.plain_result("✅ 您已成功结束代理。")
+        yield event.plain_result("✅ 你已成功结束代理。")
     else:
-        yield event.plain_result("❌ 您当前没有在代理任何用户。")
+        yield event.plain_result("❌ 你当前没有在代理任何用户。")
 
 
 async def reward_all_items(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -469,7 +469,7 @@ async def reward_all_items(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split(" ")
     if len(args) < 4:
         yield event.plain_result(
-            "❌ 请指定道具类型、道具ID和数量，例如：/全体发放道具 item 1 5"
+            "❌ 请指定道具类型、道具编号和数量，例如：/全体发放道具 item 1 5"
         )
         return
 
@@ -479,7 +479,7 @@ async def reward_all_items(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     # 验证道具ID
     if not item_id_str.isdigit():
-        yield event.plain_result("❌ 道具ID必须是数字，请检查后重试。")
+        yield event.plain_result("❌ 道具编号必须是数字，请检查后重试。")
         return
     item_id = int(item_id_str)
 
@@ -509,7 +509,7 @@ async def reward_all_items(plugin: "FishingPlugin", event: AstrMessageEvent):
         item_template = plugin.item_template_repo.get_accessory_by_id(item_id)
 
     if not item_template:
-        yield event.plain_result(f"❌ 道具不存在，请检查道具ID和类型。")
+        yield event.plain_result(f"❌ 道具不存在，请检查道具编号和类型。")
         return
 
     # 获取所有用户ID
@@ -535,7 +535,7 @@ async def reward_all_items(plugin: "FishingPlugin", event: AstrMessageEvent):
             failed_count += 1
             logger.error(f"给用户 {user_id} 发放道具失败: {e}")
 
-    item_name = getattr(item_template, "name", f"ID:{item_id}")
+    item_name = getattr(item_template, "name", f"编号：{item_id}")
     yield event.plain_result(
         f"✅ 全体发放道具完成！\n📦 道具：{item_name} x{quantity}\n✅ 成功：{success_count} 位用户\n❌ 失败：{failed_count} 位用户"
     )

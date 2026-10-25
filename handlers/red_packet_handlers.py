@@ -54,7 +54,7 @@ async def send_red_packet(plugin: "FishingPlugin", event: AstrMessageEvent):
             "🧧 发红包使用说明\n\n"
             "【指令格式】\n"
             "/发红包 [金额] [数量] [类型] [口令]\n\n"
-            "【参数说明】\n"
+            "【填写说明】\n"
             "金额：必填，最低100金币（支持中文）\n"
             "数量：选填，默认1个（支持中文）\n"
             "类型：选填，可选 拼手气/口令\n"
@@ -172,13 +172,13 @@ async def red_packet_details(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split()
     
     if len(args) < 2:
-        yield event.plain_result("❌ 请指定红包ID\n用法：/红包详情 [红包ID]")
+        yield event.plain_result("❌ 请指定红包编号\n用法：/红包详情 [红包编号]")
         return
     
     try:
         packet_id = int(args[1])
     except ValueError:
-        yield event.plain_result("❌ 红包ID必须是数字")
+        yield event.plain_result("❌ 红包编号必须是数字")
         return
     
     result = plugin.red_packet_service.get_red_packet_details(packet_id)
@@ -210,13 +210,13 @@ async def revoke_red_packet(plugin: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split()
     
     if len(args) < 2:
-        yield event.plain_result("❌ 请指定红包ID\n用法：/撤回红包 [红包ID]")
+        yield event.plain_result("❌ 请指定红包编号\n用法：/撤回红包 [红包编号]")
         return
     
     try:
         packet_id = int(args[1])
     except ValueError:
-        yield event.plain_result("❌ 红包ID必须是数字")
+        yield event.plain_result("❌ 红包编号必须是数字")
         return
     
     # 检查是否为机器人管理员

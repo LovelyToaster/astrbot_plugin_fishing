@@ -87,7 +87,7 @@ class FishingHandlers:
         user_id = self.plugin._get_effective_user_id(event)
         user = self.plugin.user_repo.get_by_id(user_id)
         if not user:
-            yield event.plain_result("❌ 您还没有注册，请先使用 /注册 命令注册。")
+            yield event.plain_result("❌ 你还没有注册，请先使用 /注册 命令注册。")
             return
         # 检查用户钓鱼CD
         lst_time = user.last_fishing_time
@@ -102,7 +102,7 @@ class FishingHandlers:
         now = _normalize_now_for(lst_time)
         if lst_time and (now - lst_time).total_seconds() < cooldown_seconds:
             wait_time = cooldown_seconds - (now - lst_time).total_seconds()
-            yield event.plain_result(f"⏳ 您还需要等待 {int(wait_time)} 秒才能再次钓鱼。")
+            yield event.plain_result(f"⏳ 你还需要等待 {int(wait_time)} 秒才能再次钓鱼。")
             return
         fishing_cost = self._get_fishing_cost(user)
         result = self.fishing_service.go_fish(user_id)
@@ -141,7 +141,7 @@ class FishingHandlers:
                     status_icons.append("🔑")
                 status_text = " ".join(status_icons) if status_icons else ""
                 message += (
-                    f"区域名称: {zone['name']} (ID: {zone['zone_id']}) {status_text}\n"
+                    f"区域名称: {zone['name']} (编号：{zone['zone_id']}) {status_text}\n"
                 )
                 message += f"描述: {zone['description']}\n"
                 message += f"💰 钓鱼消耗: {zone.get('fishing_cost', 10)} 金币/次\n"
@@ -170,12 +170,12 @@ class FishingHandlers:
                 if quota > 0:
                     message += f"本周期剩余稀有鱼类数量: {remaining_rare}/{quota}\n"
                 message += "\n"
-            message += "使用「/钓鱼区域 ID」命令切换钓鱼区域。\n"
+            message += "使用「/钓鱼区域编号」命令切换钓鱼区域。\n"
             yield event.plain_result(message)
             return
         zone_id = args[1]
         if not zone_id.isdigit():
-            yield event.plain_result("❌ 钓鱼区域 ID 必须是数字，请检查后重试。")
+            yield event.plain_result("❌ 钓鱼区域编号 必须是数字，请检查后重试。")
             return
         zone_id = int(zone_id)
 
@@ -185,9 +185,9 @@ class FishingHandlers:
 
         if zone_id not in valid_zone_ids:
             yield event.plain_result(
-                f"❌ 无效的钓鱼区域 ID。有效ID为: {', '.join(map(str, valid_zone_ids))}"
+                f"❌ 钓鱼区域编号没填对。可选编号： {', '.join(map(str, valid_zone_ids))}"
             )
-            yield event.plain_result("💡 请使用「/钓鱼区域 <ID>」命令指定区域ID")
+            yield event.plain_result("💡 请使用「/钓鱼区域 <编号>」命令指定区域ID")
             return
 
         # 切换用户的钓鱼区域
@@ -211,7 +211,7 @@ class FishingHandlers:
 
         pokedex_list = pokedex_data.get("pokedex", [])
         if not pokedex_list:
-            yield event.plain_result("❌ 您还没有捕捉到任何鱼类，快去钓鱼吧！")
+            yield event.plain_result("❌ 你还没有捕捉到任何鱼类，快去钓鱼吧！")
             return
 
         user_info = self.plugin.user_repo.get_by_id(user_id)

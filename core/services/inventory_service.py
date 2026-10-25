@@ -295,7 +295,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         # 获取用户的鱼库存
         fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
         if not fish_inventory:
@@ -378,7 +378,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
         total_value = 0
@@ -448,7 +448,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证并去重稀有度列表
         if not rarities:
@@ -549,7 +549,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         total_value = 0
         sold_items = {
@@ -741,7 +741,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证鱼竿是否属于该用户
         user_rods = self.inventory_repo.get_user_rod_instances(user_id)
@@ -787,7 +787,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取用户的鱼竿库存
         user_rods = self.inventory_repo.get_user_rod_instances(user_id)
@@ -830,7 +830,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证饰品是否属于该用户
         user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
@@ -874,7 +874,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取用户的饰品库存
         user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
@@ -934,7 +934,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         equip_item_name = ""
         equip_item_id = None
         # 验证物品归属
@@ -991,7 +991,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 检查是否有此鱼饵
         bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id)
@@ -1016,7 +1016,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
         return {
             "success": True,
@@ -1030,7 +1030,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         upgrade_path = self.config.get("pond_upgrades", [])
         current_capacity = user.fish_pond_capacity
@@ -1072,7 +1072,7 @@ class InventoryService:
         # 检查用户是否存在
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 精炼费用表 (1-10级)
         refine_costs = {
@@ -1649,7 +1649,7 @@ class InventoryService:
 
         # 如果没有任何可用材料
         if available_candidates == 0:
-            return {"success": False, "message": "❌ 没有可用于精炼的材料（需要至少1个未装备的同模板装备）"}
+            return {"success": False, "message": "❌ 没有可用的精炼材料，需要至少1件未装备的同款装备"}
 
         # 如果没找到合适的候选品（通常是金币不足），返回更友好的错误
         if min_cost is None:
@@ -1735,7 +1735,7 @@ class InventoryService:
 
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         item_inventory = self.inventory_repo.get_user_item_inventory(user_id)
         available_quantity = item_inventory.get(item_id, 0)
@@ -1794,7 +1794,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         try:
             # 获取用户道具持有情况与所有道具模板
@@ -1814,7 +1814,7 @@ class InventoryService:
                 continue
 
         if not money_bag_templates:
-            return {"success": True, "message": "🎒 您当前没有可开启的钱袋", "total_gained": 0, "opened_bags": 0}
+            return {"success": True, "message": "🎒 你当前没有可开启的钱袋", "total_gained": 0, "opened_bags": 0}
 
         # 统计用户拥有的钱袋
         owned_money_bags = []
@@ -1824,7 +1824,7 @@ class InventoryService:
                 owned_money_bags.append((tpl, quantity))
 
         if not owned_money_bags:
-            return {"success": True, "message": "🎒 您当前没有可开启的钱袋", "total_gained": 0, "opened_bags": 0}
+            return {"success": True, "message": "🎒 你当前没有可开启的钱袋", "total_gained": 0, "opened_bags": 0}
 
         # 获取金币效果处理器
         effect_handler = self.effect_manager.get_effect("ADD_COINS")
@@ -1884,7 +1884,7 @@ class InventoryService:
 
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         inv = self.inventory_repo.get_user_item_inventory(user_id)
         owned_qty = inv.get(item_id, 0)
@@ -1920,14 +1920,14 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 验证鱼竿是否属于该用户
         user_rods = self.inventory_repo.get_user_rod_instances(user_id)
         rod_to_lock = next((r for r in user_rods if r.rod_instance_id == rod_instance_id), None)
         
         if not rod_to_lock:
-            return {"success": False, "message": "鱼竿不存在或不属于您"}
+            return {"success": False, "message": "鱼竿不存在或不属于你"}
 
         if rod_to_lock.is_locked:
             return {"success": False, "message": "该鱼竿已经锁定"}
@@ -1951,14 +1951,14 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 验证鱼竿是否属于该用户
         user_rods = self.inventory_repo.get_user_rod_instances(user_id)
         rod_to_unlock = next((r for r in user_rods if r.rod_instance_id == rod_instance_id), None)
         
         if not rod_to_unlock:
-            return {"success": False, "message": "鱼竿不存在或不属于您"}
+            return {"success": False, "message": "鱼竿不存在或不属于你"}
 
         if not rod_to_unlock.is_locked:
             return {"success": False, "message": "该鱼竿未锁定"}
@@ -1986,14 +1986,14 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 验证饰品是否属于该用户
         user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
         accessory_to_lock = next((a for a in user_accessories if a.accessory_instance_id == accessory_instance_id), None)
         
         if not accessory_to_lock:
-            return {"success": False, "message": "饰品不存在或不属于您"}
+            return {"success": False, "message": "饰品不存在或不属于你"}
 
         if accessory_to_lock.is_locked:
             return {"success": False, "message": "该饰品已经锁定"}
@@ -2017,14 +2017,14 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 验证饰品是否属于该用户
         user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
         accessory_to_unlock = next((a for a in user_accessories if a.accessory_instance_id == accessory_instance_id), None)
         
         if not accessory_to_unlock:
-            return {"success": False, "message": "饰品不存在或不属于您"}
+            return {"success": False, "message": "饰品不存在或不属于你"}
 
         if not accessory_to_unlock.is_locked:
             return {"success": False, "message": "该饰品未锁定"}
@@ -2056,7 +2056,7 @@ class InventoryService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取鱼竿实例
         rod_instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, rod_instance_id)

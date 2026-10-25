@@ -198,7 +198,7 @@ class DeepSeaLegacyService:
     @staticmethod
     def _format_active_hint(state: Dict[str, Any]) -> str:
         if state.get("pending_settlement"):
-            return "终态结果已冻结，鱼塘整理后发送 /回头 重试结算；不会重复触发事件或救援损失。"
+            return "本次收获已保留，整理鱼塘后发送 /回头 领取；不会再次遭遇事件或扣除救援损失。"
         pending = state.get("pending_event")
         if pending:
             return "当前事件【{}】仍在等待选择，请发送 /探索 1 或 /探索 2。".format(pending.get("name", "未知事件"))
@@ -237,7 +237,7 @@ class DeepSeaLegacyService:
         legacy_cleaned = self._cleanup_legacy(user_id)
         zone = self.ZONE_ALIASES.get(str(zone).strip())
         if zone is None:
-            return {"success": False, "message": "❌ 区域无效，请选择浅海、深海或深渊。"}
+            return {"success": False, "message": "❌ 请选择浅海、深海或深渊。"}
         zone_config = self._zone_config(zone)
         state = self._new_state(user_id, zone, zone_config)
         try:
@@ -429,7 +429,7 @@ class DeepSeaLegacyService:
             fish = exc.resources.get("fish", {})
             return {
                 "success": False,
-                "message": "❌ 鱼塘容量不足（可用{}格，需要{}格）。本局终态与货舱已冻结；整理鱼塘后发送 /回头 重试结算，不会重抽事件或重复救援损失。".format(
+                "message": "❌ 鱼塘容量不足（可用{}格，需要{}格）。本次收获已保留；整理鱼塘后发送 /回头 领取，不会再次遭遇事件或扣除救援损失。".format(
                     fish.get("available", 0), fish.get("incoming", 0)),
                 "adventure": frozen,
                 "pending_settlement": frozen.get("pending_settlement"),
@@ -449,7 +449,7 @@ class DeepSeaLegacyService:
             fish = exc.resources.get("fish", {})
             return {
                 "success": False,
-                "message": "❌ 鱼塘容量仍不足（可用{}格，需要{}格）。终态保持冻结；整理鱼塘后再次 /回头，不会重复触发事件或折损战利品。".format(
+                "message": "❌ 鱼塘容量仍不足（可用{}格，需要{}格）。本次收获已保留；整理鱼塘后发送 /回头 领取，不会再次遭遇事件或损失战利品。".format(
                     fish.get("available", 0), fish.get("incoming", 0)),
                 "adventure": active,
                 "pending_settlement": pending,
@@ -567,7 +567,7 @@ class DeepSeaLegacyService:
         user_id = str(user_id)
         normalized = self._normalize_mode(mode) if mode is not None else None
         if mode is not None and normalized is None:
-            return {"success": False, "message": "❌ 探索方式无效，请使用 /探索 或 /探索 冒险。"}
+            return {"success": False, "message": "❌ 请使用 /探索 或 /探索 冒险。"}
         legacy_cleaned = self._cleanup_legacy(user_id)
         try:
             with self.adventure_repo.transaction(user_id) as tx:
@@ -604,7 +604,7 @@ class DeepSeaLegacyService:
         user_id = str(user_id)
         choice = str(choice).strip()
         if choice not in ("1", "2"):
-            return {"success": False, "message": "❌ 选项无效，请发送 /探索 1 或 /探索 2。"}
+            return {"success": False, "message": "❌ 请发送 /探索 1 或 /探索 2。"}
         legacy_cleaned = self._cleanup_legacy(user_id)
         try:
             with self.adventure_repo.transaction(user_id) as tx:
@@ -690,7 +690,7 @@ class DeepSeaLegacyService:
                 if state.get("pending_settlement"):
                     pending_settlement = state["pending_settlement"]
                     terminal_state = pending_settlement.get("state", {})
-                    message += "\n鱼塘容量不足导致{}结算暂挂，终态战利品已冻结；整理鱼塘后发送 /回头 重试。".format(
+                    message += "\n本次{}的收获已保留，但鱼塘放不下。整理鱼塘后发送 /回头 领取。".format(
                         {"completed": "自然完成", "returned": "返航", "rescued": "救援"}.get(
                             pending_settlement.get("kind"), "探险"))
                     return {"success": True, "message": message, "adventure": state,

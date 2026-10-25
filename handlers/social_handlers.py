@@ -214,7 +214,7 @@ async def dispel_protection(plugin: "FishingPlugin", event: AstrMessageEvent):
             break
     
     if not dispel_item:
-        yield event.plain_result("❌ 系统错误：找不到驱灵香道具")
+        yield event.plain_result("❌ 暂时无法使用驱灵香，请联系管理员检查道具设置。")
         return
     
     # 检查用户是否持有驱灵香
@@ -249,13 +249,13 @@ async def view_titles(plugin: "FishingPlugin", event: AstrMessageEvent):
     user_id = plugin._get_effective_user_id(event)
     titles = plugin.user_service.get_user_titles(user_id).get("titles", [])
     if titles:
-        message = "【🏅 您的称号】\n"
+        message = "【🏅 你的称号】\n"
         for title in titles:
             status = " (当前装备)" if title["is_current"] else ""
-            message += f"- {title['name']} (ID: {title['title_id']}){status}\n- 描述: {title['description']}\n\n"
+            message += f"- {title['name']} (编号：{title['title_id']}){status}\n- 描述: {title['description']}\n\n"
         yield event.plain_result(message)
     else:
-        yield event.plain_result("❌ 您还没有任何称号，快去完成成就或参与活动获取吧！")
+        yield event.plain_result("❌ 你还没有任何称号，快去完成成就或参与活动获取吧！")
 
 
 async def use_title(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -282,9 +282,9 @@ async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
         "achievements", []
     )
     if achievements:
-        message = "【🏆 您的成就】\n"
+        message = "【🏆 你的成就】\n"
         for ach in achievements:
-            message += f"- {ach['name']} (ID: {ach['id']})\n"
+            message += f"- {ach['name']} (编号：{ach['id']})\n"
             message += f"  描述: {ach['description']}\n"
             if ach.get("completed_at"):
                 message += f"  完成时间: {safe_datetime_handler(ach['completed_at'])}\n"
@@ -295,7 +295,7 @@ async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
         message += "请继续努力完成更多成就！"
         yield event.plain_result(message)
     else:
-        yield event.plain_result("❌ 您还没有任何成就，快去完成任务或参与活动获取吧！")
+        yield event.plain_result("❌ 你还没有任何成就，快去完成任务或参与活动获取吧！")
 
 
 async def tax_record(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -307,7 +307,7 @@ async def tax_record(plugin: "FishingPlugin", event: AstrMessageEvent):
     if result and result["success"]:
         records = result.get("records", [])
         if not records:
-            yield event.plain_result("📜 您还没有税收记录。")
+            yield event.plain_result("📜 你还没有税收记录。")
             return
         message = "【📜 税收记录】\n\n"
         for record in records:
@@ -350,7 +350,7 @@ async def view_notifications(plugin: "FishingPlugin", event: AstrMessageEvent):
 
     for i, noti in enumerate(notifications, 1):
         prefix = type_labels.get(noti["type"], "📨")
-        sender = noti["sender_nickname"] or "未知用户"
+        sender = noti["sender_nickname"] or "未知玩家"
         details = noti["details"]
         created = noti["created_at"]
 

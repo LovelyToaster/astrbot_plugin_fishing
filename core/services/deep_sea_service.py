@@ -130,7 +130,7 @@ class DeepSeaService:
     def _oxygen_alert(state: Dict[str, Any]) -> str:
         oxygen = int(state.get("oxygen", 0))
         if oxygen <= 0 or state.get("status") == "rescued":
-            return "🛟 氧气耗尽，已触发救援。\n"
+            return "🛟 氧气耗尽，救援队已将你带回。\n"
         if oxygen < 20:
             return "🚨 氧气不足！剩余{}，请寻找补给或 /回头结算。\n".format(oxygen)
         return ""
@@ -219,9 +219,9 @@ class DeepSeaService:
         if state.get("pending_settlement"):
             pending = state["pending_settlement"]
             status_name = {"completed": "完成", "returned": "返航", "rescued": "救援"}.get(
-                pending.get("kind"), "终态")
+                pending.get("kind"), "探险结束")
             return (
-                "鱼塘容量不足导致{}结算暂挂，终态战利品已冻结；整理鱼塘后发送 /回头重试，不会重复触发奖励。"
+                "本次{}的收获已保留，但鱼塘放不下。整理鱼塘后发送 /回头 领取，不会重复发奖。"
             ).format(status_name)
         counts = self._cargo_counts(state)
         row, col = map(int, state.get("position", [0, 2]))
@@ -438,7 +438,7 @@ class DeepSeaService:
         user_id = str(user_id)
         zone = self.ZONE_ALIASES.get(str(zone).strip())
         if zone is None:
-            return {"success": False, "message": "❌ 区域无效，请选择浅海、深海或深渊。"}
+            return {"success": False, "message": "❌ 请选择浅海、深海或深渊。"}
         legacy_cleaned = False
         try:
             if self._active_rules_version(user_id) is None:
@@ -526,7 +526,7 @@ class DeepSeaService:
             fish = exc.resources.get("fish", {})
             return {
                 "success": False,
-                "message": "❌ 鱼塘容量不足（可用{}格，需要{}格）。本局终态与全部奖励已冻结；整理鱼塘后发送 /回头重试，不会重抽或重复结算。".format(
+                "message": "❌ 鱼塘容量不足（可用{}格，需要{}格）。本次收获已保留；整理鱼塘后发送 /回头 领取，不会重新抽取或重复发奖。".format(
                     fish.get("available", 0), fish.get("incoming", 0)),
                 "adventure": self._public_state(frozen),
                 "pending_settlement": frozen.get("pending_settlement"),
@@ -565,7 +565,7 @@ class DeepSeaService:
         user_id = str(user_id)
         direction = str(direction).strip()
         if direction not in self.DIRECTIONS:
-            return {"success": False, "message": "❌ 方向无效，请选择左游、右游、下潜或上浮。"}
+            return {"success": False, "message": "❌ 请选择左游、右游、下潜或上浮。"}
         try:
             with self.adventure_repo.transaction(user_id) as tx:
                 state = tx.get_active()

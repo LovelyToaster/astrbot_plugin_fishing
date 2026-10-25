@@ -183,7 +183,7 @@ class SlotService:
 
     def set_message_mode(self, mode: str) -> Dict[str, Any]:
         if mode not in ("image", "text"):
-            return {"success": False, "message": "❌ 无效模式，请使用 image 或 text"}
+            return {"success": False, "message": "❌ 显示方式没填对，请使用 image 或 text"}
         self.message_mode = mode
         mode_name = "图片模式" if mode == "image" else "文本模式"
         return {"success": True, "message": f"✅ 拉杆机消息模式已切换为：{mode_name}"}

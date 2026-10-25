@@ -60,13 +60,13 @@ class CatService:
     def adopt_cat(self, user_id: str, nickname: Optional[str] = None) -> Dict[str, Any]:
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         current_cats = self.cat_repo.get_user_cat_count(user_id)
         if current_cats >= self.max_cats_per_user:
             return {
                 "success": False,
-                "message": f"您已达到最大猫咪数量({self.max_cats_per_user}只)",
+                "message": f"你已达到最大猫咪数量({self.max_cats_per_user}只)",
             }
 
         if user.coins < self.adopt_cost:
@@ -126,7 +126,7 @@ class CatService:
 
         return {
             "success": True,
-            "message": f"恭喜！您领养了一只 {selected_cat.name}！",
+            "message": f"恭喜！你领养了一只 {selected_cat.name}！",
             "cat": cat_instance,
             "cat_template": selected_cat,
         }
@@ -141,13 +141,13 @@ class CatService:
 
         fish_template = self.item_template_repo.get_fish_by_id(fish_id)
         if not fish_template:
-            return {"success": False, "message": "无效的鱼类ID"}
+            return {"success": False, "message": "鱼类编号没填对，请查看鱼塘中的编号"}
 
         fish_inv = self.inventory_repo.get_fish_inventory(user_id)
         user_fish = next((f for f in fish_inv if f.fish_id == fish_id and f.quality_level == quality_level), None)
         if not user_fish or user_fish.quantity < 1:
             quality_hint = " (高品质)" if quality_level else ""
-            return {"success": False, "message": f"您的鱼塘中没有这条鱼 (ID:{fish_id}){quality_hint}"}
+            return {"success": False, "message": f"你的鱼塘中没有这条鱼 (编号：{fish_id}){quality_hint}"}
 
         rarity = fish_template.rarity
         hunger = 8 + rarity * 2
@@ -427,7 +427,7 @@ class CatService:
 
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         cost = int(disease_info.get("treatment_cost", 0)) if disease_info else 0
         if user.coins < cost:
@@ -450,7 +450,7 @@ class CatService:
 
         return {
             "success": True,
-            "message": f"您的猫咪「{cat.nickname}」接受了治疗，{disease.disease_name}已痊愈！健康恢复了20点",
+            "message": f"你的猫咪「{cat.nickname}」接受了治疗，{disease.disease_name}已痊愈！健康恢复了20点",
         }
 
     def get_cat_status(self, user_id: str, cat_instance_id: int) -> Dict[str, Any]:
@@ -497,7 +497,7 @@ class CatService:
     def batch_play_with_cats(self, user_id: str) -> Dict[str, Any]:
         cats = self.list_user_cats(user_id)
         if not cats:
-            return {"success": False, "message": "您还没有领养猫咪"}
+            return {"success": False, "message": "你还没有领养猫咪"}
 
         results = []
         success_count = 0
@@ -584,11 +584,11 @@ class CatService:
     def batch_feed_cats(self, user_id: str) -> Dict[str, Any]:
         cats = self.list_user_cats(user_id)
         if not cats:
-            return {"success": False, "message": "您还没有领养猫咪"}
+            return {"success": False, "message": "你还没有领养猫咪"}
 
         fish_inv = self.inventory_repo.get_fish_inventory(user_id)
         if not fish_inv:
-            return {"success": False, "message": "您的鱼塘中没有鱼"}
+            return {"success": False, "message": "你的鱼塘中没有鱼"}
 
         fish_by_rarity = {}
         for fish in fish_inv:
@@ -607,7 +607,7 @@ class CatService:
                     })
 
         if not fish_by_rarity:
-            return {"success": False, "message": "您的鱼塘中没有可用的鱼"}
+            return {"success": False, "message": "你的鱼塘中没有可用的鱼"}
 
         sorted_rarities = sorted(fish_by_rarity.keys(), reverse=True)
 

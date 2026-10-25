@@ -123,7 +123,7 @@ def draw_fishing_ranking(user_data: List[Dict], output_path: str, ranking_type: 
 
     for idx, user in enumerate(top_users):
         # 获取用户数据
-        nickname = user.get("nickname", "未知用户")
+        nickname = user.get("nickname", "未知玩家")
         title = user.get("title", "无称号")
         coins = user.get("coins", 0)
         max_coins = user.get("max_coins", 0)

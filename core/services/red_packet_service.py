@@ -45,7 +45,7 @@ class RedPacketService:
         """
         # 验证红包类型
         if packet_type not in ['normal', 'lucky', 'password']:
-            return {"success": False, "message": "❌ 无效的红包类型"}
+            return {"success": False, "message": "❌ 红包类型没填对，请查看 /红包帮助"}
         
         # 验证口令红包必须有口令
         if packet_type == 'password' and not password:
@@ -76,7 +76,7 @@ class RedPacketService:
         # 检查发送者余额
         sender = self.user_repo.get_by_id(sender_id)
         if not sender:
-            return {"success": False, "message": "❌ 用户不存在"}
+            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
         
         if not sender.can_afford(total_amount):
             return {"success": False, "message": f"❌ 余额不足！需要 {total_amount:,} 金币，当前拥有 {sender.coins:,} 金币"}
@@ -115,7 +115,7 @@ class RedPacketService:
         }.get(packet_type, '红包')
         
         message = f"🧧 {type_name}发送成功！\n"
-        message += f"🆔 红包ID：{packet_id}\n"
+        message += f"🆔 红包编号：{packet_id}\n"
         message += f"💰 总金额：{total_amount:,} 金币\n"
         message += f"📦 红包数量：{count} 个\n"
         
@@ -199,7 +199,7 @@ class RedPacketService:
                 # 没有口令则领取最新的非口令红包
                 non_password_packets = [p for p in active_packets if p.packet_type != 'password']
                 if not non_password_packets:
-                    return {"success": False, "message": "❌ 当前只有口令红包，请使用：/领红包 [红包ID] [口令]"}
+                    return {"success": False, "message": "❌ 当前只有口令红包，请使用：/领红包 [红包编号] [口令]"}
                 packet = non_password_packets[0]
         
         # 检查是否已领取
@@ -373,7 +373,7 @@ class RedPacketService:
             claimed_count = packet.total_count - packet.remaining_count
             progress_percent = (claimed_count / packet.total_count * 100) if packet.total_count > 0 else 0
             
-            message += f"【ID:{packet.packet_id}】{type_icon} {type_name}红包\n"
+            message += f"【编号：{packet.packet_id}】{type_icon} {type_name}红包\n"
             message += f"├ 发送者：{sender_name}\n"
             message += f"├ 剩余：{packet.remaining_count}/{packet.total_count} 个\n"
             message += f"├ 金额：{packet.remaining_amount:,}/{packet.total_amount:,} 币\n"
@@ -396,9 +396,9 @@ class RedPacketService:
             
             message += "\n"
         
-        message += "💡 使用 /领红包 [ID] 来领取指定红包\n"
+        message += "💡 使用 /领红包 [编号] 来领取指定红包\n"
         if any(p.packet_type == 'password' for p in packets):
-            message += "💡 口令红包：/领红包 [ID] [口令]"
+            message += "💡 口令红包：/领红包 [编号] [口令]"
         
         return {"success": True, "message": message}
 
@@ -449,7 +449,7 @@ class RedPacketService:
         }.get(packet.packet_type, '红包')
         
         message = f"✅ 红包撤回成功！\n"
-        message += f"🆔 红包ID：{packet_id}\n"
+        message += f"🆔 红包编号：{packet_id}\n"
         message += f"🎁 类型：{type_name}\n"
         message += f"💰 退还金额：{refund_amount:,} 金币\n"
         message += f"✅ 已领取：{claimed_count}/{packet.total_count}\n"

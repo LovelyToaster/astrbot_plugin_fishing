@@ -18,11 +18,11 @@ class ExchangeAccountService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 检查是否已经开通
             if hasattr(user, 'exchange_account_status') and user.exchange_account_status:
-                return {"success": False, "message": "您已经开通了交易所账户"}
+                return {"success": False, "message": "你已经开通了交易所账户"}
             
             # 开通账户
             user.exchange_account_status = True
@@ -39,11 +39,11 @@ class ExchangeAccountService:
             # 检查用户是否存在
             user = self.user_repo.get_by_id(user_id)
             if not user:
-                return {"success": False, "message": "用户不存在"}
+                return {"success": False, "message": "找不到玩家资料，请确认已注册"}
             
             # 检查是否已开通
             if not hasattr(user, 'exchange_account_status') or not user.exchange_account_status:
-                return {"success": False, "message": "您还没有开通交易所账户，请先使用「交易所 开户」开通"}
+                return {"success": False, "message": "你还没有开通交易所账户，请先使用「交易所 开户」开通"}
             
             return {"success": True, "message": "账户状态正常"}
         except Exception as e:

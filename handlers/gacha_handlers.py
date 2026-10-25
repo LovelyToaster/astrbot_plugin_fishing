@@ -48,7 +48,7 @@ def _format_pool_details(
     current_hextech_effect_id=None,
 ):
     message = "【🎰 卡池详情】\n\n"
-    message += f"ID: {pool['gacha_pool_id']} - {pool['name']}\n"
+    message += f"编号：{pool['gacha_pool_id']} - {pool['name']}\n"
     message += f"描述: {pool['description']}\n"
     # 限时开放信息展示（安全检查字段）
     is_limited_time = bool(_get_field(pool, "is_limited_time"))
@@ -77,7 +77,7 @@ def _format_pool_details(
     if personal_up:
         message += (
             f"你的个人UP：{personal_up['item_name']}（{personal_up['rarity']}星，"
-            f"奖品条目ID {personal_up['entry_id']}）；最终抽到该星级时，UP命中率为50%。\n"
+            f"奖品编号 {personal_up['entry_id']}）；最终抽到该星级时，UP命中率为50%。\n"
         )
     else:
         message += "你的个人UP：关闭\n"
@@ -98,13 +98,13 @@ def _format_pool_details(
                     f"；硬保底: {to_percentage(item['hard_pity_probability'])}"
                 )
             message += (
-                f" - 条目 {item['gacha_pool_item_id']} "
+                f" - 奖品 {item['gacha_pool_item_id']} "
                 f"{'🎯UP ' if item.get('is_personal_up') else ''}"
                 f"{'⭐' * item.get('item_rarity', 0)} {item['item_name']} "
                 f"({probability_text})\n"
             )
     message += (
-        f"\n设置：/卡池 {pool['gacha_pool_id']} UP <奖品条目ID>\n"
+        f"\n设置：/卡池 {pool['gacha_pool_id']} UP <奖品编号>\n"
         f"关闭：/卡池 {pool['gacha_pool_id']} UP 关闭"
     )
     return message
@@ -125,7 +125,7 @@ async def gacha(self: "FishingPlugin", event: AstrMessageEvent):
             cost_text = f"💰 金币 {pool['cost_coins']} / 次"
             if pool["cost_premium_currency"]:
                 cost_text = f"💎 高级货币 {pool['cost_premium_currency']} / 次"
-            message += f"ID: {pool['gacha_pool_id']} - {pool['name']} - {pool['description']}\n {cost_text}\n\n"
+            message += f"编号：{pool['gacha_pool_id']} - {pool['name']} - {pool['description']}\n {cost_text}\n\n"
         # 添加卡池详细信息
         message += "【📋 卡池详情】使用「查看卡池 ID」命令查看详细物品概率\n"
         message += "【🎯 个人UP】使用「卡池 ID UP」查询或设置自己的卡池UP\n"
@@ -143,7 +143,7 @@ async def gacha(self: "FishingPlugin", event: AstrMessageEvent):
     if result := self.gacha_service.perform_draw(user_id, pool_id, num_draws=1):
         if result["success"]:
             items = result.get("results", [])
-            message = f"🎉 抽卡成功！您抽到了 {len(items)} 件物品：\n"
+            message = f"🎉 抽卡成功！你抽到了 {len(items)} 件物品：\n"
             for item in items:
                 if item.get("type") == "coins":
                     message += f"⭐ {item['quantity']} 金币！\n"
@@ -207,7 +207,7 @@ async def ten_gacha(self: "FishingPlugin", event: AstrMessageEvent):
     if result := self.gacha_service.perform_draw(user_id, pool_id, num_draws=10):
         if result["success"]:
             items = result.get("results", [])
-            message = f"🎉 十连抽卡成功！您抽到了 {len(items)} 件物品：\n"
+            message = f"🎉 十连抽卡成功！你抽到了 {len(items)} 件物品：\n"
             for item in items:
                 if item.get("type") == "coins":
                     message += f"⭐ {item['quantity']} 金币！\n"
@@ -327,7 +327,7 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
             pool_name = _get_field(pool, "name", "未知卡池")
             choice = up_by_pool.get(pool_id, {}).get("up")
             if choice:
-                up_text = f"个人UP：{choice['item_name']}（{choice['rarity']}星，条目ID {choice['entry_id']}）"
+                up_text = f"个人UP：{choice['item_name']}（{choice['rarity']}星，奖品编号 {choice['entry_id']}）"
             else:
                 up_text = "个人UP：关闭"
             message += f"\n{pool_id} - {pool_name}\n{up_text}\n"
@@ -335,10 +335,10 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
             if warning:
                 message += f"⚠️ {warning}\n"
         message += (
-            "\n查看奖品与概率：/卡池 <卡池ID>\n"
-            "查询自己的UP：/卡池 <卡池ID> UP\n"
-            "设置UP：/卡池 <卡池ID> UP <奖品条目ID>\n"
-            "关闭UP：/卡池 <卡池ID> UP 关闭"
+            "\n查看奖品与概率：/卡池 <卡池编号>\n"
+            "查询自己的UP：/卡池 <卡池编号> UP\n"
+            "设置UP：/卡池 <卡池编号> UP <奖品编号>\n"
+            "关闭UP：/卡池 <卡池编号> UP 关闭"
         )
         yield event.plain_result(message)
         return
@@ -358,7 +358,7 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
             if up:
                 message = (
                     f"卡池「{result['pool'].name}」的个人UP：{up['item_name']}"
-                    f"（{up['rarity']}星，奖品条目ID {up['entry_id']}）。\n"
+                    f"（{up['rarity']}星，奖品编号 {up['entry_id']}）。\n"
                     f"最终抽到{up['rarity']}星时，UP命中率为50%。\n"
                 )
             else:
@@ -366,14 +366,14 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
             if result.get("warning"):
                 message += f"⚠️ {result['warning']}\n"
             message += (
-                f"设置：/卡池 {pool_id} UP <奖品条目ID>\n"
+                f"设置：/卡池 {pool_id} UP <奖品编号>\n"
                 f"关闭：/卡池 {pool_id} UP 关闭"
             )
             yield event.plain_result(message)
             return
         if len(args) != 4:
             yield event.plain_result(
-                f"用法：/卡池 {pool_id} UP <奖品条目ID> 或 /卡池 {pool_id} UP 关闭"
+                f"用法：/卡池 {pool_id} UP <奖品编号> 或 /卡池 {pool_id} UP 关闭"
             )
             return
         if args[3].lower() == "关闭":
@@ -382,7 +382,7 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
             result = self.gacha_service.set_user_up(user_id, pool_id, int(args[3]))
         else:
             yield event.plain_result(
-                f"奖品条目ID必须是数字。用法：/卡池 {pool_id} UP <奖品条目ID> 或 /卡池 {pool_id} UP 关闭"
+                f"奖品编号必须是数字。用法：/卡池 {pool_id} UP <奖品编号> 或 /卡池 {pool_id} UP 关闭"
             )
             return
         if result.get("success"):
@@ -393,7 +393,7 @@ async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):
 
     if len(args) != 2:
         yield event.plain_result(
-            "❌ 参数格式错误。示例：/卡池 1、/卡池 1 UP、/卡池 1 UP 23、/卡池 1 UP 关闭"
+            "❌ 输入格式不对，可以这样填写：/卡池 1、/卡池 1 UP、/卡池 1 UP 23、/卡池 1 UP 关闭"
         )
         return
     if result := self.gacha_service.get_pool_details(pool_id, user_id=user_id):
@@ -419,7 +419,7 @@ async def gacha_history(self: "FishingPlugin", event: AstrMessageEvent):
         if result["success"]:
             history = result.get("records", [])
             if not history:
-                yield event.plain_result("📜 您还没有抽卡记录。")
+                yield event.plain_result("📜 你还没有抽卡记录。")
                 return
             total_count = len(history)
             message = f"【📜 抽卡记录】共 {total_count} 条\n\n"
@@ -455,7 +455,7 @@ async def wipe_bomb(self: "FishingPlugin", event: AstrMessageEvent):
         if user := self.user_repo.get_by_id(user_id):
             coins = user.coins
         else:
-            yield event.plain_result("❌ 您还没有注册，请先使用 /注册 命令注册。")
+            yield event.plain_result("❌ 你还没有注册，请先使用 /注册 命令注册。")
             return
         if contribution_amount in ("allin", "梭哈"):
             contribution_amount = coins
@@ -515,7 +515,7 @@ async def wipe_bomb_history(self: "FishingPlugin", event: AstrMessageEvent):
         if result["success"]:
             history = result.get("logs", [])
             if not history:
-                yield event.plain_result("📜 您还没有擦弹记录。")
+                yield event.plain_result("📜 你还没有擦弹记录。")
                 return
             message = "【📜 擦弹记录】\n\n"
             for record in history:

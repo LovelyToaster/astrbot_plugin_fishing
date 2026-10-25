@@ -810,7 +810,7 @@ def _effect_description_body(effect: Dict[str, Any], tier: str, eligible: Sequen
         return describe_deep_sea(effect)
     if effect_id == "C33":
         count = (effect.get("params") or {}).get("gift_count", 1)
-        return f"海克斯福袋：随机获得{count}张额外海克斯；品质概率为白银50%、黄金35%、棱彩15%；一般赠卡额外强度为普通卡的25%；深海词条按标注参数生效，同名效果取最大值"
+        return f"海克斯福袋：随机获得{count}张额外海克斯；品质概率为白银50%、黄金35%、棱彩15%；一般赠卡额外强度为普通卡的25%；深海词条按卡面说明生效，同名效果取最大值"
     if effect_id in EXPANSION_IDS:
         return _expansion_description(effect)
     if effect_id in PREMIUM_EFFECT_IDS:
@@ -940,7 +940,7 @@ def _effect_description_body(effect: Dict[str, Any], tier: str, eligible: Sequen
     if effect_id == "P07":
         parts.append("每竿随机获得一项：返还已付费用 {}、{}，或额外品质提升机会 {}".format(
             percent("fate_refund"), prices("fate_price"), percent("fate_quality_chance")))
-    return "{}：{}".format(name, "；".join(parts) or EFFECTS.get(effect_id, {}).get("description", "效果参数已保存"))
+    return "{}：{}".format(name, "；".join(parts) or EFFECTS.get(effect_id, {}).get("description", "效果已保存"))
 
 
 def _effect_description(effect: Dict[str, Any], tier: str, eligible: Sequence[int],

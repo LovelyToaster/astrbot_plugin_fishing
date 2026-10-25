@@ -89,7 +89,7 @@ async def deep_sea_retreat(self: "FishingPlugin", event: AstrMessageEvent):
     user_id = self._get_effective_user_id(event)
     args = _command_args(event, {"回头"})
     if args:
-        yield event.plain_result(_usage("回头", "（不接受参数）"))
+        yield event.plain_result(_usage("回头", "（直接发送这条指令即可）"))
         return
     yield event.plain_result(_message(self.deep_sea_service.retreat(user_id)))
 
@@ -99,7 +99,7 @@ async def deep_sea_move(self: "FishingPlugin", event: AstrMessageEvent, directio
     user_id = self._get_effective_user_id(event)
     args = _command_args(event, {direction})
     if direction not in DIRECTIONS or args:
-        yield event.plain_result(_usage(direction, "（不接受参数）"))
+        yield event.plain_result(_usage(direction, "（直接发送这条指令即可）"))
         return
     yield event.plain_result(_message(self.deep_sea_service.move(user_id, direction)))
 
@@ -133,6 +133,6 @@ async def deep_sea_status(self: "FishingPlugin", event: AstrMessageEvent):
     user_id = self._get_effective_user_id(event)
     args = _command_args(event, {"深海状态", "探险状态"})
     if args:
-        yield event.plain_result(_usage("深海状态", "（不接受参数）"))
+        yield event.plain_result(_usage("深海状态", "（直接发送这条指令即可）"))
         return
     yield event.plain_result(_message(self.deep_sea_service.get_status(user_id)))

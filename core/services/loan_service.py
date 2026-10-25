@@ -94,7 +94,7 @@ class LoanService:
                     f"👤 借款人：{borrower_id}\n"
                     f"💰 金额：{principal:,} 金币\n"
                     f"📈 利率：{interest_rate*100:.2f}%\n"
-                    f"🔖 借条ID：#{loan_id}\n\n"
+                    f"🔖 借条编号：#{loan_id}\n\n"
                     f"💡 请借款人输入「确认借款 #{loan_id}」以领取金币。"
                 ), loan
 
@@ -140,7 +140,7 @@ class LoanService:
                 # Commit is handled by the 'with' block of the connection
 
             logger.info(f"创建借条成功: {lender_id} -> {borrower_id}, 本金: {principal}, 利率: {interest_rate}")
-            return True, f"✅ 借款成功！\n💰 本金：{principal:,} 金币\n📈 利率：{interest_rate*100:.2f}%\n💵 应还：{due_amount:,} 金币\n🔖 借条ID：#{loan_id}", loan
+            return True, f"✅ 借款成功！\n💰 本金：{principal:,} 金币\n📈 利率：{interest_rate*100:.2f}%\n💵 应还：{due_amount:,} 金币\n🔖 借条编号：#{loan_id}", loan
 
         except Exception as e:
             logger.error(f"创建借条失败: {e}")
@@ -693,7 +693,7 @@ class LoanService:
                 f"💵 应还：{due_amount:,} 金币\n"
                 f"⏰ 还款期限：{due_date.strftime('%Y-%m-%d %H:%M')}\n"
                 f"⚠️ 逾期将禁止参与骰宝和擦弹游戏\n"
-                f"🔖 借条ID：#{loan_id}"
+                f"🔖 借条编号：#{loan_id}"
             ), loan
 
         except Exception as e:

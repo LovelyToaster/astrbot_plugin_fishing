@@ -346,7 +346,7 @@ async def blackjack_help(plugin: "FishingPlugin", event: AstrMessageEvent):
 💰 最低下注：{min_bet:,} 金币
 💰 支持中文数字：1万、10万 等
 
-祝您好运！🍀"""
+祝你好运！🍀"""
     yield event.plain_result(help_msg)
 
 

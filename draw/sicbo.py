@@ -111,7 +111,7 @@ def draw_sicbo_bet_confirmation(bet_type: str, amount: int, username: str) -> Im
         info_y += 35
     
     # 绘制祝福语
-    luck_text = "🍀 祝您好运！"
+    luck_text = "🍀 祝你好运！"
     luck_bbox = draw.textbbox((0, 0), luck_text, font=content_font)
     luck_width = luck_bbox[2] - luck_bbox[0]
     luck_x = (width - luck_width) // 2
@@ -183,7 +183,7 @@ def draw_sicbo_bet_merged(bet_type: str, current_amount: int, original_amount: i
     draw.text((tip_x, 290), tip_text, fill=COLOR_WARNING, font=content_font)
     
     # 绘制祝福语
-    luck_text = "🍀 祝您好运！"
+    luck_text = "🍀 祝你好运！"
     luck_bbox = draw.textbbox((0, 0), luck_text, font=content_font)
     luck_width = luck_bbox[2] - luck_bbox[0]
     luck_x = (width - luck_width) // 2
@@ -192,7 +192,7 @@ def draw_sicbo_bet_merged(bet_type: str, current_amount: int, original_amount: i
     return image
     
     # 绘制祝福语
-    luck_text = "🍀 祝您好运！"
+    luck_text = "🍀 祝你好运！"
     luck_bbox = draw.textbbox((0, 0), luck_text, font=content_font)
     luck_width = luck_bbox[2] - luck_bbox[0]
     luck_x = (width - luck_width) // 2
@@ -445,7 +445,7 @@ def draw_sicbo_user_bets(user_bets: List[Dict], username: str) -> Image.Image:
         total_text = f"💰 总下注：{int(total_amount):,} 金币"
         draw.text((50, bet_y + 20), total_text, fill=COLOR_GOLD, font=content_font)
     else:
-        no_bet_text = "💭 您还没有下注"
+        no_bet_text = "💭 你还没有下注"
         no_bet_bbox = draw.textbbox((0, 0), no_bet_text, font=content_font)
         no_bet_width = no_bet_bbox[2] - no_bet_bbox[0]
         no_bet_x = (width - no_bet_width) // 2
@@ -631,7 +631,7 @@ def draw_sicbo_help(countdown_seconds: int) -> Image.Image:
     
     # 底部祝福语
     y_pos += card_height + 30
-    luck_text = "🍀 祝您好运！"
+    luck_text = "🍀 祝你好运！"
     luck_bbox = draw.textbbox((0, 0), luck_text, font=section_font)
     luck_width = luck_bbox[2] - luck_bbox[0]
     luck_x = (width - luck_width) // 2

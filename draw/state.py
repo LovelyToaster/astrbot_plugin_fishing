@@ -114,7 +114,7 @@ async def draw_state_image(user_data: Dict[str, Any], data_dir: str, avatar_conf
 
     
     # 用户昵称
-    nickname = user_data.get('nickname', '未知用户')
+    nickname = user_data.get('nickname', '未知玩家')
     nickname_text = f"{nickname}"
     draw.text((col1_x, row1_y), nickname_text, font=subtitle_font, fill=primary_medium)
     

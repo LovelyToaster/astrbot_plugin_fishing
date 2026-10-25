@@ -279,7 +279,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
         draw.rounded_rectangle(bbox, radius=radius, fill=fill, outline=outline, width=width)
 
     # 绘制标题
-    title_text = "用户背包"
+    title_text = "背包"
     title_w, title_h = get_text_size(title_text, title_font)
     title_x = (width - title_w) // 2
     title_y = 20
@@ -316,7 +316,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             col2_x = col1_x + 300  # 头像存在时，第二列起点随之右移
 
     # 用户昵称
-    nickname = user_data.get('nickname', '未知用户')
+    nickname = user_data.get('nickname', '未知玩家')
     nickname_text = f"{nickname}"
     draw.text((col1_x, row1_y), nickname_text, font=subtitle_font, fill=primary_medium)
     
@@ -421,9 +421,9 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             # 计算名称宽度，然后在其右边放置ID
             name_w, _ = get_text_size(rod_name, content_font)
             draw.text((x + 15, y + 15), rod_name, font=content_font, fill=text_primary)
-            id_w, id_h = get_text_size("ID: 000000", tiny_font)
+            id_w, id_h = get_text_size("编号：000000", tiny_font)
             # 让ID与装备名底部对齐（y同基线高度）
-            draw.text((x + 15 + name_w + 10, y + 15 + (get_text_size(rod_name, content_font)[1] - id_h)), f"ID: {display_code}", font=tiny_font, fill=primary_light)
+            draw.text((x + 15 + name_w + 10, y + 15 + (get_text_size(rod_name, content_font)[1] - id_h)), f"编号：{display_code}", font=tiny_font, fill=primary_light)
             
             # 锁定状态标识（右上角，参考道具消耗品位置）
             is_locked = rod.get('is_locked', False)
@@ -509,7 +509,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
         # 更新当前Y位置到下一行起点
         current_y = next_row_start_y
     else:
-        draw.text((30, current_y), "🎣 您还没有鱼竿，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
+        draw.text((30, current_y), "🎣 你还没有鱼竿，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
         current_y += 50
 
     current_y += 20
@@ -562,8 +562,8 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             # 计算名称宽度，然后在其右边放置ID
             name_w, _ = get_text_size(acc_name, content_font)
             draw.text((x + 15, y + 15), acc_name, font=content_font, fill=text_primary)
-            id_w, id_h = get_text_size("ID: 000000", tiny_font)
-            draw.text((x + 15 + name_w + 10, y + 15 + (get_text_size(acc_name, content_font)[1] - id_h)), f"ID: {display_code}", font=tiny_font, fill=primary_light)
+            id_w, id_h = get_text_size("编号：000000", tiny_font)
+            draw.text((x + 15 + name_w + 10, y + 15 + (get_text_size(acc_name, content_font)[1] - id_h)), f"编号：{display_code}", font=tiny_font, fill=primary_light)
             
             # 锁定状态标识（右上角，参考道具消耗品位置）
             is_locked = accessory.get('is_locked', False)
@@ -627,7 +627,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
         # 更新当前Y位置
         current_y = next_row_start_y
     else:
-        draw.text((30, current_y), "💍 您还没有饰品，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
+        draw.text((30, current_y), "💍 你还没有饰品，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
         current_y += 50
 
     current_y += 20
@@ -681,7 +681,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             # 生成B前缀短码（简单数字ID）
             bait_id = int(bait.get('bait_id', 0) or 0)
             bcode = f"B{bait_id}" if bait_id else "B0"
-            draw.text((x + 15 + name_w + 10, y + 12), f"ID: {bcode}", font=tiny_font, fill=primary_light)
+            draw.text((x + 15 + name_w + 10, y + 12), f"编号：{bcode}", font=tiny_font, fill=primary_light)
             
             # 稀有度
             rarity = bait.get('rarity', 1)
@@ -715,7 +715,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
         # 更新当前Y位置
         current_y = next_row_start_y
     else:
-        draw.text((30, current_y), "🐟 您还没有鱼饵，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
+        draw.text((30, current_y), "🐟 你还没有鱼饵，快去商店购买或抽奖获得吧！", font=content_font, fill=text_muted)
         current_y += 50
 
     current_y += 20
@@ -765,7 +765,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             # 显示 D 前缀短码（简单数字ID）
             item_id = int(item.get('item_id', 0) or 0)
             dcode = f"D{item_id}" if item_id else "D0"
-            draw.text((x + 15 + name_w + 10, y + 12), f"ID: {dcode}", font=tiny_font, fill=primary_light)
+            draw.text((x + 15 + name_w + 10, y + 12), f"编号：{dcode}", font=tiny_font, fill=primary_light)
             # 消耗品标识（右上角）
             label_text = "消耗" if item.get('is_consumable') else "非消耗"
             lw, lh = get_text_size(label_text, tiny_font)
@@ -789,7 +789,7 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
                         draw.text((x + 15, next_y + line_idx * line_h), line, font=tiny_font, fill=text_secondary)
         current_y = next_row_start_y
     else:
-        draw.text((30, current_y), "📦 您还没有道具。", font=content_font, fill=text_muted)
+        draw.text((30, current_y), "📦 你还没有道具。", font=content_font, fill=text_muted)
         current_y += 50
 
     current_y += 20
@@ -961,7 +961,7 @@ def _create_fallback_image(user_data: Dict[str, Any]) -> Image.Image:
     warning_orange = (255, 165, 0)
     
     # 绘制标题
-    title_text = "📦 用户背包"
+    title_text = "📦 背包"
     try:
         title_w, title_h = draw.textbbox((0, 0), title_text, font=title_font)[2:4]
     except:
@@ -969,7 +969,7 @@ def _create_fallback_image(user_data: Dict[str, Any]) -> Image.Image:
     draw.text(((width - title_w) // 2, 50), title_text, font=title_font, fill=primary_dark)
     
     # 用户信息
-    nickname = user_data.get('nickname', '未知用户')
+    nickname = user_data.get('nickname', '未知玩家')
     user_text = f"用户: {nickname}"
     draw.text((50, 120), user_text, font=content_font, fill=primary_dark)
     

@@ -96,7 +96,7 @@ class FishingService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "❌您还没有注册，请先使用 /注册 命令注册。"}
+            return {"success": False, "message": "❌你还没有注册，请先使用 /注册 命令注册。"}
 
         user.auto_fishing_enabled = not user.auto_fishing_enabled
         self.user_repo.update(user)
@@ -468,7 +468,7 @@ class FishingService:
         
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在，无法钓鱼。"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册，无法钓鱼。"}
 
         # 1. 检查成本（从区域配置中读取）
         zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
@@ -1042,7 +1042,7 @@ class FishingService:
                     )
                     rod_template = self.item_template_repo.get_rod_by_id(rod_instance.rod_id)
                     rod_name = rod_template.name if rod_template else "鱼竿"
-                    equipment_broken_messages.append(f"⚠️ 您的{rod_name}已损坏，自动卸下！")
+                    equipment_broken_messages.append(f"⚠️ 你的{rod_name}已损坏，自动卸下！")
         
         # 判断用户的饰品是否存在（饰品暂时不消耗耐久度）
         if user.equipped_accessory_instance_id:
@@ -1128,7 +1128,7 @@ class FishingService:
         """获取用户的图鉴信息。"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         # 使用聚合统计作为图鉴数据来源
         stats = self.log_repo.get_user_fish_stats(user_id)
         if not stats:
@@ -1213,7 +1213,7 @@ class FishingService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         fishing_zones = self.inventory_repo.get_all_zones()
         zones_info = []
@@ -1223,7 +1223,7 @@ class FishingService:
             required_item_name = None
             if zone.requires_pass and zone.required_item_id:
                 item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                required_item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+                required_item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
             
             quota = zone.rare_fish_quota_per_cycle if zone.rare_fish_quota_per_cycle is not None else zone.daily_rare_fish_quota
             caught = zone.rare_fish_caught_this_cycle if zone.rare_fish_caught_this_cycle is not None else zone.rare_fish_caught_today
@@ -1389,7 +1389,7 @@ class FishingService:
         """
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         zone = self.inventory_repo.get_zone_by_id(zone_id)
         if not zone:
@@ -1416,15 +1416,15 @@ class FishingService:
             if current_quantity < 1:
                 # 获取道具名称用于显示
                 item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+                item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
                 return {
                     "success": False, 
-                    "message": f"❌ 进入该区域需要 {item_name}，您当前拥有 {current_quantity} 个"
+                    "message": f"❌ 进入该区域需要 {item_name}，你当前拥有 {current_quantity} 个"
                 }
             
             # 获取道具名称用于提示
             item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-            item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+            item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
             
             # 记录日志
             self.log_repo.add_log(user_id, "zone_entry", f"进入通行证区域 {zone.name}")
@@ -1436,7 +1436,7 @@ class FishingService:
         success_message = f"✅已将钓鱼区域设置为 {zone.name}"
         if zone.requires_pass and zone.required_item_id:
             item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-            item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+            item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
             success_message += f"\n🔑 每日将自动消耗 1 张 {item_name}"
 
         return {"success": True, "message": success_message}
@@ -1545,9 +1545,9 @@ class FishingService:
                     # 记录日志
                     try:
                         item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                        item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+                        item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
                     except Exception:
-                        item_name = f"道具ID{zone.required_item_id}"
+                        item_name = f"道具编号{zone.required_item_id}"
                     self.log_repo.add_log(user_id, "zone_relocation", f"缺少 {item_name}，已被传送至 1 号钓鱼地")
                     
                     # 收集被传送用户信息
@@ -1561,9 +1561,9 @@ class FishingService:
                     # 每日消耗1张通行证
                     try:
                         item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                        item_name = item_template.name if item_template else f"道具ID{zone.required_item_id}"
+                        item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
                     except Exception:
-                        item_name = f"道具ID{zone.required_item_id}"
+                        item_name = f"道具编号{zone.required_item_id}"
                     
                     self.inventory_repo.decrease_item_quantity(user_id, zone.required_item_id, 1)
                     self.log_repo.add_log(user_id, "zone_access_check", f"消耗1张{item_name}，剩余{current_quantity - 1}，继续留在{zone.name}")

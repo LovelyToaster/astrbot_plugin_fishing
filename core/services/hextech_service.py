@@ -347,7 +347,7 @@ class HextechService:
         return "\n".join(lines)
 
     def render_offers(self, state: Dict[str, Any], actor_id: str) -> str:
-        lines = ["🎴 今日海克斯候选"]
+        lines = ["🎴 今日海克斯"]
         lines.append("可用重置次数：{}（/海克斯 重置 消耗1次，重新选卡）".format(
             self.get_reset_balance(actor_id)))
         lines.append("每张卡独立抽取品质：白银50%、黄金35%、棱彩15%。")
@@ -366,4 +366,4 @@ class HextechService:
         return "\n\n".join(lines)
 
     def render_new_offer_prompt(self, state: Dict[str, Any], actor_id: str) -> str:
-        return "🎴 今日首次钓鱼插件指令已触发，海克斯候选如下：\n\n" + self.render_offers(state, actor_id)
+        return "🎴 今天的海克斯已备好，选一张开始吧：\n\n" + self.render_offers(state, actor_id)

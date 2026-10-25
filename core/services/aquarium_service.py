@@ -26,7 +26,7 @@ class AquariumService:
         # 获取用户信息以获取容量
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 为了丰富信息，可以从模板仓储获取鱼的详细信息
         enriched_items = []
@@ -66,7 +66,7 @@ class AquariumService:
         # 检查用户是否存在
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 检查鱼是否存在
         fish_template = self.item_template_repo.get_fish_by_id(fish_id)
@@ -108,7 +108,7 @@ class AquariumService:
         quality_label = "✨高品质" if quality_level == 1 else "普通"
         return {
             "success": True, 
-            "message": f"成功将 {quality_label}{fish_template.name} x{quantity} 放入水族箱！"
+            "message": f"已将 {quality_label}{fish_template.name} x{quantity} 放入水族箱！"
         }
 
     def remove_fish_from_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0) -> Dict[str, Any]:
@@ -116,7 +116,7 @@ class AquariumService:
         # 检查用户是否存在
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 检查鱼是否存在
         fish_template = self.item_template_repo.get_fish_by_id(fish_id)
@@ -150,7 +150,7 @@ class AquariumService:
         quality_label = "✨高品质" if quality_level == 1 else "普通"
         return {
             "success": True, 
-            "message": f"成功将 {quality_label}{fish_template.name} x{quantity} 从水族箱移回鱼塘！"
+            "message": f"已将 {quality_label}{fish_template.name} x{quantity} 从水族箱移回鱼塘！"
         }
 
     def get_aquarium_upgrades(self) -> List[AquariumUpgrade]:
@@ -161,7 +161,7 @@ class AquariumService:
         """升级水族箱容量"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取当前等级的下一个升级配置
         current_level = self._get_current_aquarium_level(user.aquarium_capacity)
@@ -227,7 +227,7 @@ class AquariumService:
         """获取用户水族箱升级信息"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         current_level = self._get_current_aquarium_level(user.aquarium_capacity)
         next_level = current_level + 1
@@ -249,7 +249,7 @@ class AquariumService:
         """检查用户是否可以承担升级费用"""
         user = self.user_repo.get_by_id(user_id)
         if not user:
-            return {"success": False, "message": "用户不存在"}
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         current_level = self._get_current_aquarium_level(user.aquarium_capacity)
         next_level = current_level + 1

@@ -28,7 +28,7 @@ async def aquarium(self: "FishingPlugin", event: AstrMessageEvent):
     stats = result["stats"]
 
     if not fishes:
-        yield event.plain_result("🐠 您的水族箱是空的，快去钓鱼吧！")
+        yield event.plain_result("🐠 你的水族箱是空的，快去钓鱼吧！")
         return
 
     # 按稀有度分组
@@ -57,7 +57,7 @@ async def aquarium(self: "FishingPlugin", event: AstrMessageEvent):
                 quality_display = ""
                 if quality_level == 1:
                     quality_display = " ✨高品质"
-                message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{fish['actual_value']}金币 / 个） ID: {fcode}\n"
+                message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{fish['actual_value']}金币 / 个） 编号：{fcode}\n"
 
     message += f"\n🐟 总鱼数：{stats['total_count']} / {stats['capacity']} 条\n"
     message += f"💰 总价值：{stats['total_value']} 金币\n"
@@ -72,7 +72,7 @@ async def add_to_aquarium(self: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split(" ")
     
     if len(args) < 2:
-        yield event.plain_result("❌ 用法：/放入水族箱 <鱼ID> [数量]\n💡 使用「水族箱」命令查看水族箱中的鱼")
+        yield event.plain_result("❌ 用法：/放入水族箱 <鱼类编号> [数量]\n💡 使用「水族箱」命令查看水族箱中的鱼")
         return
 
     try:
@@ -97,7 +97,7 @@ async def add_to_aquarium(self: "FishingPlugin", event: AstrMessageEvent):
                 yield event.plain_result("❌ 数量必须是正整数")
                 return
     except ValueError:
-        yield event.plain_result("❌ 鱼ID格式错误！请使用F开头的短码（如F3、F3H）或纯数字ID")
+        yield event.plain_result("❌ 鱼类编号格式错误！请使用F开头的编号（如F3、F3H）或纯数字ID")
         return
 
     result = self.aquarium_service.add_fish_to_aquarium(user_id, fish_id, quantity, quality_level)
@@ -114,7 +114,7 @@ async def remove_from_aquarium(self: "FishingPlugin", event: AstrMessageEvent):
     args = event.message_str.split(" ")
     
     if len(args) < 2:
-        yield event.plain_result("❌ 用法：/移出水族箱 <鱼ID> [数量]\n💡 使用「水族箱」命令查看水族箱中的鱼")
+        yield event.plain_result("❌ 用法：/移出水族箱 <鱼类编号> [数量]\n💡 使用「水族箱」命令查看水族箱中的鱼")
         return
 
     try:
@@ -139,7 +139,7 @@ async def remove_from_aquarium(self: "FishingPlugin", event: AstrMessageEvent):
                 yield event.plain_result("❌ 数量必须是正整数")
                 return
     except ValueError:
-        yield event.plain_result("❌ 鱼ID格式错误！请使用F开头的短码（如F3、F3H）或纯数字ID")
+        yield event.plain_result("❌ 鱼类编号格式错误！请使用F开头的编号（如F3、F3H）或纯数字ID")
         return
 
     result = self.aquarium_service.remove_fish_from_aquarium(user_id, fish_id, quantity, quality_level)
@@ -176,12 +176,12 @@ async def aquarium_help(self: "FishingPlugin", event: AstrMessageEvent):
 
 📋 可用命令：
 • /水族箱 - 查看水族箱中的鱼
-• /放入水族箱 <鱼ID> [数量] - 将鱼从鱼塘放入水族箱
-• /移出水族箱 <鱼ID> [数量] - 将鱼从水族箱移回鱼塘
+• /放入水族箱 <鱼类编号> [数量] - 将鱼从鱼塘放入水族箱
+• /移出水族箱 <鱼类编号> [数量] - 将鱼从水族箱移回鱼塘
 • /升级水族箱 - 升级水族箱容量
 • /水族箱 帮助 - 显示此帮助信息
 
-💡 提示：使用「水族箱」命令查看鱼ID"""
+💡 提示：使用「水族箱」命令查看鱼类编号"""
     
     yield event.plain_result(message)
 
