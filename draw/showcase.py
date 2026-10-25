@@ -1,4 +1,8 @@
 from typing import Any, Dict, List, Optional, Sequence
+from functools import lru_cache
+from pathlib import Path
+from io import BytesIO
+from zipfile import ZipFile
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -74,6 +78,82 @@ def _wrap_text(
         return lines
     lines = lines[:max_lines]
     lines[-1] = _fit_text(draw, lines[-1] + "…", font, max_width)
+    return lines
+
+
+@lru_cache(maxsize=1)
+def _signature_emoji_assets():
+    """离线 Twemoji 索引，兼容有无变体选择符的输入。"""
+    archive = ZipFile(Path(__file__).parent / "resource" / "twemoji-17.0.2.zip")
+    assets = {}
+    for name in archive.namelist():
+        sequence = "".join(chr(int(code, 16)) for code in name[:-4].split("-"))
+        assets[sequence] = name
+        assets[sequence.replace("\ufe0f", "")] = name
+        if "\u20e3" in sequence:
+            assets[sequence.replace("\ufe0f", "").replace("\u20e3", "\ufe0f\u20e3")] = name
+    return archive, assets, max(map(len, assets))
+
+
+@lru_cache(maxsize=512)
+def _signature_emoji_image(name, size):
+    archive, _, _ = _signature_emoji_assets()
+    with Image.open(BytesIO(archive.read(name))) as source:
+        return source.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _signature_layout(text, font, max_width=390, max_lines=2):
+    """最长匹配完整组合表情，使用图片实际宽度换行。"""
+    _, assets, max_length = _signature_emoji_assets()
+    lines, width, index = [[]], 0, 0
+    emoji_size = font.size + 2
+    while index < len(text):
+        if text[index] == "\n":
+            lines.append([])
+            width = 0
+            index += 1
+            continue
+        matched = None
+        for length in range(min(max_length, len(text) - index), 0, -1):
+            candidate = text[index:index + length]
+            if candidate in assets:
+                matched = candidate
+                break
+        if matched:
+            unit = matched
+            index += len(unit)
+            if index < len(text) and text[index] == "\ufe0f":
+                index += 1
+            selected = _signature_emoji_image(assets[unit], emoji_size)
+            advance = emoji_size
+        else:
+            unit = text[index]
+            index += 1
+            selected = font
+            advance = font.getlength(unit)
+        # 表情与相邻内容留出呼吸空间，中文之间保持原有字距。
+        gap = 4 if lines[-1] and (
+            isinstance(selected, Image.Image)
+            or isinstance(lines[-1][-1][2], Image.Image)
+        ) else 0
+        if lines[-1] and width + gap + advance > max_width:
+            lines.append([])
+            width = 0
+            gap = 0
+        width += gap
+        lines[-1].append((width, unit, selected))
+        width += advance
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        def end_position(item):
+            offset, unit, selected = item
+            return offset + (selected.width if isinstance(selected, Image.Image)
+                             else selected.getlength(unit))
+        while last and end_position(last[-1]) + font.getlength("…") > max_width:
+            last.pop()
+        end = end_position(last[-1]) if last else 0
+        last.append((end, "…", font))
     return lines
 
 
@@ -248,14 +328,20 @@ def draw_showcase_image(
         font=name_font,
         fill=text_secondary,
     )
-    signature_lines = _wrap_text(draw, signature, small_font, 390, 2)
+    signature_lines = _signature_layout(signature, small_font)
     for line_index, line in enumerate(signature_lines):
-        draw.text(
-            (text_x, outer + 91 + line_index * 16),
-            line,
-            font=small_font,
-            fill=text_muted,
-        )
+        for offset, text, font in line:
+            if isinstance(font, Image.Image):
+                image.alpha_composite(
+                    font, (round(text_x + offset), outer + 93 + line_index * 20)
+                )
+                continue
+            draw.text(
+                (text_x + offset, outer + 91 + line_index * 20),
+                text,
+                font=font,
+                fill=text_muted,
+            )
 
     stat_x1, stat_y1, stat_x2, stat_y2 = IMG_WIDTH - outer - 24 - 132, outer + 25, IMG_WIDTH - outer - 24, outer + 107
     draw.rounded_rectangle(
