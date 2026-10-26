@@ -48,7 +48,9 @@ class ElectricFishAction(AIAction):
         )
         target = ctx.target_strategy.choose(scores)
         if target is None:
-            self._skip(ctx, "no_profitable_target", {"candidate_count": len(scores)})
+            diagnostics = dict(getattr(ctx.target_strategy, "last_diagnostics", {}))
+            diagnostics["eligible_count"] = len(scores)
+            self._skip(ctx, "no_eligible_target", diagnostics)
             return
 
         with locked_accounts(ctx.ai_user_id, target.target_id):
@@ -91,7 +93,7 @@ class ElectricFishAction(AIAction):
         updated = ctx.target_strategy.score("electric_fish", self.min_target_fish_count, candidates=refreshed)
         target = next((x for x in updated if x.target_id == target.target_id), None)
         if target is None:
-            self._skip(ctx, "prepared_target_no_longer_profitable")
+            self._skip(ctx, "prepared_target_no_longer_eligible")
             return
         before_coins = int(getattr(ctx.ai_user, "coins", 0) or 0)
         snapshot_id = ctx.snapshot.create(
@@ -99,7 +101,7 @@ class ElectricFishAction(AIAction):
             target_id=target.target_id,
             features=target.as_features(),
             predicted_prob=target.success_probability,
-            decision_reason="revenge_value_success",
+            decision_reason="weighted_electric_value",
             estimated_value=target.expected_net_value,
             coins_before=before_coins,
         )

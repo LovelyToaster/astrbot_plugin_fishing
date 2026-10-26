@@ -7,12 +7,35 @@ from unittest.mock import patch
 
 from tests.test_hextech_expansion_games import make_service, make_user, card, GAME_SERVICE_MODULE
 from astrbot_plugin_fishing.core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
+from astrbot_plugin_fishing.core.services.ai.social_value import preview
 
 
 class SocialSavedValueTests(unittest.TestCase):
     def make_game(self, rows, selected=None):
         return make_service([make_user("actor"), make_user("target")], {"target": rows},
                             [SimpleNamespace(fish_id=1, name="鱼", base_value=100, rarity=2)], selected)
+
+    def test_preview_and_settlement_use_current_config_success_rate(self):
+        row = SimpleNamespace(fish_id=1, quality_level=0, quantity=200, unit_value=100)
+        for configured, expected in ((0, 0), (.3, .3), (.7, .7), (1, 1),
+                                     ("0.7", .7), ("invalid", .6), (-1, 0), (2, 1)):
+            with self.subTest(configured=configured):
+                game = self.make_game([row])
+                game.config["electric_fish"] = {
+                    "base_success_rate": configured, "failure_penalty_max_rate": .05}
+                actor = game.user_repo.get_by_id("actor")
+                ctx = SimpleNamespace(
+                    global_config=game.config, game_mechanics_service=game,
+                    inventory_repo=game.inventory_repo, item_template_repo=game.item_template_repo,
+                    ai_user_id="actor", ai_user=actor)
+                estimate = preview(ctx, "target", "electric_fish", {})
+                self.assertEqual(estimate["probability"], expected)
+                with patch(GAME_SERVICE_MODULE + ".random.random", return_value=.5), \
+                        patch(GAME_SERVICE_MODULE + ".random.gauss", return_value=.025), \
+                        patch(GAME_SERVICE_MODULE + ".random.randint", return_value=10), \
+                        patch(GAME_SERVICE_MODULE + ".get_user_coins_chance_by_repo", return_value=0):
+                    result = game.electric_fish("actor", "target")
+                self.assertEqual(result["success"], expected >= .5)
 
     def test_steal_preserves_saved_hextech_price_despite_equipment_change(self):
         row = SimpleNamespace(fish_id=1, quality_level=0, quantity=1, unit_value=160)

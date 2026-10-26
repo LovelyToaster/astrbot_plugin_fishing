@@ -20,6 +20,7 @@ except ImportError:
 from core.services.ai.ai_context import AIContext
 from core.services.ai.actions import build_actions
 from core.services.ai.actions.steal_fish import StealFishAction
+from core.services.ai.actions.electric_fish import ElectricFishAction
 from core.services.ai.actions.paid_gacha import PaidGachaAction
 from core.services.ai.actions.refine import RefineAction
 from core.services.ai.actions.repair_rod import RepairRodAction
@@ -235,7 +236,7 @@ class AIExecutionTests(unittest.TestCase):
     def test_second_social_action_sees_first_failure_balance_change(self):
         ctx, *_ = context()
         seen = []
-        ctx.target_strategy = NS(score=lambda op, minimum: [NS(expected_net_value=2 if op == "electric_fish" else 1)])
+        ctx.target_strategy = NS(score=lambda op, minimum: [NS(expected_net_value=-100 if op == "electric_fish" else 1, decision_value=2 if op == "electric_fish" else 1)])
         from unittest.mock import patch
         def electric(action, current):
             current.ai_user.coins = 100
@@ -287,7 +288,6 @@ class AIBudgetTests(unittest.TestCase):
             results = list(pool.map(lambda _: self.repo.reserve("ai", "draw", 30, 100), range(4)))
         self.assertEqual(sum(x is not None for x in results), 3)
 
-
 class AISocialValueTests(unittest.TestCase):
     def make_context(self, rows):
         ctx, *_ = context()
@@ -297,10 +297,68 @@ class AISocialValueTests(unittest.TestCase):
         ctx.global_config = {"electric_fish": {"base_success_rate": .7, "failure_penalty_max_rate": .05}}
         return ctx
 
+    def test_electric_requires_positive_weighted_decision_value(self):
+        from unittest.mock import patch
+        ctx = self.make_context([NS(fish_id=1, quantity=151, unit_value=1000, quality_level=0)])
+        ctx.ai_user.coins = 10000000
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 151})]
+        ctx.budget_repo = NS(social_window=lambda *a: (0, None), electric_losses=lambda *a: 0)
+        for penalty, eligible in ((701, False), (700, False), (690, True)):
+            with self.subTest(penalty=penalty), patch(
+                    "core.services.ai.target_strategy.preview", return_value={
+                        "value": 100, "probability": .7, "penalty": penalty,
+                        "fish_count": 151, "tail_loss": 0}):
+                scores = SocialTargetScorer(ctx).score("electric_fish", 100)
+                self.assertEqual(bool(scores), eligible)
+
+    def test_electric_accepts_moderate_catch_without_hiding_real_expected_loss(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=151, unit_value=5593, quality_level=0)])
+        ctx.ai_user.coins = 47818750
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 151})]
+        scores = SocialTargetScorer(ctx).score("electric_fish", 100)
+        self.assertEqual(len(scores), 1)
+        self.assertAlmostEqual(scores[0].expected_value, 88089.75)
+        self.assertAlmostEqual(scores[0].expected_net_value, -296977.8)
+        self.assertAlmostEqual(scores[0].decision_value, 25798.7625)
+        features = scores[0].as_features()
+        self.assertLess(features["expected_net_value"], 0)
+        self.assertGreater(features["decision_value"], 0)
+        ctx.global_config["electric_fish"]["base_success_rate"] = 0
+        self.assertEqual(SocialTargetScorer(ctx).score("electric_fish", 100), [])
+        ctx.global_config["electric_fish"]["base_success_rate"] = .7
+        ctx.inventory_repo.get_fish_inventory = lambda uid: [NS(fish_id=1, quantity=151, unit_value=1000, quality_level=0)]
+        self.assertEqual(SocialTargetScorer(ctx).score("electric_fish", 100), [])
+
     def test_steal_is_uniform_over_rows_not_quantity(self):
         rows = [NS(fish_id=1, quantity=1000, unit_value=1, quality_level=0),
                 NS(fish_id=6, quantity=1, unit_value=10001, quality_level=0)]
         self.assertEqual(preview(self.make_context(rows), "v", "steal", {})["value"], 5001)
+
+    def test_success_rate_changes_recompute_decision_in_same_context(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])
+        ctx.ai_user.coins = 10000000
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 200})]
+        scorer = SocialTargetScorer(ctx)
+        settings = ctx.global_config["electric_fish"]
+        for rate, eligible in ((0, False), (.3, True), (.7, True), (1, True), (.3, True)):
+            with self.subTest(rate=rate):
+                settings["base_success_rate"] = rate
+                estimate = preview(ctx, "v", "electric_fish", {})
+                self.assertEqual(estimate["probability"], rate)
+                self.assertAlmostEqual(estimate["penalty"], (1-rate) * 250000)
+                self.assertEqual(bool(scorer.score("electric_fish", 100)), eligible)
+
+    def test_penalty_config_changes_recompute_decision_in_same_context(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])
+        ctx.ai_user.coins = 10000000
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 200})]
+        scorer = SocialTargetScorer(ctx)
+        for rate, eligible in ((.05, True), (.5, True), (2, False), (0, True)):
+            with self.subTest(max_rate=rate):
+                ctx.global_config["electric_fish"]["failure_penalty_max_rate"] = rate
+                estimate = preview(ctx, "v", "electric_fish", {})
+                self.assertAlmostEqual(estimate["penalty"], .3 * 10000000 * rate / 2)
+                self.assertEqual(bool(scorer.score("electric_fish", 100)), eligible)
 
     def test_electric_small_pond_fixed_count_and_one_high_fish(self):
         rows = [NS(fish_id=6, quantity=200, unit_value=10000, quality_level=0)]
@@ -319,6 +377,59 @@ class AISocialValueTests(unittest.TestCase):
         card["effects"][0] = {"id": "C25", "params": {"fraction": .5}}
         reduced = preview(ctx, "v", "electric_fish", card)
         self.assertLess(reduced["penalty"], base["penalty"])
+
+    def test_guaranteed_electric_catch_has_no_fine_risk(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])
+        ctx.global_config["electric_fish"].update(base_success_rate=1, failure_penalty_max_rate=.5)
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 200})]
+        ctx.budget_repo = NS(social_window=lambda *a: (0, None), electric_losses=Mock(return_value=1000000))
+        estimate = preview(ctx, "v", "electric_fish", {})
+        self.assertEqual(estimate["penalty"], 0)
+        self.assertEqual(len(SocialTargetScorer(ctx).score("electric_fish", 100)), 1)
+        ctx.budget_repo.electric_losses.assert_not_called()
+
+    def test_boost_to_guaranteed_success_removes_fine_risk(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])
+        ctx.global_config["electric_fish"]["base_success_rate"] = .8
+        boosted = preview(ctx, "v", "electric_fish", {},
+                          {"bonus_rate": .2, "max_rate": 1, "fish_count_multiplier": 1.1})
+        self.assertEqual(boosted["probability"], 1)
+
+    def test_diagnostics_distinguish_inventory_and_unprofitable_targets(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=151, unit_value=1000, quality_level=0)])
+        ctx.ai_user.coins = 47825767
+        ctx.get_candidates = lambda: [("small", {"target_fish_count": 51}),
+                                      ("v", {"target_fish_count": 151})]
+        scorer = SocialTargetScorer(ctx)
+        self.assertEqual(scorer.score("electric_fish", 100), [])
+        self.assertEqual(scorer.last_diagnostics["candidate_count"], 2)
+        self.assertEqual(scorer.last_diagnostics["rejections"],
+                         {"insufficient_fish": 1, "non_positive_decision_value": 1})
+        self.assertLess(scorer.last_diagnostics["best_rejected_value"]["expected_net_value"], 0)
+        ctx.get_candidates = lambda: []
+        scorer.score("electric_fish", 100)
+        self.assertEqual(scorer.last_diagnostics, {"candidate_count": 0, "rejections": {}})
+
+    def test_electric_skip_snapshot_keeps_actual_candidate_counts(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=151, unit_value=1000, quality_level=0)])
+        ctx.ai_user.coins = 47825767
+        ctx.get_candidates = lambda: [("small", {"target_fish_count": 51}),
+                                      ("v", {"target_fish_count": 151})]
+        ctx.snapshot.create = Mock(return_value=1)
+        ElectricFishAction(100)._execute(ctx)
+        features = ctx.snapshot.create.call_args.kwargs["features"]
+        self.assertEqual(features["candidate_count"], 2)
+        self.assertEqual(features["eligible_count"], 0)
+        self.assertEqual(features["rejections"]["non_positive_decision_value"], 1)
+
+    def test_electric_does_not_add_daily_fine_gate(self):
+        ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])
+        ctx.ai_user.coins = 10000000
+        ctx.get_candidates = lambda: [("v", {"target_fish_count": 200})]
+        ctx.budget_repo = NS(social_window=lambda *a: (0, None), electric_losses=lambda *a: 1000000)
+        scorer = SocialTargetScorer(ctx)
+        self.assertEqual(len(scorer.score("electric_fish", 100)), 1)
+        self.assertEqual(scorer.last_diagnostics["rejections"], {})
 
     def test_combined_target_limit_and_same_tick_limit_are_enforced(self):
         ctx = self.make_context([NS(fish_id=1, quantity=200, unit_value=10000, quality_level=0)])

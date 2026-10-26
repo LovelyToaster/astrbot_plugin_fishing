@@ -1,4 +1,5 @@
 from .account_lock import social_action
+from .electric_fish_rules import electric_fish_parameters
 import requests
 import random
 import json
@@ -2015,15 +2016,7 @@ class GameMechanicsService:
 
         # 3. 计算成功率并进行判定
         # 道具只在通过所有前置检查、即将进行有效随机判定时消耗。
-        try:
-            base_success_rate = float(
-                self.config.get("electric_fish", {}).get(
-                    "base_success_rate", 0.6
-                )
-            )
-        except (TypeError, ValueError):
-            base_success_rate = 0.6
-        base_success_rate = min(1.0, max(0.0, base_success_rate))
+        base_success_rate, max_penalty_rate = electric_fish_parameters(self.config)
         boost = self._consume_electric_fish_success_boost(thief_id)
         final_success_rate = min(
             boost["max_rate"],
@@ -2066,11 +2059,6 @@ class GameMechanicsService:
             + 0.4 * expected_by_quality["normal"]
             + 0.3 * expected_by_quality["small"]
         )
-        electric_config = self.config.get("electric_fish", {})
-        try:
-            max_penalty_rate = max(0.0, float(electric_config.get("failure_penalty_max_rate", 0.5)))
-        except (TypeError, ValueError):
-            max_penalty_rate = 0.5
         expected_failure_penalty = max(0, thief.coins) * max_penalty_rate / 2.0
         electric_absolute_flow = (
             final_success_rate * expected_success_value

@@ -36,8 +36,8 @@ class HextechStrategy:
         for operation, minimum in (("steal", 1), ("electric_fish", 100)):
             base = self.ctx.target_strategy.score(operation, minimum, card={})
             boosted = self.ctx.target_strategy.score(operation, minimum, card=visible)
-            before = max((x.expected_net_value for x in base), default=0)
-            after = max((x.expected_net_value for x in boosted), default=0)
+            before = max((getattr(x, "decision_value", x.expected_net_value) for x in base), default=0)
+            after = max((getattr(x, "decision_value", x.expected_net_value) for x in boosted), default=0)
             # One validated opportunity is a lower-bound forecast, not infinite attacks.
             social += max(0, after - before)
         # One free draw and at most one already-affordable development draw.

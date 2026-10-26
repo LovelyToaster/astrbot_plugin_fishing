@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 
 from ...utils import calculate_fish_unit_value
 from ..hextech_game_balance import steal_cooldown
+from ..electric_fish_rules import electric_fish_parameters
 
 
 
@@ -262,12 +263,12 @@ class AIItemStrategy:
         cooldown = max(60, int(fishing_cfg.get("cooldown_seconds", 180)))
         expected_casts = 86400 // cooldown
         fishing_cost = expected_casts * zone_cost
-        electric_cfg = self.ctx.global_config.get("electric_fish", {})
-        penalty_rate = max(0, float(electric_cfg.get("failure_penalty_max_rate", .5))) / 2
+        probability, max_rate = electric_fish_parameters(self.ctx.global_config)
+        penalty_rate = max_rate / 2
         electric_buffer = int(
             float(getattr(self.ctx.ai_user, "coins", 0) or 0)
             * penalty_rate
-            * max(0.05, 1.0 - float(electric_cfg.get("base_success_rate", 0.6)))
+            * (1.0 - probability)
         )
         refine_floor = self.REFINE_RESERVE_COINS
         return max(refine_floor, fishing_cost + electric_buffer)

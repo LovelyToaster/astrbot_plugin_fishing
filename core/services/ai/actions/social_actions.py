@@ -13,7 +13,7 @@ class SocialActions(AIAction):
                    ("electric_fish", 100, ElectricFishAction(100))]
         def value(entry):
             scores = ctx.target_strategy.score(entry[0], entry[1])
-            return max((x.expected_net_value for x in scores), default=0)
+            return max((getattr(x, "decision_value", x.expected_net_value) for x in scores), default=0)
         actions.sort(key=value, reverse=True)
         for _, _, action in actions:
             ctx.refresh_ai_user()

@@ -1,5 +1,6 @@
 """Read-only social previews using the same inventory and EV helpers as settlement."""
 
+from ..electric_fish_rules import electric_fish_parameters
 from ..hextech_game_balance import (
     first_effect, effect_params, ev_budget, clamp, budgeted_chance,
     expected_best_value, expected_conditional_reroll_gain,
@@ -46,10 +47,9 @@ def preview(context, target_id, operation, card, proposed_boost=None):
             gain = max(0, sum(values[i] for i in indexes) / len(indexes) - base)
         proc = budgeted_chance(base, gain, ev_budget(card, params), params.get("chance", 0))
         return {"value": base + proc * gain, "probability": 1.0, "penalty": 0.0,
-                "fish_count": sum(x[0] for x in population), "tail_loss": 0.0}
+                "fish_count": sum(x[0] for x in population)}
 
-    cfg = context.global_config.get("electric_fish", {})
-    probability = clamp(cfg.get("base_success_rate", .6))
+    probability, max_rate = electric_fish_parameters(context.global_config)
     multiplier = 1.0
     buff_repo = getattr(mechanics, "buff_repo", None)
     buff = buff_repo.get_active_by_user_and_type(context.ai_user_id, "ELECTRIC_FISH_SUCCESS_BOOST") if buff_repo else None
@@ -61,14 +61,12 @@ def preview(context, target_id, operation, card, proposed_boost=None):
     count = sum(x[0] for x in population)
     bands = expected_electric_success_values(population, count, multiplier)
     value = .3 * bands["great"] + .4 * bands["normal"] + .3 * bands["small"]
-    max_rate = max(0, float(cfg.get("failure_penalty_max_rate", .5)))
     conditional_penalty = max(0, context.ai_user.coins) * max_rate / 2
     flow = probability * value + (1 - probability) * conditional_penalty
     effect = first_effect(card, ("C24", "C25", "C26", "S12", "G12", "P12"))
     params = effect_params(effect)
     budget = ev_budget(card, params)
     effect_id = (effect or {}).get("id")
-    penalty_fraction = 1.0
     if effect_id == "C24":
         gain = (1 - probability) * probability * (value + conditional_penalty)
         proc = budgeted_chance(flow, gain, budget, params.get("chance", 0))
@@ -77,7 +75,6 @@ def preview(context, target_id, operation, card, proposed_boost=None):
         penalty_flow = (1 - probability) * conditional_penalty
         fraction = min(clamp(params.get("fraction", 0)), budget * flow / penalty_flow if penalty_flow else 0)
         conditional_penalty *= 1 - fraction
-        penalty_fraction = 1 - fraction
     elif effect_id in ("S12", "P12"):
         gain = .3 * max(0, bands["normal"] - bands["small"])
         if effect_id == "P12":
@@ -86,7 +83,6 @@ def preview(context, target_id, operation, card, proposed_boost=None):
         value += proc * gain
     # G12/C26 remain conservative lower bounds until their capped bonus
     # distributions can be priced exactly; never promise their full EV budget.
-    tail = max(0, context.ai_user.coins) * max_rate * .912 * penalty_fraction
     return {"value": value, "probability": probability,
             "penalty": (1 - probability) * conditional_penalty,
-            "fish_count": count, "tail_loss": tail}
+            "fish_count": count}
