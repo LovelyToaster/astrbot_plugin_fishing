@@ -25,10 +25,10 @@ class FirstFishCaught(BaseAchievement):
 
     def get_progress(self, context: UserContext) -> int:
         """返回用户是否已经钓过鱼。"""
-        return 1 if context.unique_fish_count > 0 else 0
+        return 1 if context.user.total_fishing_count > 0 else 0
 
     def check(self, context: UserContext) -> bool:
-        return context.unique_fish_count > 0
+        return context.user.total_fishing_count > 0
 
 
 class TenThousandFishCaught(BaseAchievement):
@@ -77,7 +77,7 @@ class TotalWeight10000kg(BaseAchievement):
 class HeavyFishCaught(BaseAchievement):
     id = 32
     name = "庞然大物"
-    description = "单次钓上重量超过100公斤的鱼"
+    description = "单次钓上重量达到100公斤的鱼"
     target_value = True  # 对于布尔类型的检查，目标值可以设为True
     reward = ("bait", 14, 1)
 

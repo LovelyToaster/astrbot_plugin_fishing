@@ -275,27 +275,95 @@ async def use_title(plugin: "FishingPlugin", event: AstrMessageEvent):
 
 async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
     """查看用户成就"""
+    from uuid import uuid4
+    from ..draw.achievement import (
+        achievement_sort_key, draw_achievement_overview, draw_achievement_page, draw_achievement_detail,
+        format_achievement_number, format_achievement_description,
+    )
     from ..utils import safe_datetime_handler
 
+    async def render_or_text(draw_fn, fallback, *args):
+        path = os.path.join(plugin.tmp_dir, "achievement_{}.png".format(uuid4().hex))
+        try:
+            await run_in_thread(draw_fn, *args, output_path=path)
+            return event.image_result(path)
+        except Exception as exc:
+            logger.warning(f"成就图片生成失败，改为文字展示: {exc}")
+            return event.plain_result(fallback)
+
     user_id = plugin._get_effective_user_id(event)
-    achievements = plugin.achievement_service.get_user_achievements(user_id).get(
-        "achievements", []
-    )
-    if achievements:
-        message = "【🏆 你的成就】\n"
-        for ach in achievements:
-            message += f"- {ach['name']} (编号：{ach['id']})\n"
-            message += f"  描述: {ach['description']}\n"
-            if ach.get("completed_at"):
-                message += f"  完成时间: {safe_datetime_handler(ach['completed_at'])}\n"
-            else:
-                message += "  进度: {}/{}\n".format(
-                    ach.get("progress", 0), ach.get("target", 1)
-                )
-        message += "请继续努力完成更多成就！"
-        yield event.plain_result(message)
+    result = plugin.achievement_service.get_user_achievements(user_id)
+    if not result.get("success"):
+        yield event.plain_result(result.get("message", "无法查看成就"))
+        return
+    achievements = result["achievements"]
+    parts = event.message_str.strip().split()[1:]
+    categories = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味")
+    if not parts:
+        done = sum(bool(item["completed_at"]) for item in achievements)
+        lines = [f"【🏆 成就】已完成 {done}/{len(achievements)}"]
+        for category in categories:
+            items = [item for item in achievements if item["category"] == category]
+            lines.append(f"{category}：{sum(bool(item['completed_at']) for item in items)}/{len(items)}")
+        pending = [item for item in achievements if not item["completed_at"] and item["progress"] is not None
+                   and item["id"] != 39 and item["target"]]
+        pending.sort(key=lambda item: min(1, item["progress"] / item["target"]), reverse=True)
+        if pending:
+            lines.append("接近完成：")
+            for item in pending[:3]:
+                pct = min(100, max(0, item["progress"] / item["target"] * 100))
+                lines.append(f"• {item['name']}（{pct:.0f}%）")
+        lines.append("使用 /成就 分类 [页码] 或 /成就 详情 编号")
+        yield await render_or_text(draw_achievement_overview, "\n".join(lines), achievements)
+        return
+    if parts[0] == "详情":
+        item = next((item for item in achievements if len(parts) > 1 and str(item["id"]) == parts[1]), None)
+        if not item:
+            yield event.plain_result("未找到该成就，请使用 /成就 详情 编号")
+            return
+        achievements = [item]
+        heading = "【🏆 成就详情】"
+    elif parts[0] in categories:
+        items = sorted((item for item in achievements if item["category"] == parts[0]),
+                       key=achievement_sort_key)
+        page = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+        total_pages = max(1, (len(items) + 7) // 8)
+        if page < 1 or page > total_pages:
+            yield event.plain_result(f"页码范围为 1～{total_pages}")
+            return
+        achievements = items[(page - 1) * 8:page * 8]
+        heading = f"【🏆 {parts[0]}】第 {page}/{total_pages} 页"
     else:
-        yield event.plain_result("❌ 你还没有任何成就，快去完成任务或参与活动获取吧！")
+        yield event.plain_result("分类：" + "、".join(categories) + "；或使用 /成就 详情 编号")
+        return
+    lines = [heading]
+    for ach in achievements:
+        if ach.get("hidden"):
+            lines.append(f"隐藏成就（编号 {ach['id']}）")
+            continue
+        lines.append(f"{ach['name']}（编号 {ach['id']}）")
+        lines.append(f"  {format_achievement_description(ach['description'])}｜奖励 {ach['premium_reward']} 高级货币")
+        if ach.get("completed_at"):
+            lines.append(f"  已完成：{safe_datetime_handler(ach['completed_at'])}")
+        else:
+            progress, target = ach.get("progress"), ach.get("target")
+            if progress is None:
+                lines.append("  进度：暂无记录")
+            else:
+                if ach["id"] == 30:
+                    progress, target = progress / 1000, target / 1000
+                if isinstance(target, bool):
+                    target = int(target)
+                if ach["id"] != 39:
+                    progress = min(progress, target)
+                lines.append("  进度：{}/{}".format(
+                    format_achievement_number(progress), format_achievement_number(target)))
+    fallback = "\n".join(lines)
+    if parts[0] == "详情":
+        yield await render_or_text(draw_achievement_detail, fallback, achievements[0])
+    else:
+        yield await render_or_text(draw_achievement_page, fallback, achievements,
+                                   parts[0] + "成就", "{} / {}".format(page, total_pages))
 
 
 async def tax_record(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -346,6 +414,7 @@ async def view_notifications(plugin: "FishingPlugin", event: AstrMessageEvent):
         "protection_damaged": "🛡️",
         "protection_broken": "💥",
         "protection_restored": "🔰",
+        "achievement": "🏆",
     }
 
     for i, noti in enumerate(notifications, 1):
@@ -375,6 +444,9 @@ async def view_notifications(plugin: "FishingPlugin", event: AstrMessageEvent):
                 f"（占 {details.get('steal_percentage', 0):.1f}%），总价值 {details.get('total_value', 0)} 金币\n"
                 f"   捕获：{summary}"
             )
+        elif noti["type"] == "achievement":
+            names = "、".join(item.get("name", "未知成就") for item in details.get("items", []))
+            desc = f"完成「{names}」，获得 {details.get('amount', 0)} 高级货币"
         elif noti["type"] == "protection_dispelled":
             desc = (
                 f"{sender} 使用驱灵香击破了你的守护海灵，"

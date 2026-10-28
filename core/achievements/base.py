@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Tuple, Any, Set
 from typing import Optional
 
@@ -19,6 +19,7 @@ class UserContext:
     owned_rod_rarities: Set[int]
     owned_accessory_rarities: Set[int]
     has_heavy_fish: bool
+    metrics: dict = field(default_factory=dict)
 
 
 

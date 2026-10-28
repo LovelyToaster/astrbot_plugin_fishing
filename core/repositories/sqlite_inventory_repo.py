@@ -878,6 +878,12 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             """, (rod_instance.rod_id, rod_instance.is_equipped, rod_instance.current_durability, rod_instance.refine_level, rod_instance.is_locked, rod_instance.rod_instance_id, rod_instance.user_id))
             conn.commit()
 
+    @staticmethod
+    def _record_achievement_refinement(cursor, user_id):
+        cursor.execute("""INSERT INTO achievement_counters(user_id,metric,value)
+            VALUES (?, 'refine_success', 1) ON CONFLICT(user_id,metric)
+            DO UPDATE SET value=value+1""", (user_id,))
+
     def transfer_rod_instance_ownership(self, rod_instance_id: int, new_user_id: str) -> None:
         """转移鱼竿实例所有权"""
         with self._connection_manager.get_connection() as conn:
@@ -917,6 +923,44 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 WHERE accessory_instance_id = ? AND user_id = ?
             """, (accessory_instance.accessory_id, accessory_instance.is_equipped, accessory_instance.refine_level, accessory_instance.is_locked, accessory_instance.accessory_instance_id, accessory_instance.user_id))
             conn.commit()
+
+    def complete_refinement(self, user_id, instance, candidate, cost, item_type, old_level):
+        """Commit the equipment, material, cost and success counter together."""
+        if item_type not in ("rod", "accessory"):
+            raise ValueError("无效的装备类型")
+        table = "user_rods" if item_type == "rod" else "user_accessories"
+        key = "rod_instance_id" if item_type == "rod" else "accessory_instance_id"
+        template_key = "rod_id" if item_type == "rod" else "accessory_id"
+        instance_id, candidate_id = getattr(instance, key), getattr(candidate, key)
+        if instance_id == candidate_id or cost < 0:
+            raise ValueError("无效的精炼材料或费用")
+        with self._connection_manager.get_connection() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.cursor()
+                cur.execute("UPDATE users SET coins=coins-? WHERE user_id=? AND coins>=?", (cost, user_id, cost))
+                if cur.rowcount != 1:
+                    raise ValueError("精炼金币不足或用户不存在")
+                if item_type == "rod":
+                    cur.execute("""UPDATE user_rods SET refine_level=?,current_durability=?
+                        WHERE rod_instance_id=? AND user_id=? AND refine_level=?""",
+                        (instance.refine_level, instance.current_durability, instance_id, user_id, old_level))
+                else:
+                    cur.execute("""UPDATE user_accessories SET refine_level=?
+                        WHERE accessory_instance_id=? AND user_id=? AND refine_level=?""",
+                        (instance.refine_level, instance_id, user_id, old_level))
+                if cur.rowcount != 1:
+                    raise ValueError("精炼装备状态已变化")
+                cur.execute("DELETE FROM user_showcase WHERE item_type=? AND instance_id=?", (item_type, candidate_id))
+                cur.execute("DELETE FROM {} WHERE {}=? AND user_id=? AND {}=?".format(table, key, template_key),
+                            (candidate_id, user_id, getattr(instance, template_key)))
+                if cur.rowcount != 1:
+                    raise ValueError("精炼材料状态已变化")
+                self._record_achievement_refinement(cur, user_id)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     def transfer_accessory_instance_ownership(self, accessory_instance_id: int, new_user_id: str) -> None:
         """转移饰品实例所有权"""

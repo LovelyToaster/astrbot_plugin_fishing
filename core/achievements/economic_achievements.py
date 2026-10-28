@@ -31,7 +31,7 @@ class WipeBomb10xMultiplier(BaseAchievement):
 class WipeBomb25xMultiplier(BaseAchievement):
     id = 34 # 对应原数据库中的 achievement_id
     name = "Lucky☆Star"
-    description = "在擦弹中获得20倍或以上奖励"
+    description = "在擦弹中获得25倍或以上奖励"
     target_value = 25.0
     reward = ("title", 20, 1) # 奖励 "Lucky☆Star" 称号
 

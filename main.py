@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+from uuid import uuid4
 from functools import wraps
 from datetime import datetime
 
@@ -37,6 +38,7 @@ from .core.repositories.sqlite_hextech_repo import SqliteHextechRepository
 from .core.services.statistics_service import StatisticsService
 from .core.utils import get_now
 from .draw.statistics import draw_period_report_image_async
+from .draw.achievement import draw_achievement_completion
 
 from .core.services.data_setup_service import DataSetupService
 from .core.services.item_template_service import ItemTemplateService
@@ -121,6 +123,13 @@ _HEXTECH_ADMIN_COMMANDS = {
     "set_sicbo_countdown", "set_sicbo_mode", "set_slot_mode", "view_all_loans",
 }
 
+_ACHIEVEMENT_COMMANDS = {
+    "fish", "sign_in", "makeup_sign_in", "refine_equipment", "gacha", "ten_gacha",
+    "deep_sea", "deep_sea_explore", "deep_sea_down", "deep_sea_up",
+    "deep_sea_left", "deep_sea_right", "deep_sea_retreat", "sell_all",
+    "sell_keep", "sell_everything", "sell_by_rarity", "sell_equipment",
+}
+
 
 def _hextech_prompt_after_command(handler):
     """Apply shared command admission and append first-time Hextech offers."""
@@ -180,6 +189,8 @@ def _hextech_prompt_after_command(handler):
                 yield result
             async for result in hextech_followup():
                 yield result
+            if handler.__name__ in _ACHIEVEMENT_COMMANDS:
+                self._schedule_achievement_check(effective_user_id)
             return
 
         try:
@@ -193,6 +204,8 @@ def _hextech_prompt_after_command(handler):
             try:
                 async for result in limited_stream:
                     yield result
+                if handler.__name__ in _ACHIEVEMENT_COMMANDS:
+                    self._schedule_achievement_check(effective_user_id)
             finally:
                 await limit_service.close_iterator(limited_stream)
         finally:
@@ -449,6 +462,8 @@ class FishingPlugin(Star):
                                            self.item_template_repo, self.exchange_repo, self.game_config)
         self.achievement_service = AchievementService(self.achievement_repo, self.user_repo, self.inventory_repo,
                                                      self.item_template_repo, self.log_repo)
+        self._achievement_notice_locks = {}
+        self.achievement_service.notification_callback = self._schedule_achievement_notice
         self.fish_weight_service = FishWeightService()
         self.fishing_service = FishingService(
             self.user_repo,
@@ -1260,14 +1275,76 @@ class FishingPlugin(Star):
 
         yield event.plain_result("用法：/海克斯 查看、刷新、1/2/3、重置；管理员：/海克斯 发放重置 全体/用户ID 次数。")
 
+    def _schedule_achievement_check(self, user_id):
+        def check():
+            try:
+                self.achievement_service._process_user_achievements(str(user_id))
+            except Exception:
+                logger.error("成就检查失败，将由后台重试", exc_info=True)
+        self._main_loop.run_in_executor(None, check)
+
+    def _schedule_achievement_notice(self, user_id):
+        if self._main_loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(self._send_achievement_notice(str(user_id)), self._main_loop)
+            def report_failure(result):
+                if not result.cancelled() and result.exception() is not None:
+                    logger.warning(f"成就提醒处理失败，将在后续重试: {result.exception()}")
+            future.add_done_callback(report_failure)
+
+    async def _send_achievement_notice(self, user_id):
+        session, rows = self.achievement_repo.pending_achievement_notifications(user_id)
+        if not session or not rows:
+            return
+        lock = self._achievement_notice_locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            session, rows = self.achievement_repo.pending_achievement_notifications(user_id)
+            if not session or not rows:
+                return
+            lines = ["\n🏆 成就奖励已到账："]
+            lines.extend("• {}：{} 高级货币".format(row["achievement_name"], row["amount"]) for row in rows)
+            lines.append("合计：{} 高级货币".format(sum(row["amount"] for row in rows)))
+            try:
+                descriptions = {achievement.id: achievement.description
+                                for achievement in self.achievement_service.achievements}
+                image_rows = [dict(row, description=descriptions.get(row["achievement_id"], ""))
+                              for row in rows]
+                image_path = os.path.join(self.tmp_dir, "achievement_complete_{}.png".format(uuid4().hex))
+                await asyncio.get_running_loop().run_in_executor(
+                    None, draw_achievement_completion, image_rows, image_path)
+                chain = MessageChain()
+                chain.chain.append(Comp.At(qq=session["platform_user_id"]))
+                chain.file_image(image_path)
+            except Exception as exc:
+                logger.warning(f"成就提醒图片生成失败，使用文字提醒: {exc}")
+                chain = MessageChain()
+                chain.chain.append(Comp.At(qq=session["platform_user_id"]))
+                chain.message("\n".join(lines))
+            try:
+                sent = await self.context.send_message(session["origin"], chain)
+                if sent is False:
+                    raise RuntimeError("平台未确认发送")
+                self.achievement_repo.mark_achievement_notifications_sent(user_id, [row["achievement_id"] for row in rows])
+            except Exception as exc:
+                logger.warning(f"成就提醒发送失败，将在后续重试: {exc}")
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
     async def notify_internal_update(self, event: AstrMessageEvent):
         """Observe real senders without consuming messages or game commands."""
-        service = self.update_notice_service
-        if service is None or event.is_stopped():
+        if event.is_stopped():
             return
         sender_id = str(event.get_sender_id())
         if sender_id == str(event.get_self_id()):
+            return
+        if event.get_group_id():
+            try:
+                platform = str(getattr(event.platform_meta, "platform_name", ""))
+                self.achievement_repo.save_achievement_session(
+                    sender_id, platform, str(event.unified_msg_origin), sender_id)
+                await self._send_achievement_notice(sender_id)
+            except Exception as exc:
+                logger.warning(f"成就提醒处理失败: {exc}")
+        service = self.update_notice_service
+        if service is None:
             return
 
         async def send_notice(text):

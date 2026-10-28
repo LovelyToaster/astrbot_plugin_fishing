@@ -1,5 +1,6 @@
 import sqlite3
 import threading
+import json
 from typing import Optional, List
 from datetime import datetime
 
@@ -103,7 +104,7 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
     def get_user_unique_fish_count(self, user_id: str) -> int:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(DISTINCT fish_id) FROM user_fish_inventory WHERE user_id = ?", (user_id,))
+            cursor.execute("SELECT COUNT(*) FROM user_fish_stats WHERE user_id = ?", (user_id,))
             result = cursor.fetchone()
             return result[0] if result else 0
 
@@ -122,8 +123,123 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
     def has_caught_heavy_fish(self, user_id: str, weight: int) -> bool:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM fishing_records WHERE user_id = ? AND weight >= ? LIMIT 1", (user_id, weight))
+            cursor.execute("SELECT 1 FROM user_fish_stats WHERE user_id = ? AND max_weight >= ? LIMIT 1", (user_id, weight))
             return cursor.fetchone() is not None
+
+    def get_achievement_metrics(self, user_id):
+        conn = self._get_connection()
+        stats = conn.execute("""SELECT COUNT(*), COALESCE(MAX(max_weight), 0)
+            FROM user_fish_stats WHERE user_id=?""", (user_id,)).fetchone()
+        checkins = conn.execute("SELECT COUNT(*) FROM achievement_checkin_days WHERE user_id=?", (user_id,)).fetchone()[0]
+        counters = {row["metric"]: row["value"] for row in conn.execute(
+            "SELECT metric,value FROM achievement_counters WHERE user_id=?", (user_id,))}
+        rarities = {"rod": 0, "accessory": 0}
+        for row in conn.execute("""SELECT item_type,MAX(rarity) AS rarity FROM achievement_equipment_history
+                WHERE user_id=? GROUP BY item_type""", (user_id,)):
+            rarities[row["item_type"]] = row["rarity"]
+        runs = sites = 0
+        for row in conn.execute("""SELECT s.status,s.state_json FROM deep_sea_sessions s
+                JOIN deep_sea_settlements d ON d.session_id=s.session_id
+                WHERE s.user_id=?""", (user_id,)):
+            if row["status"] in ("completed", "returned"):
+                runs += 1
+            state = json.loads(row["state_json"])
+            sites += len(set(state.get("visited", [])) - {"0,2"})
+        return {"fish_species": stats[0], "max_fish_kg": stats[1] / 1000,
+                "checkin_days": checkins, "refine_success": counters.get("refine_success", 0),
+                "rod_rarity": rarities["rod"], "accessory_rarity": rarities["accessory"],
+                "deep_sea_runs": runs, "deep_sea_sites": sites}
+
+    def complete_and_reward(self, user_id, achievement_id, progress, old_reward, premium_amount, name=None):
+        """Atomically complete an achievement and pay each reward at most once.
+
+        A legacy completed row does not prove its original reward was paid, so
+        only the newly introduced premium reward is granted for that row.
+        """
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT completed_at FROM user_achievement_progress WHERE user_id=? AND achievement_id=?",
+                (user_id, achievement_id),
+            ).fetchone()
+            completed = bool(row and row["completed_at"])
+            if not completed:
+                if old_reward:
+                    reward_type, value, quantity = old_reward
+                    if reward_type in ("coins", "premium_currency"):
+                        column = "coins" if reward_type == "coins" else "premium_currency"
+                        conn.execute("UPDATE users SET " + column + " = " + column + " + ? WHERE user_id = ?", (value * quantity, user_id))
+                    elif reward_type == "title":
+                        conn.execute("INSERT OR IGNORE INTO user_titles(user_id, title_id, unlocked_at) VALUES (?, ?, ?)", (user_id, value, datetime.now()))
+                    elif reward_type == "bait":
+                        conn.execute("""INSERT INTO user_bait_inventory(user_id, bait_id, quantity)
+                            VALUES (?, ?, ?) ON CONFLICT(user_id, bait_id)
+                            DO UPDATE SET quantity=quantity+excluded.quantity""", (user_id, value, quantity))
+                    else:
+                        raise ValueError("Unsupported achievement reward: " + reward_type)
+                conn.execute("""INSERT INTO user_achievement_progress(user_id, achievement_id, current_progress, completed_at)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(user_id, achievement_id) DO UPDATE SET
+                    current_progress=excluded.current_progress, completed_at=excluded.completed_at""",
+                    (user_id, achievement_id, progress, datetime.now()))
+            inserted = conn.execute("""INSERT OR IGNORE INTO achievement_reward_ledger
+                (user_id, achievement_id, reward_kind, premium_amount) VALUES (?, ?, 'premium_v1', ?)""",
+                (user_id, achievement_id, premium_amount)).rowcount
+            if inserted:
+                updated = conn.execute("UPDATE users SET premium_currency=COALESCE(premium_currency, 0)+? WHERE user_id=?", (premium_amount, user_id)).rowcount
+                if updated != 1:
+                    raise ValueError("Achievement user not found")
+                if name:
+                    conn.execute("""INSERT INTO achievement_notification_outbox
+                        (user_id,achievement_id,achievement_name,amount) VALUES (?,?,?,?)""",
+                        (user_id, achievement_id, name, premium_amount))
+                    pending = conn.execute("""SELECT id, details FROM notifications
+                        WHERE recipient_id=? AND type='achievement' AND is_read=0
+                        ORDER BY id DESC LIMIT 1""", (user_id,)).fetchone()
+                    detail = {"name": name, "amount": premium_amount}
+                    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+                    if pending:
+                        payload = json.loads(pending["details"])
+                        payload.setdefault("items", []).append(detail)
+                        payload["amount"] = payload.get("amount", 0) + premium_amount
+                        conn.execute("UPDATE notifications SET details=?,created_at=? WHERE id=?",
+                                     (json.dumps(payload, ensure_ascii=False), now, pending["id"]))
+                    else:
+                        conn.execute("""INSERT INTO notifications
+                            (recipient_id,sender_nickname,type,details,is_read,created_at)
+                            VALUES (?, '成就', 'achievement', ?, 0, ?)""",
+                            (user_id, json.dumps({"items": [detail], "amount": premium_amount}, ensure_ascii=False), now))
+            conn.commit()
+            return bool(inserted)
+        except Exception:
+            conn.rollback()
+            raise
+
+    def save_achievement_session(self, user_id, platform, origin, platform_user_id):
+        conn = self._get_connection()
+        with conn:
+            conn.execute("""INSERT INTO achievement_user_sessions(user_id,platform,origin,platform_user_id)
+                SELECT user_id,?,?,? FROM users WHERE user_id=? AND COALESCE(is_ai,0)=0
+                ON CONFLICT(user_id) DO UPDATE SET platform=excluded.platform, origin=excluded.origin,
+                platform_user_id=excluded.platform_user_id, updated_at=CURRENT_TIMESTAMP
+                WHERE platform<>excluded.platform OR origin<>excluded.origin
+                   OR platform_user_id<>excluded.platform_user_id""",
+                (platform, origin, platform_user_id, user_id))
+
+    def pending_achievement_notifications(self, user_id):
+        conn = self._get_connection()
+        session = conn.execute("SELECT * FROM achievement_user_sessions WHERE user_id=?", (user_id,)).fetchone()
+        rows = conn.execute("""SELECT achievement_id,achievement_name,amount FROM achievement_notification_outbox
+            WHERE user_id=? AND sent_at IS NULL ORDER BY achievement_id""", (user_id,)).fetchall()
+        return (dict(session) if session else None, [dict(row) for row in rows])
+
+    def mark_achievement_notifications_sent(self, user_id, ids):
+        if not ids:
+            return
+        conn = self._get_connection()
+        with conn:
+            conn.executemany("""UPDATE achievement_notification_outbox SET sent_at=CURRENT_TIMESTAMP
+                WHERE user_id=? AND achievement_id=? AND sent_at IS NULL""", [(user_id, item) for item in ids])
 
     def has_wipe_bomb_multiplier(self, user_id: str, multiplier: float) -> bool:
         with self._get_connection() as conn:

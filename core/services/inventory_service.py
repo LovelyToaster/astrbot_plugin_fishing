@@ -1713,6 +1713,18 @@ class InventoryService:
                 instance.max_durability = new_max_durability
 
         # 根据物品类型执行相应操作
+        atomic_refinement = getattr(self.inventory_repo, "complete_refinement", None)
+        if callable(atomic_refinement):
+            atomic_refinement(user.user_id, instance, candidate, cost, item_type, old_refine_level)
+            if cost and self.statistics_repo:
+                try:
+                    self.statistics_repo.add_log(
+                        user_id=user.user_id, action_type="coin_spend", success=True,
+                        coin_amount=-cost, details={"source": "user_balance_update"},
+                    )
+                except Exception:
+                    logger.warning("精炼成功，但金币统计记录写入失败", exc_info=True)
+            return is_first_infinite
         if item_type == "rod":
             self.inventory_repo.update_rod_instance(instance)
             self.inventory_repo.delete_rod_instance(candidate.rod_instance_id)
