@@ -2,14 +2,11 @@ from astrbot.api.event import filter, AstrMessageEvent
 from ..utils import parse_target_user_id, to_percentage, safe_datetime_handler
 from typing import TYPE_CHECKING
 from ..core.services.hextech_effects import EFFECTS
+from .display_format import gacha_reward_lines, split_message
 
 if TYPE_CHECKING:
     from ..main import FishingPlugin
 
-
-def _reward_quantity_text(item):
-    quantity = int(item.get("quantity", 1) or 1)
-    return f" × {quantity}" if item.get("type") in ("bait", "item") and quantity > 1 else ""
 
 
 def _hextech_gacha_summary(result):
@@ -29,6 +26,24 @@ def _hextech_gacha_summary(result):
     if effect_id == "G13" and effect.get("weight_multiplier", 1) > 1:
         return f"\n✨ {name}已生效。"
     return ""
+
+
+def _format_draw_messages(result, draws, cost_text=None):
+    items = result.get("results", [])
+    lines = [f"🎉 抽卡完成 · {draws} 抽", ""]
+    if cost_text:
+        lines.extend([cost_text, ""])
+    lines.extend(gacha_reward_lines(items))
+    pity_threshold = result.get("pity_threshold", 0)
+    if pity_threshold > 0:
+        lines.extend(["", f"🎯 保底：还差 {max(0, pity_threshold - result.get('pity', 0))} 抽"])
+    up_hits = int(result.get("up_hit_count", 0) or sum(1 for item in items if item.get("is_up")))
+    if up_hits:
+        lines.append(f"✨ 个人UP：命中 {up_hits} 次")
+    summary = _hextech_gacha_summary(result).strip()
+    if summary:
+        lines.append(summary)
+    return split_message(lines)
 
 
 def _get_field(obj, key, default=None):
@@ -142,24 +157,8 @@ async def gacha(self: "FishingPlugin", event: AstrMessageEvent):
     pool_id = int(pool_id)
     if result := self.gacha_service.perform_draw(user_id, pool_id, num_draws=1):
         if result["success"]:
-            items = result.get("results", [])
-            message = f"🎉 抽卡成功！你抽到了 {len(items)} 件物品：\n"
-            for item in items:
-                if item.get("type") == "coins":
-                    message += f"⭐ {item['quantity']} 金币！\n"
-                else:
-                    marker = " 🎯UP" if item.get("is_up") else ""
-                    message += f"{'⭐' * item.get('rarity', 1)} {item['name']}{marker}{_reward_quantity_text(item)}\n"
-            pity = result.get("pity", 0)
-            pity_threshold = result.get("pity_threshold", 0)
-            if pity_threshold > 0:
-                remaining = max(0, pity_threshold - pity)
-                message += f"\n🎯 距离保底还有 {remaining} 抽"
-            up_hits = sum(1 for item in items if item.get("is_up"))
-            if up_hits:
-                message += f"\n✨ 本次命中个人UP {up_hits} 次"
-            message += _hextech_gacha_summary(result)
-            yield event.plain_result(message)
+            for message in _format_draw_messages(result, 1):
+                yield event.plain_result(message)
         else:
             yield event.plain_result(f"❌ 抽卡失败：{result['message']}")
     else:
@@ -206,24 +205,8 @@ async def ten_gacha(self: "FishingPlugin", event: AstrMessageEvent):
     # 单次十连抽卡
     if result := self.gacha_service.perform_draw(user_id, pool_id, num_draws=10):
         if result["success"]:
-            items = result.get("results", [])
-            message = f"🎉 十连抽卡成功！你抽到了 {len(items)} 件物品：\n"
-            for item in items:
-                if item.get("type") == "coins":
-                    message += f"⭐ {item['quantity']} 金币！\n"
-                else:
-                    marker = " 🎯UP" if item.get("is_up") else ""
-                    message += f"{'⭐' * item.get('rarity', 1)} {item['name']}{marker}{_reward_quantity_text(item)}\n"
-            pity = result.get("pity", 0)
-            pity_threshold = result.get("pity_threshold", 0)
-            if pity_threshold > 0:
-                remaining = max(0, pity_threshold - pity)
-                message += f"\n🎯 距离保底还有 {remaining} 抽"
-            up_hits = sum(1 for item in items if item.get("is_up"))
-            if up_hits:
-                message += f"\n✨ 本次命中个人UP {up_hits} 次"
-            message += _hextech_gacha_summary(result)
-            yield event.plain_result(message)
+            for message in _format_draw_messages(result, 10):
+                yield event.plain_result(message)
         else:
             yield event.plain_result(f"❌ 抽卡失败：{result['message']}")
     else:
@@ -256,57 +239,12 @@ async def multi_ten_gacha(self: "FishingPlugin", event: AstrMessageEvent, pool_i
 
     result = self.gacha_service.perform_draw(user_id, pool_id, num_draws=total_draws)
     if not result or not result.get("success"):
-        yield event.plain_result(f"❌ 抽卡失败：{result.get('message', '未知错误')}")
+        yield event.plain_result(f"❌ 抽卡失败：{(result or {}).get('message', '未知错误')}")
         return
 
-    items = result.get("results", [])
-    pity = result.get("pity", 0)
-    pity_threshold = result.get("pity_threshold", 0)
-
-    # 合并统计
-    total_items = len(items)
-    item_counts = {}
-    rarity_counts = {i: 0 for i in range(1, 11)}
-    coin_total = 0
-
-    for item in items:
-        if item.get("type") == "coins":
-            coin_total += item['quantity']
-        else:
-            name = item['name']
-            rarity = item.get('rarity', 1)
-            quantity = int(item.get("quantity", 1) or 1) if item.get("type") in ("bait", "item") else 1
-            item_counts[name] = item_counts.get(name, 0) + quantity
-            r = rarity if rarity <= 10 else 10
-            rarity_counts[r] = rarity_counts.get(r, 0) + 1
-
-    message = f"🎉 {times}次十连抽卡完成！共获得 {total_items} 份奖励：\n\n"
-    message += f"【💰 消耗统计】\n消耗{cost_type}：{total_cost:,}{cost_unit}\n\n"
-
-    message += "【📊 稀有度统计】\n"
-    for rarity in [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]:
-        count = rarity_counts.get(rarity, 0)
-        if count > 0:
-            message += f"{'⭐' * rarity} {count} 件\n"
-
-    if coin_total > 0:
-        message += f"\n💰 金币总计：{coin_total}\n"
-
-    if item_counts:
-        message += "\n【🎁 物品详情】\n"
-        for name, count in sorted(item_counts.items()):
-            message += f"{name} × {count}\n"
-
-    if pity_threshold > 0:
-        remaining = max(0, pity_threshold - pity)
-        message += f"\n🎯 距离保底还有 {remaining} 抽"
-
-    up_hits = int(result.get("up_hit_count", 0) or 0)
-    if up_hits:
-        message += f"\n✨ 本次命中个人UP {up_hits} 次"
-
-    message += _hextech_gacha_summary(result)
-    yield event.plain_result(message)
+    cost_text = f"💰 消耗：{total_cost:,}{cost_unit} {cost_type}"
+    for message in _format_draw_messages(result, total_draws, cost_text):
+        yield event.plain_result(message)
 
 
 async def view_gacha_pool(self: "FishingPlugin", event: AstrMessageEvent):

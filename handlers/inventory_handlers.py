@@ -2,7 +2,8 @@ import os
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.core.message.components import At
 from ..draw.utils import run_in_thread, async_save_image
-from ..utils import to_percentage, format_accessory_or_rod, format_rarity_display, parse_amount
+from ..utils import to_percentage, format_rarity_display, parse_amount
+from .display_format import equipment_message, equipment_pages
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -229,63 +230,36 @@ async def upgrade_pond(plugin: "FishingPlugin", event: AstrMessageEvent):
         yield event.plain_result(f"❌ 升级失败：{result['message']}")
 
 
-async def rod(plugin: "FishingPlugin", event: AstrMessageEvent):
-    """查看用户鱼竿信息"""
+async def _equipment_inventory(plugin, event, is_rod):
+    name = "鱼竿" if is_rod else "饰品"
+    args = event.message_str.split()
+    if len(args) > 2 or (len(args) == 2 and (not args[1].isdecimal() or int(args[1]) < 1)):
+        yield event.plain_result(f"❌ 页码有误，请使用 /{name} [页码]。")
+        return
+    page = int(args[1]) if len(args) == 2 else 1
     user_id = plugin._get_effective_user_id(event)
-    rod_info = plugin.inventory_service.get_user_rod_inventory(user_id)
-    if rod_info and rod_info["rods"]:
-        all_rods = rod_info["rods"]
-        total_count = len(all_rods)
-        
-        # 智能过滤：鱼竿过多时只显示5星以上
-        rods = all_rods
-        is_filtered = False
-        
-        if total_count > 30:
-            high_rarity_rods = [r for r in all_rods if r.get('rarity', 1) >= 5]
-            if len(high_rarity_rods) > 0:
-                # 即使5星以上也限制最多100项
-                rods = high_rarity_rods[:100]
-                is_filtered = True
-            else:
-                # 如果没有5星以上，按稀有度排序取前50个
-                rods = sorted(all_rods, key=lambda x: x.get('rarity', 1), reverse=True)[:50]
-                is_filtered = True
-        
-        displayed_count = len(rods)
+    result = (plugin.inventory_service.get_user_rod_inventory(user_id) if is_rod
+              else plugin.inventory_service.get_user_accessory_inventory(user_id))
+    key = "rods" if is_rod else "accessories"
+    if not result or not result.get("success", True):
+        yield event.plain_result(f"❌ 获取{name}失败，请稍后再试。")
+        return
+    items = result.get(key, [])
+    if not items:
+        yield event.plain_result(f"{'🎣' if is_rod else '💍'} 你还没有{name}，快去商店购买或抽奖获得吧！")
+        return
+    message = equipment_message(items, is_rod, page)
+    if message is None:
+        total = len(equipment_pages(items, is_rod))
+        yield event.plain_result(f"❌ 页码超出范围，共 {total} 页。请使用 /{name} [页码]。")
+        return
+    yield event.plain_result(message)
 
-        # 构造输出信息,附带emoji
-        if is_filtered:
-            message = f"【🎣 鱼竿】共 {total_count} 根，仅显示高品质鱼竿 {displayed_count} 根：\n"
-            message += "💡 提示：数量过多，仅显示5星以上鱼竿\n\n"
-        else:
-            message = f"【🎣 鱼竿】共 {total_count} 根：\n"
-        
-        for rod in rods:
-            message += format_accessory_or_rod(rod)
-            if (
-                rod.get("bonus_rare_fish_chance", 1) != 1
-                and rod.get("bonus_fish_weight", 1.0) != 1.0
-            ):
-                message += f"   - 钓上鱼鱼类几率加成: {to_percentage(rod['bonus_rare_fish_chance'])}\n"
-            message += f"   -精炼等级: {rod.get('refine_level', 1)}\n"
 
-        # 检查消息长度，如果太长则截断
-        if len(message) > 3000:
-            message = (
-                message[:3000]
-                + "\n\n📝 消息过长已截断。"
-            )
-        
-        # 如果被过滤，添加清理建议
-        if is_filtered:
-            message += "\n\n🧹 建议及时清理低品质鱼竿：\n"
-            message += "• /出售所有鱼竿 - 快速清理低品质鱼竿\n"
-            message += "• /出售 [鱼竿编号] - 出售指定鱼竿"
-
-        yield event.plain_result(message)
-    else:
-        yield event.plain_result("🎣 你还没有鱼竿，快去商店购买或抽奖获得吧！")
+async def rod(plugin: "FishingPlugin", event: AstrMessageEvent):
+    """分页查看用户鱼竿。"""
+    async for response in _equipment_inventory(plugin, event, True):
+        yield response
 
 
 async def bait(plugin: "FishingPlugin", event: AstrMessageEvent):
@@ -378,57 +352,9 @@ async def open_all_money_bags(plugin: "FishingPlugin", event: AstrMessageEvent):
 
 
 async def accessories(plugin: "FishingPlugin", event: AstrMessageEvent):
-    """查看用户饰品信息"""
-    user_id = plugin._get_effective_user_id(event)
-    accessories_info = plugin.inventory_service.get_user_accessory_inventory(user_id)
-    if accessories_info and accessories_info["accessories"]:
-        all_accessories = accessories_info["accessories"]
-        total_count = len(all_accessories)
-        
-        # 智能过滤：饰品过多时只显示5星以上
-        accessories = all_accessories
-        is_filtered = False
-        
-        if total_count > 30:
-            high_rarity_accessories = [a for a in all_accessories if a.get('rarity', 1) >= 5]
-            if len(high_rarity_accessories) > 0:
-                # 即使5星以上也限制最多100项
-                accessories = high_rarity_accessories[:100]
-                is_filtered = True
-            else:
-                # 如果没有5星以上，按稀有度排序取前50个
-                accessories = sorted(all_accessories, key=lambda x: x.get('rarity', 1), reverse=True)[:50]
-                is_filtered = True
-        
-        displayed_count = len(accessories)
-
-        # 构造输出信息,附带emoji
-        if is_filtered:
-            message = f"【💍 饰品】共 {total_count} 个，仅显示高品质饰品 {displayed_count} 个：\n"
-            message += "💡 提示：数量过多，仅显示5星以上饰品\n\n"
-        else:
-            message = f"【💍 饰品】共 {total_count} 个：\n"
-        
-        for accessory in accessories:
-            message += format_accessory_or_rod(accessory)
-            message += f"   -精炼等级: {accessory.get('refine_level', 1)}\n"
-
-        # 检查消息长度，如果太长则截断
-        if len(message) > 3000:
-            message = (
-                message[:3000]
-                + "\n\n📝 消息过长已截断。"
-            )
-        
-        # 如果被过滤，添加清理建议
-        if is_filtered:
-            message += "\n\n🧹 建议及时清理低品质饰品：\n"
-            message += "• /出售所有饰品 - 快速清理低品质饰品\n"
-            message += "• /出售 [饰品编号] - 出售指定饰品"
-
-        yield event.plain_result(message)
-    else:
-        yield event.plain_result("💍 你还没有饰品，快去商店购买或抽奖获得吧！")
+    """分页查看用户饰品。"""
+    async for response in _equipment_inventory(plugin, event, False):
+        yield response
 
 
 async def refine_help(plugin: "FishingPlugin", event: AstrMessageEvent):
