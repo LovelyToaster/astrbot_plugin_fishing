@@ -205,7 +205,9 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             attr_lines += 1
         if rod.get('bonus_fish_quantity_modifier', 1.0) not in (1.0, 1) and rod.get('bonus_fish_quantity_modifier', 0) > 0:
             attr_lines += 1
-        if rod.get('bonus_rare_fish_chance', 1.0) not in (1.0, 1) and rod.get('bonus_rare_fish_chance', 0) > 0:
+        if rod.get('bonus_rare_fish_chance', 0) > 0:
+            attr_lines += 1
+        if rod.get('bonus_species_reroll_chance', 0) > 0:
             attr_lines += 1
         desc_lines = 0
         if rod.get('description'):
@@ -229,9 +231,11 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
             attr_lines += 1
         if acc.get('bonus_fish_quantity_modifier', 1.0) not in (1.0, 1) and acc.get('bonus_fish_quantity_modifier', 0) > 0:
             attr_lines += 1
-        if acc.get('bonus_rare_fish_chance', 1.0) not in (1.0, 1) and acc.get('bonus_rare_fish_chance', 0) > 0:
+        if acc.get('bonus_rare_fish_chance', 0) > 0:
             attr_lines += 1
         if acc.get('bonus_coin_modifier', 1.0) not in (1.0, 1) and acc.get('bonus_coin_modifier', 0) > 0:
+            attr_lines += 1
+        if acc.get('bonus_species_reroll_chance', 0) > 0:
             attr_lines += 1
         desc_lines = 0
         if acc.get('description'):
@@ -489,9 +493,12 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
                 bonus_text = f"鱼类数量加成: {to_percentage(rod['bonus_fish_quantity_modifier'])}"
                 draw.text((x + 15, bonus_y), bonus_text, font=tiny_font, fill=primary_light)
                 bonus_y += 18
-            if rod.get('bonus_rare_fish_chance', 1.0) != 1.0 and rod.get('bonus_rare_fish_chance', 1) != 1 and rod.get('bonus_rare_fish_chance', 1) > 0:
-                bonus_text = f"钓鱼几率加成: {to_percentage(rod['bonus_rare_fish_chance'])}"
+            if rod.get('bonus_rare_fish_chance', 0) > 0:
+                bonus_text = f"稀有权重加成: {rod['bonus_rare_fish_chance'] * 100:.2f}%"
                 draw.text((x + 15, bonus_y), bonus_text, font=tiny_font, fill=primary_light)
+                bonus_y += 18
+            if rod.get('bonus_species_reroll_chance', 0) > 0:
+                draw.text((x + 15, bonus_y), f"精准捕捞: {rod['bonus_species_reroll_chance'] * 100:.2f}%", font=tiny_font, fill=primary_light)
                 bonus_y += 18
             
             # 描述 - 支持换行且不超出卡片
@@ -604,9 +611,12 @@ async def _draw_backpack_image_impl(user_data: Dict[str, Any], data_dir: str, av
                 bonus_text = f"鱼类数量加成: {to_percentage(accessory['bonus_fish_quantity_modifier'])}"
                 draw.text((x + 15, bonus_y), bonus_text, font=tiny_font, fill=primary_light)
                 bonus_y += 18
-            if accessory.get('bonus_rare_fish_chance', 1.0) != 1.0 and accessory.get('bonus_rare_fish_chance', 1) != 1 and accessory.get('bonus_rare_fish_chance', 1) > 0:
-                bonus_text = f"钓鱼几率加成: {to_percentage(accessory['bonus_rare_fish_chance'])}"
+            if accessory.get('bonus_rare_fish_chance', 0) > 0:
+                bonus_text = f"稀有权重加成: {accessory['bonus_rare_fish_chance'] * 100:.2f}%"
                 draw.text((x + 15, bonus_y), bonus_text, font=tiny_font, fill=primary_light)
+                bonus_y += 18
+            if accessory.get('bonus_species_reroll_chance', 0) > 0:
+                draw.text((x + 15, bonus_y), f"精准捕捞: {accessory['bonus_species_reroll_chance'] * 100:.2f}%", font=tiny_font, fill=primary_light)
                 bonus_y += 18
             if accessory.get('bonus_coin_modifier', 1.0) != 1.0 and accessory.get('bonus_coin_modifier', 1) != 1 and accessory.get('bonus_coin_modifier', 1) > 0:
                 bonus_text = f"金币加成: {to_percentage(accessory['bonus_coin_modifier'])}"

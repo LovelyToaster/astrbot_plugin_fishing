@@ -282,6 +282,7 @@ async def rods_csv_template():
         "bonus_fish_quality_modifier",
         "bonus_fish_quantity_modifier",
         "bonus_rare_fish_chance",
+        "bonus_species_reroll_chance",
         "durability",
         "icon_url",
     ]
@@ -294,6 +295,7 @@ async def rods_csv_template():
         "1.1",
         "1.0",
         "0.05",
+        "0.0",
         "",
         "",
     ]
@@ -352,6 +354,7 @@ async def import_rods_csv():
                     "bonus_fish_quality_modifier": float(row.get("bonus_fish_quality_modifier") or 1.0),
                     "bonus_fish_quantity_modifier": float(row.get("bonus_fish_quantity_modifier") or 1.0),
                     "bonus_rare_fish_chance": float(row.get("bonus_rare_fish_chance") or 0.0),
+                    "bonus_species_reroll_chance": float(row.get("bonus_species_reroll_chance") or 0.0),
                     "durability": int(row["durability"]) if (row.get("durability") or "").strip() != "" else None,
                     "icon_url": (row.get("icon_url") or "").strip() or None,
                 }
@@ -463,6 +466,7 @@ async def accessories_csv_template():
         "bonus_fish_quantity_modifier",
         "bonus_rare_fish_chance",
         "bonus_coin_modifier",
+        "bonus_species_reroll_chance",
         "other_bonus_description",
         "icon_url",
     ]
@@ -475,6 +479,7 @@ async def accessories_csv_template():
         "1.0",
         "0.02",
         "1.10",
+        "0.0",
         "额外描述",
         "",
     ]
@@ -534,6 +539,7 @@ async def import_accessories_csv():
                     "bonus_fish_quantity_modifier": float(row.get("bonus_fish_quantity_modifier") or 1.0),
                     "bonus_rare_fish_chance": float(row.get("bonus_rare_fish_chance") or 0.0),
                     "bonus_coin_modifier": float(row.get("bonus_coin_modifier") or 1.0),
+                    "bonus_species_reroll_chance": float(row.get("bonus_species_reroll_chance") or 0.0),
                     "other_bonus_description": (row.get("other_bonus_description") or "").strip() or None,
                     "icon_url": (row.get("icon_url") or "").strip() or None,
                 }

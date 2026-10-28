@@ -16,6 +16,7 @@ class EquipmentStrategy:
             ("bonus_fish_quantity_modifier", 1.0),
             ("bonus_rare_fish_chance", 0.0),
             ("bonus_coin_modifier", 0.0),
+            ("bonus_species_reroll_chance", 0.0),
         ))
 
     def inventory(self, kind):
@@ -30,9 +31,11 @@ class EquipmentStrategy:
                 "bonus_rare_fish_chance"]
         if kind == "accessory":
             keys.append("bonus_coin_modifier")
-        return {key: calculate_after_refine(
+        result = {key: calculate_after_refine(
             getattr(template, key, 0), refine_level=level,
             rarity=getattr(template, "rarity", 1)) for key in keys}
+        result["bonus_species_reroll_chance"] = getattr(template, "bonus_species_reroll_chance", 0.0)
+        return result
 
     def improves(self, template, kind):
         if template is None:

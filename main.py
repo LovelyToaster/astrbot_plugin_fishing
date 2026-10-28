@@ -299,7 +299,8 @@ class FishingPlugin(Star):
         self.game_config = {
             "fishing": {
                 "cost": config.get("fish_cost", 10), 
-                "cooldown_seconds": fishing_config.get("cooldown_seconds", 180)
+                "cooldown_seconds": fishing_config.get("cooldown_seconds", 180),
+                "overflow_breakthrough_enabled": fishing_config.get("overflow_breakthrough_enabled", False)
             },
             "quality_bonus_max_chance": fishing_config.get("quality_bonus_max_chance", 0.35),
             "steal": {

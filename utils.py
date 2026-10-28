@@ -238,8 +238,12 @@ def format_accessory_or_rod(accessory_or_rod: dict) -> str:
         message += f"   - ✨鱼类品质加成: {to_percentage(accessory_or_rod['bonus_fish_quality_modifier'])}\n"
     if accessory_or_rod.get("bonus_fish_quantity_modifier", 1.0) != 1.0 and accessory_or_rod.get("bonus_fish_quantity_modifier", 1) != 1 and accessory_or_rod.get("bonus_fish_quantity_modifier", 1) > 0:
         message += f"   - 📊鱼类数量加成: {to_percentage(accessory_or_rod['bonus_fish_quantity_modifier'])}\n"
-    if accessory_or_rod.get("bonus_rare_fish_chance", 1.0) != 1.0 and accessory_or_rod.get("bonus_rare_fish_chance", 1) != 1 and accessory_or_rod.get("bonus_rare_fish_chance", 1) > 0:
-        message += f"   - 🎣钓鱼几率加成: {to_percentage(accessory_or_rod['bonus_rare_fish_chance'])}\n"
+    if accessory_or_rod.get("bonus_rare_fish_chance", 0) > 0:
+        message += f"   - 🎣稀有权重加成: {accessory_or_rod['bonus_rare_fish_chance'] * 100:.2f}%\n"
+    if accessory_or_rod.get("bonus_coin_modifier", 1.0) > 1.0:
+        message += f"   - 💰金币加成: {to_percentage(accessory_or_rod['bonus_coin_modifier'])}\n"
+    if accessory_or_rod.get("bonus_species_reroll_chance", 0) > 0:
+        message += f"   - 🎯精准捕捞: {accessory_or_rod['bonus_species_reroll_chance'] * 100:.2f}%\n"
     if accessory_or_rod.get("description"):
         message += f"   - 📋描述: {accessory_or_rod['description']}\n"
     message += "\n"

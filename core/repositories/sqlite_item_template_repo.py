@@ -446,11 +446,11 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
             cursor.execute("""
                 INSERT INTO rods (name, description, rarity, source, purchase_cost,
                                   bonus_fish_quality_modifier, bonus_fish_quantity_modifier,
-                                  bonus_rare_fish_chance, durability, icon_url)
+                                  bonus_rare_fish_chance, durability, icon_url, bonus_species_reroll_chance)
                 VALUES (:name, :description, :rarity, :source, :purchase_cost,
                         :bonus_fish_quality_modifier, :bonus_fish_quantity_modifier,
-                        :bonus_rare_fish_chance, :durability, :icon_url)
-            """, {**data, "purchase_cost": data.get("purchase_cost") or None, "durability": durability_value, "icon_url": data.get("icon_url")})
+                        :bonus_rare_fish_chance, :durability, :icon_url, :bonus_species_reroll_chance)
+            """, {**data, "purchase_cost": data.get("purchase_cost") or None, "durability": durability_value, "icon_url": data.get("icon_url"), "bonus_species_reroll_chance": float(data.get("bonus_species_reroll_chance") or 0.0)})
             conn.commit()
         with self._cache_lock:
             self._rod_cache.clear()
@@ -470,9 +470,9 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                     purchase_cost = :purchase_cost, bonus_fish_quality_modifier = :bonus_fish_quality_modifier,
                     bonus_fish_quantity_modifier = :bonus_fish_quantity_modifier,
                     bonus_rare_fish_chance = :bonus_rare_fish_chance, durability = :durability,
-                    icon_url = :icon_url
+                    icon_url = :icon_url, bonus_species_reroll_chance = COALESCE(:bonus_species_reroll_chance, bonus_species_reroll_chance)
                 WHERE rod_id = :rod_id
-            """, {**data, "purchase_cost": data.get("purchase_cost") or None, "durability": durability_value, "icon_url": data.get("icon_url")})
+            """, {**data, "purchase_cost": data.get("purchase_cost") or None, "durability": durability_value, "icon_url": data.get("icon_url"), "bonus_species_reroll_chance": float(data["bonus_species_reroll_chance"]) if data.get("bonus_species_reroll_chance") not in (None, "") else None})
             conn.commit()
         with self._cache_lock:
             self._rod_cache.clear()
@@ -575,11 +575,11 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
             cursor.execute("""
                 INSERT INTO accessories (name, description, rarity, slot_type, bonus_fish_quality_modifier,
                                          bonus_fish_quantity_modifier, bonus_rare_fish_chance,
-                                         bonus_coin_modifier, other_bonus_description, icon_url)
+                                         bonus_coin_modifier, other_bonus_description, icon_url, bonus_species_reroll_chance)
                 VALUES (:name, :description, :rarity, :slot_type, :bonus_fish_quality_modifier,
                         :bonus_fish_quantity_modifier, :bonus_rare_fish_chance, :bonus_coin_modifier,
-                        :other_bonus_description, :icon_url)
-            """, {**data, "icon_url": data.get("icon_url")})
+                        :other_bonus_description, :icon_url, :bonus_species_reroll_chance)
+            """, {**data, "icon_url": data.get("icon_url"), "bonus_species_reroll_chance": float(data.get("bonus_species_reroll_chance") or 0.0)})
             conn.commit()
         with self._cache_lock:
             self._accessory_cache.clear()
@@ -596,9 +596,10 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                     bonus_fish_quantity_modifier = :bonus_fish_quantity_modifier,
                     bonus_rare_fish_chance = :bonus_rare_fish_chance,
                     bonus_coin_modifier = :bonus_coin_modifier,
-                    other_bonus_description = :other_bonus_description, icon_url = :icon_url
+                    other_bonus_description = :other_bonus_description, icon_url = :icon_url,
+                    bonus_species_reroll_chance = COALESCE(:bonus_species_reroll_chance, bonus_species_reroll_chance)
                 WHERE accessory_id = :accessory_id
-            """, {**data, "icon_url": data.get("icon_url")})
+            """, {**data, "icon_url": data.get("icon_url"), "bonus_species_reroll_chance": float(data["bonus_species_reroll_chance"]) if data.get("bonus_species_reroll_chance") not in (None, "") else None})
             conn.commit()
         with self._cache_lock:
             self._accessory_cache.clear()

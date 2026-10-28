@@ -288,6 +288,12 @@ class FishingService:
         return min(configured_max, math.log2(quality_modifier) * configured_max / 2.0)
 
     @staticmethod
+    def _overflow_breakthrough_chance(rare_chance: float, quality_modifier: float) -> float:
+        rare = 0.06 * (1.0 - math.exp(-max(0.0, rare_chance - 0.8) / 0.4))
+        quality = 0.04 * max(0.0, 1.0 - 4.0 / quality_modifier) if quality_modifier > 0 else 0.0
+        return 1.0 - (1.0 - rare) * (1.0 - quality)
+
+    @staticmethod
     def _hextech_combined_quality_chance(base_chance: float, extra_chance: float,
                                          balance_version: int) -> float:
         cap = 0.50 if balance_version >= 2 else 0.60
@@ -520,6 +526,7 @@ class FishingService:
         quantity_modifier = 1.0 # 数量加成
         rare_chance = 0.0 # 稀有鱼出现几率
         coins_chance = 0.0 # 增加同稀有度高金币出现几率
+        equipment_reroll_chance = 0.0
 
         # --- 新增：应用 Buff 效果 ---
         active_buffs = self.buff_repo.get_all_active_by_user(user_id)
@@ -550,6 +557,7 @@ class FishingService:
                 quality_modifier *= calculate_after_refine(rod_template.bonus_fish_quality_modifier, refine_level= equipped_rod_instance.refine_level, rarity=rod_template.rarity)
                 quantity_modifier *= calculate_after_refine(rod_template.bonus_fish_quantity_modifier, refine_level= equipped_rod_instance.refine_level, rarity=rod_template.rarity)
                 rare_chance += calculate_after_refine(rod_template.bonus_rare_fish_chance, refine_level= equipped_rod_instance.refine_level, rarity=rod_template.rarity)
+                equipment_reroll_chance = max(0.0, min(1.0, float(getattr(rod_template, "bonus_species_reroll_chance", 0.0) or 0.0)))
         logger.debug(f"装备鱼竿加成后： quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}")
         # 获取装备饰品并应用加成
         equipped_accessory_instance = self.inventory_repo.get_user_equipped_accessory(user.user_id)
@@ -560,6 +568,8 @@ class FishingService:
                 quantity_modifier *= calculate_after_refine(acc_template.bonus_fish_quantity_modifier, refine_level= equipped_accessory_instance.refine_level, rarity=acc_template.rarity)
                 rare_chance += calculate_after_refine(acc_template.bonus_rare_fish_chance, refine_level= equipped_accessory_instance.refine_level, rarity=acc_template.rarity)
                 coins_chance += calculate_after_refine(acc_template.bonus_coin_modifier, refine_level= equipped_accessory_instance.refine_level, rarity=acc_template.rarity) - 1
+                acc_reroll = max(0.0, min(1.0, float(getattr(acc_template, "bonus_species_reroll_chance", 0.0) or 0.0)))
+                equipment_reroll_chance = 1.0 - (1.0 - equipment_reroll_chance) * (1.0 - acc_reroll)
         logger.debug(f"装备饰品加成后： quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}, coins_chance={coins_chance}")
         # 获取鱼饵并应用加成
         cur_bait_id = user.current_bait_id
@@ -700,7 +710,8 @@ class FishingService:
         full_distribution = strategy.get_fish_rarity_distribution(user)
         zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
         candidates_by_rarity = self._get_zone_fish_candidates(zone)
-        if hextech_card:
+        overflow_enabled = self.config.get("fishing", {}).get("overflow_breakthrough_enabled", False)
+        if hextech_card or overflow_enabled:
             eligible_rarities = sorted(
                 rarity for rarity in candidates_by_rarity
                 if rarity <= len(full_distribution) and full_distribution[rarity - 1] > 0
@@ -725,6 +736,8 @@ class FishingService:
         caught = zone.rare_fish_caught_this_cycle if zone.rare_fish_caught_this_cycle is not None else zone.rare_fish_caught_today
         quota_exhausted = caught >= quota
         quota_breakthrough = False
+        hextech_breakthrough = False
+        hextech_break_probability = 0.0
         if quota_exhausted and rare_rarities and hextech_card:
             if hextech_balance_version >= 2:
                 base_break, normal_cap, boosted_cap = {
@@ -752,7 +765,19 @@ class FishingService:
             )
             break_limit = boosted_cap if break_bonus > 0 else normal_cap
             break_probability = min(break_limit, (base_break + break_bonus) * (1.0 + expected_quality))
-            quota_breakthrough = random.random() < break_probability
+            hextech_break_probability = break_probability
+
+        if quota_exhausted and rare_rarities:
+            # A breakthrough can only restore actual, positive-weight zone candidates.
+            has_real_rare = any(r in candidates_by_rarity for r in rare_rarities)
+            overflow_probability = self._overflow_breakthrough_chance(rare_chance, quality_modifier) if overflow_enabled and has_real_rare else 0.0
+            combined = min(0.15, 1.0 - (1.0 - hextech_break_probability) * (1.0 - overflow_probability))
+            if combined > 0:
+                roll = random.random()
+                hextech_breakthrough = roll < hextech_break_probability
+                quota_breakthrough = roll < combined
+                logger.debug("鱼池突破: 海克斯概率=%.4f 溢出概率=%.4f 合并概率=%.4f 成功=%s",
+                             hextech_break_probability, overflow_probability, combined, quota_breakthrough)
 
         allowed_rarities = set(eligible_rarities)
         if quota_exhausted and not quota_breakthrough:
@@ -778,7 +803,7 @@ class FishingService:
             effect
             for effect in hextech_effects
             if (effect.get("id") in ("C14", "S04", "G03", "P09")
-                or (effect.get("id") == "P02" and quota_breakthrough))
+                or (effect.get("id") == "P02" and hextech_breakthrough))
             and isinstance((effect.get("params") or {}).get("high_weight_strength", 0.5), (int, float))
         ]
         if strengths and high_rarities:
@@ -852,13 +877,14 @@ class FishingService:
 
         # Species filters share a single same-star reroll budget per cast.
         fish_candidates = candidates_by_rarity.get(fish_template.rarity, [])
-        if hextech_card and len(fish_candidates) > 1:
+        if (hextech_card or equipment_reroll_chance > 0) and len(fish_candidates) > 1:
             low_reroll = self._hextech_independent_chance(hextech_effects, "low_value_reroll_chance")
             preferred_reroll = self._hextech_independent_chance(hextech_effects, "species_reroll_chance")
             sorted_values = sorted(int(fish.base_value) for fish in fish_candidates)
             lower_quartile = sorted_values[max(0, int(math.ceil(len(sorted_values) * 0.25)) - 1)]
             low_value_candidate = fish_template.base_value <= lower_quartile
             reroll_chance = max(low_reroll if low_value_candidate else 0.0, preferred_reroll)
+            reroll_chance = 1.0 - (1.0 - reroll_chance) * (1.0 - equipment_reroll_chance)
             if reroll_chance > 0 and random.random() < reroll_chance:
                 alternatives = [fish for fish in fish_candidates if fish.fish_id != fish_template.fish_id]
                 alternate = self.fish_weight_service.choose_fish(alternatives, coins_chance)
@@ -931,7 +957,7 @@ class FishingService:
             high_rarities,
             top_rarity,
             was_upgraded,
-            quota_breakthrough,
+            hextech_breakthrough,
             lucky_triggered_ids,
             fate_choice,
             tier=hextech_tier,

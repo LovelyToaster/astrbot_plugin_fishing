@@ -84,6 +84,12 @@
         "default": 0.35,
         "min": 0.0,
         "max": 1.0
+      },
+      "overflow_breakthrough_enabled": {
+        "description": "启用装备溢出突破鱼池配额",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，品质和稀有加成溢出可在配额耗尽时提供突破概率。"
       }
     }
   },

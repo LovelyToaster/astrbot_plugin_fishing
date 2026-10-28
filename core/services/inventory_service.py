@@ -179,6 +179,7 @@ class InventoryService:
                     "bonus_fish_quality_modifier": calculate_after_refine(rod_template.bonus_fish_quality_modifier, refine_level= rod_instance.refine_level, rarity=rod_template.rarity),
                     "bonus_fish_quantity_modifier": calculate_after_refine(rod_template.bonus_fish_quantity_modifier, refine_level= rod_instance.refine_level, rarity=rod_template.rarity),
                     "bonus_rare_fish_chance": calculate_after_refine(rod_template.bonus_rare_fish_chance, refine_level= rod_instance.refine_level, rarity=rod_template.rarity),
+                    "bonus_species_reroll_chance": getattr(rod_template, "bonus_species_reroll_chance", 0.0),
                     "refine_level": rod_instance.refine_level,
                     "current_durability": rod_instance.current_durability,
                     "max_durability": refined_max_durability,
@@ -244,6 +245,7 @@ class InventoryService:
                     "bonus_fish_quantity_modifier": calculate_after_refine(accessory_template.bonus_fish_quantity_modifier, refine_level=accessory_instance.refine_level, rarity=accessory_template.rarity),
                     "bonus_rare_fish_chance": calculate_after_refine(accessory_template.bonus_rare_fish_chance, refine_level=accessory_instance.refine_level, rarity=accessory_template.rarity),
                     "bonus_coin_modifier": calculate_after_refine(accessory_template.bonus_coin_modifier, refine_level=accessory_instance.refine_level, rarity=accessory_template.rarity),
+                    "bonus_species_reroll_chance": getattr(accessory_template, "bonus_species_reroll_chance", 0.0),
                     "refine_level": accessory_instance.refine_level,
                 })
 

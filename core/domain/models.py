@@ -53,6 +53,7 @@ class Rod:
     bonus_rare_fish_chance: float = 0.0
     durability: Optional[int] = None
     icon_url: Optional[str] = None
+    bonus_species_reroll_chance: float = 0.0
 
 @dataclass
 class Accessory:
@@ -68,6 +69,7 @@ class Accessory:
     bonus_coin_modifier: float = 1.0
     other_bonus_description: Optional[str] = None
     icon_url: Optional[str] = None
+    bonus_species_reroll_chance: float = 0.0
 
 @dataclass
 class Item:
