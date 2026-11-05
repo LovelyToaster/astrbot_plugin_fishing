@@ -22,9 +22,15 @@ class ItemTemplateService:
     def get_all_fish(self) -> List[Fish]:
         return self.item_template_repo.get_all_fish()
 
-    def add_fish_template(self, data: Dict[str, Any]):
+    def add_fish_template(self, data: Dict[str, Any]) -> int:
         # 服务层可以添加数据验证逻辑，支持任意稀有度级别
-        self.item_template_repo.add_fish_template(data)
+        return self.item_template_repo.add_fish_template(data)
+
+    def get_fishes_by_event_tag(self, event_tag: str) -> List[Fish]:
+        return self.item_template_repo.get_fishes_by_event_tag(event_tag)
+
+    def get_all_event_tags(self) -> List[str]:
+        return self.item_template_repo.get_all_event_tags()
 
     def update_fish_template(self, fish_id: int, data: Dict[str, Any]):
         self.item_template_repo.update_fish_template(fish_id, data)

@@ -18,7 +18,26 @@ GOLD = (192, 144, 61)
 BG = (238, 247, 251)
 WHITE = (255, 255, 255)
 LINE = (222, 235, 239)
-CATEGORIES = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味")
+CATEGORIES = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味", "节日")
+
+
+def format_achievement_reward(item, compact=False):
+    parts = []
+    prem = int(item.get("premium_reward") or 0)
+    rew = item.get("reward")
+    coins = 0
+    if isinstance(rew, (tuple, list)) and len(rew) >= 2 and rew[0] == "coins":
+        coins = int(rew[1] or 0) * int(rew[2] if len(rew) >= 3 else 1)
+    title = item.get("reward_title")
+    if prem > 0:
+        parts.append(f"+{prem} 高级货币")
+    if coins > 0:
+        parts.append(f"+{coins} 金币")
+    if title:
+        parts.append(f"称号「{title}」" if not compact else f"「{title}」")
+    if not parts:
+        return "+0 高级货币"
+    return " ".join(parts)
 
 
 def achievement_sort_key(item):
@@ -219,7 +238,7 @@ def draw_achievement_page(achievements, title, page_label, output_path):
         ratio, label = _progress(item)
         _bar(draw, 51, y + 84, 315, ratio)
         draw.text((380, y + 76), _fit(draw, label, load_font(16), 175), font=load_font(16), fill=GREEN if completed else MUTED)
-        reward = "+{} 高级货币".format(item.get("premium_reward", 0))
+        reward = _fit(draw, format_achievement_reward(item, compact=True), load_font(16), 190)
         draw.text((570, y + 77), reward, font=load_font(16), fill=GOLD)
         y += row_height
     draw.text((35, height - 38), "输入 /成就 详情 编号 查看详情", font=load_font(16), fill=MUTED)
@@ -243,7 +262,7 @@ def draw_achievement_detail(item, output_path):
         ratio, label = _progress(item)
         _bar(draw, 56, 303 + extra_height, 360, ratio)
         draw.text((432, 293 + extra_height), _fit(draw, label, load_font(17), 310), font=load_font(17), fill=GREEN if item.get("completed_at") else BLUE)
-        draw.text((56, 331 + extra_height), "奖励  {} 高级货币".format(item.get("premium_reward", 0)), font=load_font(17), fill=GOLD)
+        draw.text((56, 331 + extra_height), _fit(draw, "奖励  " + format_achievement_reward(item), load_font(17), 470), font=load_font(17), fill=GOLD)
         if item.get("completed_at"):
             date = str(item["completed_at"])[:10]
             draw.text((536, 331 + extra_height), "完成于 " + date, font=load_font(16), fill=MUTED)

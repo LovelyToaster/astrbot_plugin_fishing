@@ -17,6 +17,10 @@ class Fish:
     max_weight: int
     description: Optional[str] = None
     icon_url: Optional[str] = None
+    is_event_only: bool = False
+    event_tag: Optional[str] = None
+    sell_currency: str = "coins"  # 'coins' (金币) 或 'premium' (高级货币)
+    event_id: Optional[int] = None  # 所属节日活动编号
 
 @dataclass
 class Bait:
@@ -796,3 +800,112 @@ class AIDecisionSnapshot:
     item_delta_json: Optional[str] = None
     result_json: Optional[str] = None
     strategy_version: str = "v2"
+
+
+# ---------------------------------
+# 节日专属活动与节日成就实体 (Festival Event & Achievement Entities)
+# ---------------------------------
+
+@dataclass
+class FestivalEvent:
+    """代表一个节日专属活动配置"""
+    event_id: int
+    name: str
+    event_key: str = ""
+    event_tag: str = ""
+    banner_text: str = ""
+    description: str = ""
+    is_enabled: bool = True
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    event_zone_id: Optional[int] = None
+    global_drop_enabled: bool = False
+    global_drop_fish_ids: List[int] = field(default_factory=list)
+    global_drop_zones: List[int] = field(default_factory=list)
+    global_drop_weight_multiplier: float = 1.0
+    rarity_boost: float = 0.0
+    coins_multiplier: float = 1.0
+    created_at: Optional[datetime] = None
+
+    def is_active(self, now: Optional[datetime] = None) -> bool:
+        """判断活动在指定时间是否处于开启状态"""
+        if not self.is_enabled:
+            return False
+        if now is None:
+            now = datetime.now()
+        check_now = now.replace(tzinfo=None) if now.tzinfo else now
+        if self.start_time:
+            st = self.start_time.replace(tzinfo=None) if self.start_time.tzinfo else self.start_time
+            if check_now < st:
+                return False
+        if self.end_time:
+            et = self.end_time.replace(tzinfo=None) if self.end_time.tzinfo else self.end_time
+            if check_now > et:
+                return False
+        return True
+
+    def is_currently_active(self) -> bool:
+        return self.is_active()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "name": self.name,
+            "event_key": self.event_key or self.event_tag,
+            "event_tag": self.event_tag or self.event_key,
+            "banner_text": self.banner_text,
+            "description": self.description,
+            "is_enabled": self.is_enabled,
+            "is_currently_active": self.is_currently_active(),
+            "start_time": self.start_time.strftime("%Y-%m-%d %H:%M:%S") if self.start_time else None,
+            "end_time": self.end_time.strftime("%Y-%m-%d %H:%M:%S") if self.end_time else None,
+            "event_zone_id": self.event_zone_id,
+            "global_drop_enabled": self.global_drop_enabled,
+            "global_drop_fish_ids": self.global_drop_fish_ids,
+            "global_drop_zones": self.global_drop_zones,
+            "global_drop_weight_multiplier": self.global_drop_weight_multiplier,
+            "rarity_boost": self.rarity_boost,
+            "coins_multiplier": self.coins_multiplier,
+            "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
+        }
+
+
+@dataclass
+class FestivalAchievementSpec:
+    """代表网页配置的动态节日成就规格"""
+    achievement_id: int
+    name: str
+    description: str
+    condition_type: str
+    target_value: int = 1
+    event_id: Optional[int] = None
+    icon: str = "🏆"
+    tier: int = 2
+    condition_params: Dict[str, Any] = field(default_factory=dict)
+    reward_coins: int = 0
+    reward_premium: int = 0
+    reward_title: Optional[str] = None
+    is_hidden: bool = False
+    only_during_event: bool = True
+    is_enabled: bool = True
+    created_at: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "achievement_id": self.achievement_id,
+            "event_id": self.event_id,
+            "name": self.name,
+            "description": self.description,
+            "icon": self.icon,
+            "tier": self.tier,
+            "condition_type": self.condition_type,
+            "condition_params": self.condition_params,
+            "target_value": self.target_value,
+            "reward_coins": self.reward_coins,
+            "reward_premium": self.reward_premium,
+            "reward_title": self.reward_title,
+            "is_hidden": self.is_hidden,
+            "only_during_event": self.only_during_event,
+            "is_enabled": self.is_enabled,
+            "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
+        }

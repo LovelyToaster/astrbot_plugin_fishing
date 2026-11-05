@@ -178,6 +178,38 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 """, (user_id, rarity))
             conn.commit()
 
+    def settle_fish_sale(self, user_id, records, coins, premium, rod_ids=(), accessory_ids=()):
+        """扣除选中的库存并发放收益，任一步失败时一起回滚。"""
+        with self._connection_manager.get_connection() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for record in records:
+                    args = (record["quantity"], user_id, record["fish_id"],
+                            record["quality_level"], record["unit_value"], record["quantity"])
+                    changed = conn.execute("""UPDATE user_fish_inventory SET quantity=quantity-?
+                        WHERE user_id=? AND fish_id=? AND quality_level=? AND unit_value=? AND quantity>=?""", args).rowcount
+                    if changed != 1:
+                        raise InsufficientFishQuantityError("鱼塘库存已变化，请重试")
+                conn.execute("DELETE FROM user_fish_inventory WHERE user_id=? AND quantity=0", (user_id,))
+                for table, column, ids in (("user_rods", "rod_instance_id", rod_ids),
+                                           ("user_accessories", "accessory_instance_id", accessory_ids)):
+                    for instance_id in ids:
+                        changed = conn.execute(
+                            f"DELETE FROM {table} WHERE user_id=? AND {column}=? AND is_locked=0 AND is_equipped=0 AND COALESCE(is_in_showcase,0)=0",
+                            (user_id, instance_id)).rowcount
+                        if changed != 1:
+                            raise ValueError("装备状态已变化，请重试")
+                changed = conn.execute("""UPDATE users SET coins=COALESCE(coins,0)+?,
+                    total_coins_earned=COALESCE(total_coins_earned,0)+?,
+                    premium_currency=COALESCE(premium_currency,0)+? WHERE user_id=?""",
+                    (coins, coins, premium, user_id)).rowcount
+                if changed != 1:
+                    raise ValueError("找不到玩家资料")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
 
     def sell_fish_keep_one(self, user_id: str) -> int:
         """
@@ -857,6 +889,12 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             cursor = conn.cursor()
             cursor.execute("SELECT fish_id FROM zone_fish_mapping WHERE zone_id = ?", (zone_id,))
             return [row[0] for row in cursor.fetchall()]
+
+    def add_fish_to_zone(self, zone_id: int, fish_id: int) -> None:
+        with self._connection_manager.get_connection() as conn:
+            conn.execute("INSERT OR IGNORE INTO zone_fish_mapping (zone_id, fish_id) VALUES (?, ?)",
+                         (zone_id, fish_id))
+            conn.commit()
 
     def update_specific_fish_for_zone(self, zone_id: int, fish_ids: List[int]) -> None:
         with self._connection_manager.get_connection() as conn:

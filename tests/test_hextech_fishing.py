@@ -172,6 +172,7 @@ def make_service(card, fish, distribution, quota=10, caught=0, cost=100, bait=No
     service.fish_weight_service = FishWeightService()
     service.config = {"quality_bonus_max_chance": 0.35}
     service.statistics_repo = None
+    service.achievement_service = None
     service.cat_service = None
     service.hextech_service = FakeHextechService(card) if card else None
     service._reset_rare_fish_pool_quota = lambda: False

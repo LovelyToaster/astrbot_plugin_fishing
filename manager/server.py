@@ -125,8 +125,11 @@ async def index():
 @login_required
 async def manage_fish():
     item_template_service = current_app.config["ITEM_TEMPLATE_SERVICE"]
+    festival_event_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
     fishes = item_template_service.get_all_fish()
-    return await render_template("fish.html", fishes=fishes)
+    events = festival_event_service.get_all_events() if festival_event_service else []
+    events_map = {ev.event_id: ev.name for ev in events}
+    return await render_template("fish.html", fishes=fishes, events=events, events_map=events_map)
 
 @admin_bp.route("/fish/add", methods=["POST"])
 @login_required
@@ -143,8 +146,12 @@ async def add_fish():
 async def edit_fish(fish_id):
     form = await request.form
     item_template_service = current_app.config["ITEM_TEMPLATE_SERVICE"]
-    item_template_service.update_fish_template(fish_id, form.to_dict())
-    await flash(f"鱼类ID {fish_id} 更新成功！", "success")
+    try:
+        item_template_service.update_fish_template(fish_id, form.to_dict())
+    except ValueError as exc:
+        await flash(str(exc), "danger")
+        return redirect(url_for("admin_bp.manage_fish"))
+    await flash(f"鱼类 ID {fish_id} 已更新。", "success")
     return redirect(url_for("admin_bp.manage_fish"))
 
 @admin_bp.route("/fish/delete/<int:fish_id>", methods=["POST"])
@@ -158,8 +165,8 @@ async def delete_fish(fish_id):
 @admin_bp.route("/fish/csv/template")
 @login_required
 async def fish_csv_template():
-    header = ["name", "description", "rarity", "base_value", "min_weight", "max_weight", "icon_url"]
-    sample = ["示例鱼", "一条很普通的示例鱼", "1", "10", "100", "500", ""]
+    header = ["name", "description", "rarity", "base_value", "min_weight", "max_weight", "sell_currency", "is_event_only", "event_tag", "icon_url"]
+    sample = ["新春金鳞锦鲤", "寓意吉祥的春节限定鱼", "4", "15", "500", "2500", "premium", "1", "春节", ""]
     
     output = io.StringIO()
     writer = csv.writer(output)
@@ -199,6 +206,7 @@ async def import_fish_csv():
         fail_count = 0
         for idx, row in enumerate(reader, start=2):
             try:
+                raw_event_only = str(row.get("is_event_only") or "").strip().lower()
                 data = {
                     "name": (row.get("name") or "").strip(),
                     "description": (row.get("description") or "").strip() or None,
@@ -206,6 +214,9 @@ async def import_fish_csv():
                     "base_value": int(row.get("base_value") or 0),
                     "min_weight": int(row.get("min_weight") or 1),
                     "max_weight": int(row.get("max_weight") or 100),
+                    "sell_currency": (row.get("sell_currency") or "coins").strip().lower() or "coins",
+                    "is_event_only": raw_event_only in ("1", "true", "on", "yes"),
+                    "event_tag": (row.get("event_tag") or "").strip() or None,
                     "icon_url": (row.get("icon_url") or "").strip() or None,
                 }
                 if not data["name"]:
@@ -1909,3 +1920,222 @@ async def create_offer():
         return redirect(url_for("admin_bp.manage_shops"))
 
 # 旧的商品管理API路由已移除，功能已集成到商店详情页面
+
+
+# --- 节日活动与节日成就管理 (Festival Events & Achievements) ---
+
+@admin_bp.route("/events")
+@login_required
+async def manage_events():
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    item_template_service = current_app.config.get("ITEM_TEMPLATE_SERVICE")
+    fishing_zone_service = current_app.config.get("FISHING_ZONE_SERVICE")
+
+    events_data = []
+    achievements_data = []
+    if festival_service:
+        all_events = festival_service.get_all_events()
+        for ev in all_events:
+            ev_dict = ev.to_dict()
+            ev_achs = festival_service.get_event_achievements(ev.event_id, include_disabled=True)
+            ev_dict["achievements_count"] = len(ev_achs)
+            ev_dict["achievements"] = [a.to_dict() for a in ev_achs]
+            events_data.append(ev_dict)
+        all_achs = festival_service.get_all_festival_achievements(include_disabled=True)
+        achievements_data = [a.to_dict() for a in all_achs]
+
+    zones = fishing_zone_service.get_all_zones() if fishing_zone_service else []
+    fishes = item_template_service.get_all_fish() if item_template_service else []
+    event_tags = item_template_service.get_all_event_tags() if item_template_service else []
+
+    from ..core.achievements.festival import FESTIVAL_CONDITION_TYPES
+    return await render_template(
+        "events.html",
+        events=events_data,
+        achievements=achievements_data,
+        zones=zones,
+        fishes=fishes,
+        event_tags=event_tags,
+        condition_types=FESTIVAL_CONDITION_TYPES,
+    )
+
+
+@admin_bp.route("/events/save", methods=["POST"])
+@login_required
+async def save_event():
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    try:
+        if request.is_json:
+            payload = await request.get_json()
+        else:
+            form = await request.form
+            payload = form.to_dict()
+        res = festival_service.save_event(payload)
+        zone_service = current_app.config.get("FISHING_ZONE_SERVICE")
+        if zone_service:
+            try:
+                event = festival_service.get_event_by_id(res["event_id"])
+                fish_ids = festival_service.get_event_fish_ids(event.event_id)
+                fishes = [festival_service.item_template_repo.get_fish_by_id(fid) for fid in fish_ids]
+                warnings = []
+                for zone in zone_service.get_all_zones():
+                    if event.global_drop_zones and zone["id"] not in event.global_drop_zones:
+                        continue
+                    strategy = zone_service.get_strategy(zone["id"])
+                    distribution = strategy.get_fish_rarity_distribution(None)
+                    unavailable = [f.name for f in fishes if f and
+                                   (f.rarity > len(distribution) or distribution[f.rarity - 1] <= 0)]
+                    if unavailable:
+                        warnings.append(f"{zone['name']}无法钓到：{'、'.join(unavailable)}，该海域对应星级的概率为零。")
+                    if any(f and f.rarity >= 4 for f in fishes) and (zone.get("rare_fish_quota_per_cycle") or 0) <= 0:
+                        warnings.append(f"{zone['name']}没有稀有鱼配额，四星及以上活动鱼通常无法钓到。")
+                res["warnings"] = warnings
+            except Exception:
+                logger.warning("活动已保存，但无法检查海域鱼池", exc_info=True)
+                res["warnings"] = ["活动已保存，暂时无法检查海域鱼池，请检查各海域的星级概率。"]
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"保存节日活动失败: {e}\n{traceback.format_exc()}")
+        return jsonify({"success": False, "message": f"保存失败: {e}"}), 500
+
+
+@admin_bp.route("/events/toggle/<int:event_id>", methods=["POST"])
+@login_required
+async def toggle_event(event_id: int):
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    try:
+        payload = await request.get_json() if request.is_json else {}
+        ev = festival_service.get_event_by_id(event_id)
+        if not ev:
+            return jsonify({"success": False, "message": "未找到该活动"}), 404
+        new_state = payload.get("is_enabled", not ev.is_enabled)
+        res = festival_service.toggle_event(event_id, bool(new_state))
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"切换节日活动状态失败: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@admin_bp.route("/events/delete/<int:event_id>", methods=["POST"])
+@login_required
+async def delete_event(event_id: int):
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    try:
+        res = festival_service.delete_event(event_id)
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"删除节日活动失败: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@admin_bp.route("/events/quick_add_fish", methods=["POST"])
+@login_required
+async def quick_add_event_fish():
+    """在节日活动配置界面快速新建一条节日限定鱼（支持选择卖出给金币或高级货币）"""
+    item_template_service = current_app.config.get("ITEM_TEMPLATE_SERVICE")
+    fishing_zone_service = current_app.config.get("FISHING_ZONE_SERVICE")
+    if not item_template_service:
+        return jsonify({"success": False, "message": "物品模板服务未初始化"}), 500
+    try:
+        payload = await request.get_json() if request.is_json else (await request.form).to_dict()
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            return jsonify({"success": False, "message": "鱼类名称不能为空"}), 400
+        sell_currency = str(payload.get("sell_currency") or "coins").strip().lower()
+        if sell_currency not in ("coins", "premium"):
+            sell_currency = "coins"
+        raw_ev_id = payload.get("event_id")
+        event_id = int(raw_ev_id) if raw_ev_id not in ("", None, 0, "0") else None
+        fish_data = {
+            "name": name,
+            "description": str(payload.get("description") or "").strip() or f"{name}（节日专属鱼类）",
+            "rarity": max(1, int(payload.get("rarity") or 3)),
+            "base_value": max(1, int(payload.get("base_value") or 10)),
+            "min_weight": max(1, int(payload.get("min_weight") or 100)),
+            "max_weight": max(1, int(payload.get("max_weight") or 1000)),
+            "icon_url": str(payload.get("icon_url") or "").strip() or None,
+            "is_event_only": bool(payload.get("is_event_only", True)),
+            "event_tag": str(payload.get("event_tag") or "").strip() or None,
+            "event_id": event_id,
+            "sell_currency": sell_currency,
+        }
+        if fish_data["max_weight"] < fish_data["min_weight"]:
+            fish_data["max_weight"] = fish_data["min_weight"]
+        new_fish_id = item_template_service.add_fish_template(fish_data)
+        if not new_fish_id:
+            return jsonify({"success": False, "message": "创建鱼类失败（可能名称已存在）"}), 400
+
+        # 如果指定了立即关联到某个专属海域，自动添加到 zone_fishes
+        bind_zone_id = payload.get("bind_zone_id")
+        bind_warning = None
+        if bind_zone_id and fishing_zone_service:
+            try:
+                zid = int(bind_zone_id)
+                if zid > 0:
+                    fishing_zone_service.inventory_repo.add_fish_to_zone(zid, new_fish_id)
+            except Exception as ze:
+                logger.warning(f"快速建鱼关联区域 {bind_zone_id} 失败: {ze}")
+                bind_warning = "鱼已创建，但未能加入指定海域，请检查海域设置。"
+
+        fish_data["fish_id"] = new_fish_id
+        return jsonify({
+            "success": True,
+            "fish_id": new_fish_id,
+            "fish": fish_data,
+            "warning": bind_warning,
+            "message": f"节日鱼「{name}」(#{new_fish_id}) 创建成功！",
+        })
+    except Exception as e:
+        logger.error(f"快速创建节日鱼失败: {e}\n{traceback.format_exc()}")
+        return jsonify({"success": False, "message": f"创建失败: {e}"}), 500
+
+
+@admin_bp.route("/events/<int:event_id>/achievements", methods=["GET"])
+@login_required
+async def list_event_achievements(event_id: int):
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    if event_id == 0:
+        achs = festival_service.get_all_festival_achievements(include_disabled=True)
+    else:
+        achs = festival_service.get_event_achievements(event_id, include_disabled=True)
+    return jsonify({"success": True, "achievements": [a.to_dict() for a in achs]})
+
+
+@admin_bp.route("/events/achievements/save", methods=["POST"])
+@login_required
+async def save_event_achievement():
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    try:
+        payload = await request.get_json() if request.is_json else (await request.form).to_dict()
+        icon = str(payload.get("icon") or "").strip()
+        if not icon:
+            payload["icon"] = "🏆"
+        res = festival_service.save_festival_achievement(payload)
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"保存节日成就失败: {e}\n{traceback.format_exc()}")
+        return jsonify({"success": False, "message": f"保存失败: {e}"}), 500
+
+
+@admin_bp.route("/events/achievements/delete/<int:ach_id>", methods=["POST"])
+@login_required
+async def delete_event_achievement(ach_id: int):
+    festival_service = current_app.config.get("FESTIVAL_EVENT_SERVICE")
+    if not festival_service:
+        return jsonify({"success": False, "message": "节日活动服务未初始化"}), 500
+    try:
+        res = festival_service.delete_festival_achievement(ach_id)
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"删除节日成就失败: {e}")
+        return jsonify({"success": False, "message": str(e)}), 500

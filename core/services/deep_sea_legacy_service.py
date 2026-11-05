@@ -157,7 +157,9 @@ class DeepSeaLegacyService:
     def _safe_catalogs(self, zone: str) -> Tuple[List[Any], List[Any], List[Any]]:
         fish, baits, items = self._catalogs()
         fish_min, fish_max = {"浅海区": (1, 3), "深海区": (2, 4), "深渊区": (3, 5)}[zone]
-        fish = [item for item in fish if fish_min <= int(self._template_value(item, "rarity", 0)) <= fish_max]
+        fish = [item for item in fish
+                if not self._template_value(item, "is_event_only", False)
+                and fish_min <= int(self._template_value(item, "rarity", 0)) <= fish_max]
         bait_max = {"浅海区": 3, "深海区": 4, "深渊区": 5}[zone]
         baits = [item for item in baits
                  if 0 < int(self._template_value(item, "bait_id", 0))

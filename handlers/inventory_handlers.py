@@ -123,9 +123,14 @@ async def pond(plugin: "FishingPlugin", event: AstrMessageEvent):
                     quality_display = ""
                     if quality_level == 1:
                         quality_display = " ✨高品质"
-                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{fish['actual_value']}金币 / 个） 编号：{fcode}\n"
+                    tag_display = f" [🏆{fish['event_tag']}]" if fish.get("event_tag") else ""
+                    is_premium = str(fish.get("sell_currency") or "coins").strip().lower() == "premium"
+                    price_str = f"💎{fish['actual_value']}高级货币 / 个" if is_premium else f"{fish['actual_value']}金币 / 个"
+                    message += f"  - {fish['name']}{quality_display}{tag_display} x  {fish['quantity']} （{price_str}） 编号：{fcode}\n"
         message += f"\n🐟 总鱼数：{pond_fish['stats']['total_count']} 条\n"
-        message += f"💰 总价值：{pond_fish['stats']['total_value']} 金币\n"
+        message += f"💰 总金币价值：{pond_fish['stats']['total_value']} 金币\n"
+        if pond_fish['stats'].get('total_premium_value', 0) > 0:
+            message += f"💎 总高级货币价值：{pond_fish['stats']['total_premium_value']} 高级货币\n"
         yield event.plain_result(message)
     else:
         yield event.plain_result("🐟 你的鱼塘是空的，快去钓鱼吧！")
@@ -198,10 +203,15 @@ async def peek_pond(plugin: "FishingPlugin", event: AstrMessageEvent):
                     quality_display = ""
                     if quality_level == 1:
                         quality_display = " ✨高品质"
+                    tag_display = f" [🏆{fish['event_tag']}]" if fish.get("event_tag") else ""
                     actual_value = fish.get('actual_value', fish.get('base_value', 0))
-                    message += f"  - {fish['name']}{quality_display} x  {fish['quantity']} （{actual_value}金币 / 个） 编号：{fcode}\n"
+                    is_premium = str(fish.get("sell_currency") or "coins").strip().lower() == "premium"
+                    price_str = f"💎{actual_value}高级货币 / 个" if is_premium else f"{actual_value}金币 / 个"
+                    message += f"  - {fish['name']}{quality_display}{tag_display} x  {fish['quantity']} （{price_str}） 编号：{fcode}\n"
         message += f"\n🐟 总鱼数：{pond_fish['stats']['total_count']} 条\n"
-        message += f"💰 总价值：{pond_fish['stats']['total_value']} 金币\n"
+        message += f"💰 总金币价值：{pond_fish['stats']['total_value']} 金币\n"
+        if pond_fish['stats'].get('total_premium_value', 0) > 0:
+            message += f"💎 总高级货币价值：{pond_fish['stats']['total_premium_value']} 高级货币\n"
         yield event.plain_result(message)
     else:
         yield event.plain_result(f"🐟 {target_user.nickname} 的鱼塘是空的！")

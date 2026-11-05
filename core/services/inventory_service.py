@@ -37,6 +37,24 @@ class InventoryService:
         self.game_mechanics_service = game_mechanics_service
         self.config = config
         self.statistics_repo = statistics_repo
+        self.achievement_service: Any = None
+
+    def _notify_festival_fish_sold(self, user_id: str, sold_records: list) -> None:
+        if not sold_records or not self.achievement_service:
+            return
+        if hasattr(self.achievement_service, "record_festival_fish_sell"):
+            try:
+                self.achievement_service.record_festival_fish_sell(user_id, sold_records)
+            except Exception as e:
+                logger.warning(f"[InventoryService] 更新节日卖鱼成就进度失败: {e}")
+
+    @staticmethod
+    def _format_currency_gain(coins: int, premium: int) -> str:
+        if coins > 0 and premium > 0:
+            return f"{coins} 金币、💎 {premium} 高级货币"
+        if premium > 0:
+            return f"💎 {premium} 高级货币"
+        return f"{coins} 金币"
 
     # === 短码解析 ===
     def _to_base36(self, n: int) -> str:
@@ -121,6 +139,9 @@ class InventoryService:
                 actual_value = item.unit_value or self.calculate_fish_unit_value(
                     fish_template.base_value, item.quality_level, 0.0
                 )
+                sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
+                if sell_currency not in ("coins", "premium"):
+                    sell_currency = "coins"
 
                 enriched_items.append({
                     "fish_id": item.fish_id,  # 添加fish_id字段
@@ -131,18 +152,31 @@ class InventoryService:
                     "quality_level": item.quality_level,  # 添加品质等级
                     "actual_value": actual_value,  # 添加实际价值
                     "price_display": str(actual_value),  # 确切单价字符串
+                    "sell_currency": sell_currency,
+                    "is_event_only": bool(getattr(fish_template, "is_event_only", False)),
+                    "event_tag": getattr(fish_template, "event_tag", None),
                     "quality_label": "✨高品质" if item.quality_level == 1 else "普通"  # 添加品质标签
                 })
 
-        # 总价值严格等于每条鱼加成后单价 x 数量之和，与卖鱼变现金额完全一致
-        total_value = sum(item["actual_value"] * item["quantity"] for item in enriched_items)
+        # 分别统计金币总价值与高级货币总价值
+        total_value = sum(
+            item["actual_value"] * item["quantity"]
+            for item in enriched_items
+            if item["sell_currency"] != "premium"
+        )
+        total_premium_value = sum(
+            item["actual_value"] * item["quantity"]
+            for item in enriched_items
+            if item["sell_currency"] == "premium"
+        )
 
         return {
             "success": True,
             "fishes": enriched_items,
             "stats": {
                 "total_count": sum(item["quantity"] for item in enriched_items),
-                "total_value": total_value
+                "total_value": total_value,
+                "total_premium_value": total_premium_value,
             }
         }
 
@@ -289,7 +323,7 @@ class InventoryService:
     @account_action
     def sell_all_fish(self, user_id: str, keep_one: bool = False) -> Dict[str, Any]:
         """
-        向系统出售鱼。
+        向系统出售鱼（普通金币鱼与高级货币节日鱼统一结算）。
 
         Args:
             user_id: 用户ID
@@ -304,10 +338,12 @@ class InventoryService:
             return {"success": False, "message": "❌ 你没有可以卖出的鱼"}
         
         # 库存单价已经在鱼获得/转移时固化，出售时不再读取当前装备。
-        total_value = 0
+        total_coins_value = 0
+        total_premium_value = 0
         total_fish_count = 0
         sold_details = {"普通": 0, "✨高品质": 0}
         kept_groups = set()
+        festival_sold_records = []
 
         for item in fish_inventory:
             fish_template = self.item_template_repo.get_fish_by_id(item.fish_id)
@@ -320,8 +356,24 @@ class InventoryService:
                     unit_val = item.unit_value or self.calculate_fish_unit_value(
                         fish_template.base_value, item.quality_level, 0.0
                     )
-                    total_value += unit_val * sell_qty
+                    sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
+                    item_val = unit_val * sell_qty
+                    if sell_currency == "premium":
+                        total_premium_value += item_val
+                    else:
+                        sell_currency = "coins"
+                        total_coins_value += item_val
                     total_fish_count += sell_qty
+
+                    festival_sold_records.append({
+                        "fish_id": item.fish_id,
+                        "event_tag": getattr(fish_template, "event_tag", None),
+                        "sell_currency": sell_currency,
+                        "quantity": sell_qty,
+                        "quality_level": item.quality_level,
+                        "unit_value": item.unit_value,
+                        "value": item_val,
+                    })
 
                     if item.quality_level == 1:
                         sold_details["✨高品质"] += sell_qty
@@ -331,19 +383,13 @@ class InventoryService:
         if total_fish_count == 0:
             return {"success": False, "message": "❌ 你没有多余的鱼可以卖出"}
 
-        if keep_one:
-            self.inventory_repo.sell_fish_keep_one(user_id)
-            sold_value = total_value
-            fish_count_sold = total_fish_count
-        else:
-            sold_value = total_value
-            fish_count_sold = total_fish_count
-            self.inventory_repo.clear_fish_inventory(user_id)
+        sold_value = total_coins_value
+        fish_count_sold = total_fish_count
+        self.inventory_repo.settle_fish_sale(
+            user_id, festival_sold_records, sold_value, total_premium_value
+        )
 
-        # 更新用户金币与累计赚取金币
-        user.coins += sold_value
-        user.total_coins_earned += sold_value
-        self.user_repo.update(user)
+        self._notify_festival_fish_sold(user_id, festival_sold_records)
 
         # 写入卖鱼统计日志
         if self.statistics_repo and fish_count_sold > 0:
@@ -356,6 +402,7 @@ class InventoryService:
                     details={
                         "keep_one": keep_one,
                         "sold_value": sold_value,
+                        "sold_premium": total_premium_value,
                         "normal_count": sold_details["普通"],
                         "high_quality_count": sold_details["✨高品质"],
                     },
@@ -364,15 +411,22 @@ class InventoryService:
                 logger.warning(f"[统计] 写入卖鱼统计日志失败: {e}")
 
         # 构建详细消息
-        message = f"💰 成功卖出鱼，获得 {sold_value} 金币"
+        gain_text = self._format_currency_gain(sold_value, total_premium_value)
+        message = f"💰 成功卖出鱼，获得 {gain_text}"
         if sold_details["✨高品质"] > 0:
             message += f"\n📊 出售详情：普通鱼 {sold_details['普通']} 条，✨高品质鱼 {sold_details['✨高品质']} 条"
 
-        return {"success": True, "message": message, "sold_value": sold_value}
+        return {
+            "success": True,
+            "message": message,
+            "sold_value": sold_value,
+            "sold_premium": total_premium_value,
+        }
 
+    @account_action
     def sell_fish_by_rarity(self, user_id: str, rarity: int) -> Dict[str, Any]:
         """
-        向系统出售指定稀有度的鱼。
+        向系统出售指定稀有度的鱼（自动按鱼模板配置的货币结算金币或高级货币）。
 
         Args:
             user_id: 用户ID
@@ -383,9 +437,11 @@ class InventoryService:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
-        total_value = 0
+        total_coins_value = 0
+        total_premium_value = 0
         total_fish_count = 0
         sold_details = {"普通": 0, "✨高品质": 0}
+        festival_sold_records = []
 
         for item in fish_inventory:
             fish_id = item.fish_id
@@ -395,8 +451,23 @@ class InventoryService:
                     fish_info.base_value, item.quality_level, 0.0
                 )
                 item_value = unit_val * item.quantity
-                total_value += item_value
+                sell_currency = str(getattr(fish_info, "sell_currency", "coins") or "coins").strip().lower()
+                if sell_currency == "premium":
+                    total_premium_value += item_value
+                else:
+                    sell_currency = "coins"
+                    total_coins_value += item_value
                 total_fish_count += item.quantity
+
+                festival_sold_records.append({
+                    "fish_id": fish_id,
+                    "event_tag": getattr(fish_info, "event_tag", None),
+                    "sell_currency": sell_currency,
+                    "quantity": item.quantity,
+                    "quality_level": item.quality_level,
+                    "unit_value": item.unit_value,
+                    "value": item_value,
+                })
 
                 if item.quality_level == 1:
                     sold_details["✨高品质"] += item.quantity
@@ -404,16 +475,14 @@ class InventoryService:
                     sold_details["普通"] += item.quantity
 
         # 如果没有可卖出的鱼，返回提示
-        if total_value == 0:
+        if total_fish_count == 0:
             return {"success": False, "message": "❌ 没有可卖出的鱼"}
 
-        # 删除该稀有度的所有鱼（包括普通和高品质）
-        self.inventory_repo.clear_fish_inventory(user_id, rarity=rarity)
+        self.inventory_repo.settle_fish_sale(
+            user_id, festival_sold_records, total_coins_value, total_premium_value
+        )
 
-        # 更新用户金币与累计赚取金币
-        user.coins += total_value
-        user.total_coins_earned += total_value
-        self.user_repo.update(user)
+        self._notify_festival_fish_sold(user_id, festival_sold_records)
 
         # 写入卖鱼统计日志
         if self.statistics_repo and total_fish_count > 0:
@@ -425,7 +494,8 @@ class InventoryService:
                     fish_count=total_fish_count,
                     details={
                         "rarity": rarity,
-                        "sold_value": total_value,
+                        "sold_value": total_coins_value,
+                        "sold_premium": total_premium_value,
                         "normal_count": sold_details["普通"],
                         "high_quality_count": sold_details["✨高品质"],
                     },
@@ -434,15 +504,22 @@ class InventoryService:
                 logger.warning(f"[统计] 写入卖鱼统计日志失败: {e}")
 
         # 构建详细消息
-        message = f"💰 成功卖出稀有度 {rarity} 的鱼，获得 {total_value} 金币"
+        gain_text = self._format_currency_gain(total_coins_value, total_premium_value)
+        message = f"💰 成功卖出稀有度 {rarity} 的鱼，获得 {gain_text}"
         if sold_details["✨高品质"] > 0:
             message += f"\n📊 出售详情：普通鱼 {sold_details['普通']} 条，✨高品质鱼 {sold_details['✨高品质']} 条"
 
-        return {"success": True, "message": message}
+        return {
+            "success": True,
+            "message": message,
+            "sold_value": total_coins_value,
+            "sold_premium": total_premium_value,
+        }
 
+    @account_action
     def sell_fish_by_rarities(self, user_id: str, rarities: list[int]) -> Dict[str, Any]:
         """
-        向系统出售指定稀有度列表的鱼。
+        向系统出售指定稀有度列表的鱼（自动按鱼模板配置的货币结算金币或高级货币）。
 
         Args:
             user_id: 用户ID
@@ -466,8 +543,10 @@ class InventoryService:
             return {"success": False, "message": "❌ 你的鱼塘是空的，没有任何鱼可以卖"}
 
         # 3. 计算总价值并记录详情
-        total_value = 0
+        total_coins_value = 0
+        total_premium_value = 0
         sold_fish_details = {}  # 用于记录每个稀有度卖出的数量和价值
+        festival_sold_records = []
 
         for item in fish_inventory:
             fish_template = self.item_template_repo.get_fish_by_id(item.fish_id)
@@ -476,13 +555,34 @@ class InventoryService:
                     fish_template.base_value, item.quality_level, 0.0
                 )
                 value = unit_val * item.quantity
-                total_value += value
+                sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
 
-                # 累加售出详情
                 if fish_template.rarity not in sold_fish_details:
-                    sold_fish_details[fish_template.rarity] = {'count': 0, 'value': 0, 'normal': 0, 'high_quality': 0}
+                    sold_fish_details[fish_template.rarity] = {
+                        'count': 0,
+                        'value': 0,
+                        'premium_value': 0,
+                        'normal': 0,
+                        'high_quality': 0,
+                    }
                 sold_fish_details[fish_template.rarity]['count'] += item.quantity
-                sold_fish_details[fish_template.rarity]['value'] += value
+                if sell_currency == "premium":
+                    total_premium_value += value
+                    sold_fish_details[fish_template.rarity]['premium_value'] += value
+                else:
+                    sell_currency = "coins"
+                    total_coins_value += value
+                    sold_fish_details[fish_template.rarity]['value'] += value
+
+                festival_sold_records.append({
+                    "fish_id": item.fish_id,
+                    "event_tag": getattr(fish_template, "event_tag", None),
+                    "sell_currency": sell_currency,
+                    "quantity": item.quantity,
+                    "quality_level": item.quality_level,
+                    "unit_value": item.unit_value,
+                    "value": value,
+                })
 
                 # 分别统计普通和高品质数量
                 if item.quality_level == 1:
@@ -491,18 +591,15 @@ class InventoryService:
                     sold_fish_details[fish_template.rarity]['normal'] += item.quantity
 
         # 4. 如果没有符合条件的鱼，提前返回
-        if total_value == 0:
+        if not sold_fish_details:
             rarity_str = ", ".join(map(str, sorted(list(unique_rarities))))
             return {"success": False, "message": f"❌ 你没有任何稀有度为【{rarity_str}】的鱼可以出售"}
 
-        # 5. 执行数据库删除操作
-        for rarity in unique_rarities:
-            self.inventory_repo.clear_fish_inventory(user_id, rarity=rarity)
+        self.inventory_repo.settle_fish_sale(
+            user_id, festival_sold_records, total_coins_value, total_premium_value
+        )
 
-        # 6. 更新用户金币与累计赚取金币
-        user.coins += total_value
-        user.total_coins_earned += total_value
-        self.user_repo.update(user)
+        self._notify_festival_fish_sold(user_id, festival_sold_records)
 
         # 6.5 写入卖鱼统计日志
         if self.statistics_repo:
@@ -533,17 +630,25 @@ class InventoryService:
 
         # 7. 构建并返回成功的消息
         rarity_str_sold = ", ".join(map(str, sorted(sold_fish_details.keys())))
-        message = f"💰 成功卖出稀有度为【{rarity_str_sold}】的鱼，共获得 {total_value} 金币。\n\n"
+        gain_text = self._format_currency_gain(total_coins_value, total_premium_value)
+        message = f"💰 成功卖出稀有度为【{rarity_str_sold}】的鱼，共获得 {gain_text}。\n\n"
         message += "📊 出售详情：\n"
         for r in sorted(sold_fish_details.keys()):
             details = sold_fish_details[r]
             quality_info = ""
             if details['high_quality'] > 0:
                 quality_info = f"（普通 {details['normal']} 条，✨高品质 {details['high_quality']} 条）"
-            message += f" - 稀有度 {r}: {details['count']} 条{quality_info}，价值 {details['value']} 金币\n"
+            tier_gain = self._format_currency_gain(details['value'], details['premium_value'])
+            message += f" - 稀有度 {r}: {details['count']} 条{quality_info}，价值 {tier_gain}\n"
 
-        return {"success": True, "message": message, "gained_coins": total_value}
+        return {
+            "success": True,
+            "message": message,
+            "gained_coins": total_coins_value,
+            "gained_premium": total_premium_value,
+        }
 
+    @account_action
     def sell_everything_except_locked(self, user_id: str) -> Dict[str, Any]:
         """
         砸锅卖铁：出售所有未锁定且未装备的鱼竿、饰品和全部鱼类
@@ -554,14 +659,17 @@ class InventoryService:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         total_value = 0
+        total_premium_value = 0
         sold_items = {
             "fish_count": 0,
             "fish_value": 0,
+            "fish_premium_value": 0,
             "rod_count": 0,
             "rod_value": 0,
             "accessory_count": 0,
             "accessory_value": 0,
         }
+        festival_sold_records = []
 
         # 1. 卖出所有鱼类
         fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
@@ -573,12 +681,28 @@ class InventoryService:
                     fish_info.base_value, item.quality_level, 0.0
                 )
                 fish_value = unit_val * item.quantity
-                total_value += fish_value
+                sell_currency = str(getattr(fish_info, "sell_currency", "coins") or "coins").strip().lower()
                 sold_items["fish_count"] += item.quantity
-                sold_items["fish_value"] += fish_value
+                if sell_currency == "premium":
+                    total_premium_value += fish_value
+                    sold_items["fish_premium_value"] += fish_value
+                else:
+                    sell_currency = "coins"
+                    total_value += fish_value
+                    sold_items["fish_value"] += fish_value
+
+                festival_sold_records.append({
+                    "fish_id": fish_id,
+                    "event_tag": getattr(fish_info, "event_tag", None),
+                    "sell_currency": sell_currency,
+                    "quantity": item.quantity,
+                    "quality_level": item.quality_level,
+                    "unit_value": item.unit_value,
+                    "value": fish_value,
+                })
         
-        # 清空所有鱼类
-        self.inventory_repo.clear_fish_inventory(user_id)
+        rod_ids = []
+        accessory_ids = []
 
         # 2. 卖出所有未锁定且未装备的鱼竿
         rod_instances = self.inventory_repo.get_user_rod_instances(user_id)
@@ -601,7 +725,7 @@ class InventoryService:
                     sold_items["rod_value"] += rod_price
                     
                     # 删除鱼竿实例
-                    self.inventory_repo.delete_rod_instance(rod_instance.rod_instance_id)
+                    rod_ids.append(rod_instance.rod_instance_id)
 
         # 3. 卖出所有未锁定且未装备的饰品
         accessory_instances = self.inventory_repo.get_user_accessory_instances(user_id)
@@ -624,12 +748,14 @@ class InventoryService:
                     sold_items["accessory_value"] += accessory_price
                     
                     # 删除饰品实例
-                    self.inventory_repo.delete_accessory_instance(accessory_instance.accessory_instance_id)
+                    accessory_ids.append(accessory_instance.accessory_instance_id)
 
-        # 更新用户金币（出售所得）
-        user.coins += total_value
-        user.total_coins_earned += total_value
-        self.user_repo.update(user)
+        self.inventory_repo.settle_fish_sale(
+            user_id, festival_sold_records, total_value, total_premium_value,
+            rod_ids=rod_ids, accessory_ids=accessory_ids,
+        )
+
+        self._notify_festival_fish_sold(user_id, festival_sold_records)
 
         # 写入砸锅卖铁中鱼类出售的统计日志
         if self.statistics_repo and sold_items["fish_count"] > 0:
@@ -643,24 +769,28 @@ class InventoryService:
                         "source": "sell_everything",
                         "fish_count": sold_items["fish_count"],
                         "sold_value": total_value,
+                        "sold_premium": total_premium_value,
                     },
                 )
             except Exception as e:
                 logger.warning(f"[统计] 写入砸锅卖铁鱼类统计日志失败: {e}")
 
         # 4. 自动消耗“钱袋”类道具（ADD_COINS），并统计获得金币
+        user = self.user_repo.get_by_id(user_id)
         coins_from_bags = self._auto_consume_money_bags(user)
 
         # 构造详细的结果消息
-        if total_value == 0:
+        if total_value == 0 and total_premium_value == 0 and coins_from_bags == 0:
             return {"success": False, "message": "❌ 没有可出售的物品（可能全部被锁定或仓库为空）"}
         
         grand_total = total_value + coins_from_bags
-        message = f"💥 砸锅卖铁完成！总共获得 {grand_total} 金币\n\n"
+        gain_text = self._format_currency_gain(grand_total, total_premium_value)
+        message = f"💥 砸锅卖铁完成！总共获得 {gain_text}\n\n"
         message += "📊 出售详情：\n"
         
         if sold_items["fish_count"] > 0:
-            message += f"🐟 鱼类：{sold_items['fish_count']} 条 (💰 {sold_items['fish_value']} 金币)\n"
+            fish_gain_text = self._format_currency_gain(sold_items["fish_value"], sold_items["fish_premium_value"])
+            message += f"🐟 鱼类：{sold_items['fish_count']} 条 (💰 {fish_gain_text})\n"
         
         if sold_items["rod_count"] > 0:
             message += f"🎣 鱼竿：{sold_items['rod_count']} 根 (💰 {sold_items['rod_value']} 金币)\n"
@@ -673,7 +803,12 @@ class InventoryService:
         
         message += f"\n🔒 已锁定和装备中的装备已自动保留"
         
-        return {"success": True, "message": message}
+        return {
+            "success": True,
+            "message": message,
+            "sold_value": grand_total,
+            "sold_premium": total_premium_value,
+        }
 
     def _auto_consume_money_bags(self, user) -> int:
         """

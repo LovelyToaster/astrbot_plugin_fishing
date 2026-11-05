@@ -35,7 +35,9 @@ from .core.repositories.sqlite_statistics_repo import SqliteStatisticsRepository
 from .core.repositories.sqlite_ai_state_repo import SqliteAIPlayerStateRepository
 from .core.repositories.sqlite_ai_snapshot_repo import SqliteAIDecisionSnapshotRepository
 from .core.repositories.sqlite_hextech_repo import SqliteHextechRepository
+from .core.repositories.sqlite_festival_repo import SqliteFestivalRepository
 from .core.services.statistics_service import StatisticsService
+from .core.services.festival_event_service import FestivalEventService
 from .core.utils import get_now
 from .draw.statistics import draw_period_report_image_async
 from .draw.achievement import draw_achievement_completion
@@ -461,8 +463,17 @@ class FishingPlugin(Star):
         # MarketService 依赖 exchange_repo
         self.market_service = MarketService(self.market_repo, self.inventory_repo, self.user_repo, self.log_repo,
                                            self.item_template_repo, self.exchange_repo, self.game_config)
+        self.festival_repo = SqliteFestivalRepository(db_path)
         self.achievement_service = AchievementService(self.achievement_repo, self.user_repo, self.inventory_repo,
                                                      self.item_template_repo, self.log_repo)
+        self.festival_event_service = FestivalEventService(
+            self.festival_repo,
+            self.item_template_repo,
+            self.inventory_repo,
+            achievement_service=self.achievement_service,
+        )
+        self.achievement_service.set_festival_event_service(self.festival_event_service)
+        self.inventory_service.achievement_service = self.achievement_service
         self._achievement_notice_locks = {}
         self.achievement_service.notification_callback = self._schedule_achievement_notice
         self.fish_weight_service = FishWeightService()
@@ -476,6 +487,8 @@ class FishingPlugin(Star):
             self.fish_weight_service,
             self.game_config,
             statistics_repo=self.statistics_repo,
+            festival_event_service=self.festival_event_service,
+            achievement_service=self.achievement_service,
         )
 
         self.hextech_repo = SqliteHextechRepository(db_path)
@@ -1674,8 +1687,15 @@ class FishingPlugin(Star):
     @filter.command("鱼类图鉴", alias={"图鉴"})
     @_hextech_prompt_after_command
     async def fish_pokedex(self, event: AstrMessageEvent):
-        """查看鱼类图鉴，了解所有可钓到的鱼"""
+        """查看鱼类图鉴，了解所有可钓到的鱼（支持 /图鉴 [节日标签] [页码]）"""
         async for r in self.fishing_handlers.fish_pokedex(event): 
+            yield r
+
+    @filter.command("节日活动", alias={"活动", "当前活动"})
+    @_hextech_prompt_after_command
+    async def festival_events_info(self, event: AstrMessageEvent):
+        """查看当前开启的节日专属活动、限定鱼类及节日成就信息"""
+        async for r in self.fishing_handlers.festival_events_info(event):
             yield r
 
     # =========== 市场与商店 ==========

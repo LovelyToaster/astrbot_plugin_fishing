@@ -85,7 +85,12 @@ async def draw_pokedex(pokedex_data: Dict[str, Any], user_info: Dict[str, Any], 
             header_x += avatar_size + 20  # 头像存在时，标题向右偏移
     
     # 标题 - 使用背包颜色，调整到头像中间位置
-    header_text = f"{user_info.get('nickname', '玩家')}的图鉴"
+    event_tag = pokedex_data.get("event_tag")
+    header_text = (
+        f"{user_info.get('nickname', '玩家')}的图鉴 [{event_tag}]"
+        if event_tag
+        else f"{user_info.get('nickname', '玩家')}的图鉴"
+    )
     draw.text((header_x, header_y + 12), header_text, font=FONT_HEADER, fill=primary_dark)
 
     # 进度 - 使用背包颜色
@@ -158,7 +163,12 @@ async def draw_pokedex(pokedex_data: Dict[str, Any], user_info: Dict[str, Any], 
         draw.text((stats_x, stats_y + 36), first_caught_text, font=FONT_REGULAR, fill=(46, 125, 50))  # 深绿色
         # 描述 - 调整位置适应更小的卡片，使用背包颜色
         desc_y = card_y1 + FISH_CARD_HEIGHT - 20
-        draw.text((left_pane_x, desc_y), fish.get("description", ""), font=FONT_SMALL, fill=text_muted)
+        desc_prefix = ""
+        if fish.get("event_tag"):
+            desc_prefix += f"[{fish['event_tag']}] "
+        if str(fish.get("sell_currency") or "coins").strip().lower() == "premium":
+            desc_prefix += f"[💎{fish.get('base_value', 0)}高级货币] "
+        draw.text((left_pane_x, desc_y), f"{desc_prefix}{fish.get('description', '')}", font=FONT_SMALL, fill=text_muted)
 
         current_y = card_y2 + FISH_CARD_MARGIN
 

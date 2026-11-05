@@ -14,6 +14,7 @@ from ..repositories.abstract_repository import (
 )
 from ..achievements.base import BaseAchievement, UserContext
 from ..achievements.milestones import all_milestones
+from ..achievements.festival import DynamicFestivalAchievement
 from .account_lock import account_action
 
 # Legacy IDs retain their original reward; these are the additional rewards.
@@ -35,8 +36,9 @@ def legacy_category(achievement_id):
         return "经济"
     return "趣味"
 
+
 class AchievementService:
-    """实现可插拔的成就系统"""
+    """实现可插拔的成就系统（含静态成就、里程碑成就与网页配置的动态节日成就）"""
 
     def __init__(
         self,
@@ -44,32 +46,43 @@ class AchievementService:
         user_repo: AbstractUserRepository,
         inventory_repo: AbstractInventoryRepository,
         item_template_repo: AbstractItemTemplateRepository,
-        log_repo: AbstractLogRepository
+        log_repo: AbstractLogRepository,
+        festival_event_service: Any = None,
     ):
         self.achievement_repo = achievement_repo
         self.user_repo = user_repo
         self.inventory_repo = inventory_repo
         self.item_template_repo = item_template_repo
         self.log_repo = log_repo
+        self.festival_event_service = festival_event_service
 
-        self.achievements: List[BaseAchievement] = self._load_achievements()
+        self._ach_lock = threading.Lock()
+        self._static_achievements: List[BaseAchievement] = self._load_achievements()
+        self._dynamic_achievements: List[BaseAchievement] = []
+        self.achievements: List[BaseAchievement] = list(self._static_achievements)
 
         self.achievement_check_thread: Optional[threading.Thread] = None
         self.achievement_check_running = False
         self._stop_event = threading.Event()
         self.notification_callback = None
 
+        if self.festival_event_service is not None:
+            self.reload_dynamic_achievements()
+
+    def set_festival_event_service(self, festival_event_service: Any) -> None:
+        self.festival_event_service = festival_event_service
+        self.reload_dynamic_achievements()
+
     def _load_achievements(self) -> List[BaseAchievement]:
-        """动态扫描并加载所有成就类。"""
+        """动态扫描并加载所有静态成就类。"""
         loaded_achievements = []
-        # 成就模块都在 core.achievements 包下
         from .. import achievements as achievements_package
 
         for _, name, _ in pkgutil.walk_packages(achievements_package.__path__, achievements_package.__name__ + "."):
             module = __import__(name, fromlist="dummy")
             for _, obj in inspect.getmembers(module, inspect.isclass):
                 if issubclass(obj, BaseAchievement) and obj is not BaseAchievement:
-                    if obj.id in LEGACY_PREMIUM_REWARDS:
+                    if getattr(obj, "id", 0) in LEGACY_PREMIUM_REWARDS:
                         loaded_achievements.append(obj())
         logger.info(f"成功加载 {len(loaded_achievements)} 个成就模块。")
         loaded_achievements.extend(all_milestones())
@@ -77,6 +90,179 @@ class AchievementService:
         if len(ids) != len(set(ids)):
             raise ValueError("成就编号重复")
         return loaded_achievements
+
+    def reload_dynamic_achievements(self) -> int:
+        """从数据库重新加载所有启用的动态节日成就（支持后台热更新）"""
+        if not self.festival_event_service:
+            return 0
+        try:
+            specs = self.festival_event_service.get_all_festival_achievements(include_disabled=False)
+            dynamic_list: List[BaseAchievement] = []
+            static_ids = {a.id for a in self._static_achievements}
+            seen_ids = set(static_ids)
+            for spec in specs:
+                if spec.achievement_id in seen_ids:
+                    logger.warning(f"[AchievementService] 跳过冲突的节日成就 ID: {spec.achievement_id}")
+                    continue
+                seen_ids.add(spec.achievement_id)
+                dynamic_list.append(
+                    DynamicFestivalAchievement(
+                        spec=spec,
+                        item_template_repo=self.item_template_repo,
+                        is_event_active_fn=self.festival_event_service.is_event_active,
+                        get_event_fish_ids_fn=self.festival_event_service.get_event_fish_ids,
+                    )
+                )
+            with self._ach_lock:
+                self._dynamic_achievements = dynamic_list
+                self.achievements = list(self._static_achievements) + list(self._dynamic_achievements)
+            logger.info(f"[AchievementService] 已热加载 {len(dynamic_list)} 个动态节日成就。")
+            return len(dynamic_list)
+        except Exception as e:
+            logger.error(f"[AchievementService] 加载动态节日成就失败: {e}")
+            return 0
+
+    def record_festival_fish_catch(
+        self,
+        user_id: str,
+        fish_id: int,
+        event_tag: Optional[str],
+        rarity: int,
+        catches: int = 1,
+        zone_id: Optional[int] = None,
+        event_id: Optional[int] = None,
+    ) -> None:
+        """记录钓鱼事件相关的节日成就计数器，并即时检查动态节日成就"""
+        if str(user_id) in {"SYSTEM", "MARKET"} or catches <= 0:
+            return
+        deltas: Dict[str, int] = {}
+        if fish_id > 0:
+            deltas[f"fest_fish_catch:{fish_id}"] = catches
+            if not event_id and self.item_template_repo:
+                try:
+                    f_tmpl = self.item_template_repo.get_fish_by_id(fish_id)
+                    if f_tmpl:
+                        event_id = getattr(f_tmpl, "event_id", None)
+                except Exception:
+                    pass
+        if event_id and int(event_id) > 0:
+            deltas[f"fest_event_catch:{int(event_id)}"] = catches
+        if self.festival_event_service:
+            for event in self.festival_event_service.get_all_events():
+                if fish_id in self.festival_event_service.get_event_fish_ids(event.event_id):
+                    deltas[f"fest_event_catch:{event.event_id}"] = catches
+        tag = (event_tag or "").strip()
+        if tag:
+            deltas[f"fest_tag_catch:{tag}"] = catches
+            for r in range(2, int(rarity or 1) + 1):
+                deltas[f"fest_tag_catch:{tag}:r{r}"] = catches
+        if zone_id and int(zone_id) > 0:
+            deltas[f"fest_zone_fish:{int(zone_id)}"] = 1
+
+        if self.festival_event_service:
+            for event in self.festival_event_service.get_active_events():
+                prefix = f"fest_active:{event.event_id}"
+                deltas[f"{prefix}:fish:{fish_id}"] = catches
+                if zone_id:
+                    deltas[f"{prefix}:zone:{int(zone_id)}"] = 1
+
+        if deltas and hasattr(self.achievement_repo, "increment_counters_batch"):
+            try:
+                self.achievement_repo.increment_counters_batch(user_id, deltas)
+            except Exception as e:
+                logger.warning(f"[AchievementService] 写入节日钓鱼成就计数失败: {e}")
+
+        if self._dynamic_achievements:
+            try:
+                self._process_dynamic_achievements_only(user_id)
+            except Exception as e:
+                logger.debug(f"[AchievementService] 即时检查节日成就失败: {e}")
+
+    def record_festival_fish_sell(self, user_id: str, sold_records: List[Dict[str, Any]]) -> None:
+        """记录卖鱼事件相关的节日成就计数器，并即时检查动态节日成就"""
+        if str(user_id) in {"SYSTEM", "MARKET"} or not sold_records:
+            return
+        deltas: Dict[str, int] = {}
+        for rec in sold_records:
+            currency = str(rec.get("sell_currency") or "coins").strip().lower()
+            val = int(rec.get("value") or 0)
+            tag = str(rec.get("event_tag") or "").strip()
+            ev_id = rec.get("event_id")
+            if not ev_id and rec.get("fish_id") and self.item_template_repo:
+                try:
+                    f_tmpl = self.item_template_repo.get_fish_by_id(rec["fish_id"])
+                    if f_tmpl:
+                        ev_id = getattr(f_tmpl, "event_id", None)
+                except Exception:
+                    pass
+            if val <= 0:
+                continue
+            related_events = {int(ev_id)} if ev_id else set()
+            if self.festival_event_service:
+                related_events.update(
+                    event.event_id for event in self.festival_event_service.get_all_events()
+                    if rec.get("fish_id") in self.festival_event_service.get_event_fish_ids(event.event_id)
+                )
+            if self.festival_event_service:
+                for event in self.festival_event_service.get_active_events():
+                    key = f"fest_active:{event.event_id}:sell:{currency}:{rec.get('fish_id')}"
+                    deltas[key] = deltas.get(key, 0) + val
+            if currency == "premium":
+                deltas["fest_sell_premium_all"] = deltas.get("fest_sell_premium_all", 0) + val
+                for related_id in related_events:
+                    key = f"fest_sell_premium_event:{related_id}"
+                    deltas[key] = deltas.get(key, 0) + val
+                if tag:
+                    deltas[f"fest_sell_premium_tag:{tag}"] = deltas.get(f"fest_sell_premium_tag:{tag}", 0) + val
+            else:
+                deltas["fest_sell_coins_all"] = deltas.get("fest_sell_coins_all", 0) + val
+                for related_id in related_events:
+                    key = f"fest_sell_coins_event:{related_id}"
+                    deltas[key] = deltas.get(key, 0) + val
+                if tag:
+                    deltas[f"fest_sell_coins_tag:{tag}"] = deltas.get(f"fest_sell_coins_tag:{tag}", 0) + val
+
+        if deltas and hasattr(self.achievement_repo, "increment_counters_batch"):
+            try:
+                self.achievement_repo.increment_counters_batch(user_id, deltas)
+            except Exception as e:
+                logger.warning(f"[AchievementService] 写入节日卖鱼成就计数失败: {e}")
+
+        if self._dynamic_achievements:
+            try:
+                self._process_dynamic_achievements_only(user_id)
+            except Exception as e:
+                logger.debug(f"[AchievementService] 即时检查节日卖鱼成就失败: {e}")
+
+    def _process_dynamic_achievements_only(self, user_id: str) -> None:
+        """仅针对当前动态节日成就进行快速检查与发奖"""
+        with self._ach_lock:
+            dyn_list = list(self._dynamic_achievements)
+        if not dyn_list:
+            return
+        user_context = self._build_user_context(user_id)
+        if not user_context or getattr(user_context.user, "is_ai", False):
+            return
+        user_progress = self.achievement_repo.get_user_progress(user_id)
+        newly_unlocked = False
+        for ach in dyn_list:
+            completed = user_progress.get(ach.id, {}).get("completed_at")
+            if not completed and ach.check(user_context):
+                try:
+                    self.achievement_repo.complete_and_reward(
+                        user_id,
+                        ach.id,
+                        ach.get_progress(user_context),
+                        ach.reward,
+                        getattr(ach, "premium_reward", 0),
+                        ach.name,
+                        extra_title_name=getattr(ach, "reward_title", None),
+                    )
+                    newly_unlocked = True
+                except Exception:
+                    logger.error(f"动态节日成就发奖失败: {user_id}, {ach.id}", exc_info=True)
+        if newly_unlocked and self.notification_callback:
+            self.notification_callback(user_id)
 
     def _build_user_context(self, user_id: str) -> Optional[UserContext]:
         """为用户构建一个包含所有检查所需数据的上下文对象。"""
@@ -104,8 +290,8 @@ class AchievementService:
             user=user,
             unique_fish_count=metrics["fish_species"],
             garbage_count=0,
-            max_wipe_bomb_multiplier=user.max_wipe_bomb_multiplier, # <--- 采用优化后的实现
-            min_wipe_bomb_multiplier=user.min_wipe_bomb_multiplier, # <--- 采用优化后的实现
+            max_wipe_bomb_multiplier=user.max_wipe_bomb_multiplier,
+            min_wipe_bomb_multiplier=user.min_wipe_bomb_multiplier,
             owned_rod_rarities=owned_rod_rarities,
             owned_accessory_rarities=owned_accessory_rarities,
             has_heavy_fish=self.achievement_repo.has_caught_heavy_fish(user_id, 100000),
@@ -132,7 +318,6 @@ class AchievementService:
 
     def _achievement_check_loop(self):
         """成就检查循环任务。"""
-        # 启动后等待 120 秒再执行首次检查，避免在插件/机器人启动高峰期抢占 SQLite 和 CPU 资源
         if self._stop_event.wait(120):
             return
 
@@ -146,10 +331,8 @@ class AchievementService:
                         self._process_user_achievements(user_id)
                     except Exception:
                         logger.error(f"成就检查失败，用户 {user_id} 将在下次重试", exc_info=True)
-                    # 每处理一个用户微休 0.05 秒，避免密集并发查询打满 SQLite
                     if self._stop_event.wait(0.05):
                         break
-                # 10分钟检查一次，使用 _stop_event.wait 支持毫秒级优雅退出
                 self._stop_event.wait(600)
             except Exception as e:
                 logger.error(f"成就检查任务出错: {e}")
@@ -166,14 +349,21 @@ class AchievementService:
             return
 
         user_progress = self.achievement_repo.get_user_progress(user_id)
+        with self._ach_lock:
+            current_achievements = list(self.achievements)
 
-        for ach in self.achievements:
+        for ach in current_achievements:
             completed = user_progress.get(ach.id, {}).get("completed_at")
             if completed or ach.check(user_context):
                 try:
                     self.achievement_repo.complete_and_reward(
-                        user_id, ach.id, ach.get_progress(user_context),
-                        ach.reward, getattr(ach, "premium_reward", LEGACY_PREMIUM_REWARDS.get(ach.id)), ach.name,
+                        user_id,
+                        ach.id,
+                        ach.get_progress(user_context),
+                        ach.reward,
+                        getattr(ach, "premium_reward", LEGACY_PREMIUM_REWARDS.get(ach.id)),
+                        ach.name,
+                        extra_title_name=getattr(ach, "reward_title", None),
                     )
                 except Exception:
                     logger.error(f"成就发奖失败，将重试: {user_id}, {ach.id}", exc_info=True)
@@ -193,19 +383,25 @@ class AchievementService:
 
         user_progress = self.achievement_repo.get_user_progress(user_id)
         achievements_data = []
+        with self._ach_lock:
+            current_achievements = list(self.achievements)
 
-        for ach in self.achievements:
+        for ach in current_achievements:
             progress = user_progress.get(ach.id, {})
             if not progress:
                 progress = {"progress": 0, "completed_at": None}
+            is_hidden_ach = (ach.id == 39 or bool(getattr(ach, "is_hidden", False))) and not progress.get("completed_at")
             achievements_data.append({
                 "id": ach.id,
                 "name": ach.name,
                 "description": ach.description,
+                "icon": getattr(ach, "icon", "🏆"),
                 "reward": ach.reward,
                 "premium_reward": getattr(ach, "premium_reward", LEGACY_PREMIUM_REWARDS.get(ach.id)),
+                "reward_title": getattr(ach, "reward_title", None),
                 "category": getattr(ach, "category", legacy_category(ach.id)),
-                "hidden": ach.id == 39 and not progress.get("completed_at"),
+                "event_id": getattr(ach, "event_id", None),
+                "hidden": is_hidden_ach,
                 "progress": ach.get_progress(user_context),
                 "target": ach.target_value,
                 "completed_at": progress.get("completed_at")

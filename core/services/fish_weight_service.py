@@ -1,7 +1,7 @@
 import random
 import threading
 from collections import OrderedDict
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from astrbot.api import logger
 
@@ -40,22 +40,27 @@ class FishWeightService:
         """
         return [1.0 for _ in fish_list]
 
-    def choose_fish(self, new_fish_list: List[Fish], coins_chance: float = 0.0) -> Optional[Fish]:
+    def choose_fish(
+        self,
+        new_fish_list: List[Fish],
+        coins_chance: float = 0.0,
+        weight_multipliers: Optional[Dict[int, float]] = None,
+    ) -> Optional[Fish]:
         """
         从候选鱼类列表中随机抽取一条鱼。
-        金币加成已与鱼种抽取解耦（改为在结算时直接对金币产出进行加成），
-        此处采用公平随机抽取，确保各鱼种出现几率均等，保障图鉴丰富度。
-
-        Args:
-            new_fish_list: 候选的鱼类列表。
-            coins_chance: 金币加成概率因子（保留兼容接口）。
-
-        Returns:
-            抽取到的鱼类实体。如果候选列表为空，则返回 None。
+        支持按节日活动混入倍率 (weight_multipliers) 调整特定鱼种的抽取权重。
         """
         if not new_fish_list:
             return None
         if len(new_fish_list) == 1:
             return new_fish_list[0]
+
+        if weight_multipliers:
+            weights = [
+                max(0.01, float(weight_multipliers.get(f.fish_id, 1.0)))
+                for f in new_fish_list
+            ]
+            if any(abs(w - 1.0) > 1e-6 for w in weights):
+                return random.choices(new_fish_list, weights=weights, k=1)[0]
 
         return random.choice(new_fish_list)

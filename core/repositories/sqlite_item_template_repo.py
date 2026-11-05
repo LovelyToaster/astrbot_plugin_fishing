@@ -45,7 +45,15 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
     def _row_to_fish(self, row: sqlite3.Row) -> Optional[Fish]:
         if not row:
             return None
-        return Fish(**row)
+        row_dict = dict(row)
+        row_dict["is_event_only"] = bool(row_dict.get("is_event_only", 0))
+        event_tag = row_dict.get("event_tag")
+        row_dict["event_tag"] = str(event_tag).strip() if event_tag and str(event_tag).strip() else None
+        sell_currency = str(row_dict.get("sell_currency") or "coins").strip().lower()
+        row_dict["sell_currency"] = "premium" if sell_currency == "premium" else "coins"
+        ev_id = row_dict.get("event_id")
+        row_dict["event_id"] = int(ev_id) if ev_id not in (None, "", 0, "0") else None
+        return Fish(**row_dict)
 
     def _row_to_rod(self, row: sqlite3.Row) -> Optional[Rod]:
         if not row:
@@ -241,13 +249,19 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                 self._all_fish_cached = True
             return fishes
 
-    def get_random_fish(self, rarity: Optional[int] = None) -> Optional[Fish]:
+    def get_random_fish(self, rarity: Optional[int] = None, include_event_only: bool = False) -> Optional[Fish]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             if rarity is not None:
-                cursor.execute("SELECT * FROM fish WHERE rarity = ? ORDER BY RANDOM() LIMIT 1", (rarity,))
+                if include_event_only:
+                    cursor.execute("SELECT * FROM fish WHERE rarity = ? ORDER BY RANDOM() LIMIT 1", (rarity,))
+                else:
+                    cursor.execute("SELECT * FROM fish WHERE rarity = ? AND COALESCE(is_event_only, 0) = 0 ORDER BY RANDOM() LIMIT 1", (rarity,))
             else:
-                cursor.execute("SELECT * FROM fish ORDER BY RANDOM() LIMIT 1")
+                if include_event_only:
+                    cursor.execute("SELECT * FROM fish ORDER BY RANDOM() LIMIT 1")
+                else:
+                    cursor.execute("SELECT * FROM fish WHERE COALESCE(is_event_only, 0) = 0 ORDER BY RANDOM() LIMIT 1")
             row = cursor.fetchone()
             return self._row_to_fish(row) if row else None
 
@@ -259,6 +273,31 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM fish WHERE rarity = ?", (rarity,))
             return [self._row_to_fish(row) for row in cursor.fetchall()]
+
+    def get_global_pool_fishes(self) -> List[Fish]:
+        """获取所有允许进入常规全局池的鱼类（排除 is_event_only = True 的节日限定鱼）"""
+        return [f for f in self.get_all_fish() if not f.is_event_only]
+
+    def get_global_pool_fishes_by_rarity(self, rarity: int) -> List[Fish]:
+        """获取指定稀有度下允许进入常规全局池的鱼类"""
+        return [f for f in self.get_all_fish() if f.rarity == rarity and not f.is_event_only]
+
+    def get_fishes_by_event_id(self, event_id: int) -> List[Fish]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM fish WHERE event_id = ? ORDER BY rarity ASC, fish_id ASC", (int(event_id),))
+            return [self._row_to_fish(row) for row in cursor.fetchall() if row]
+
+    def get_fishes_by_event_tag(self, event_tag: str) -> List[Fish]:
+        """按节日标签获取所有匹配的鱼类"""
+        tag = (event_tag or "").strip()
+        if not tag:
+            return []
+        return [f for f in self.get_all_fish() if (f.event_tag or "").strip() == tag]
+
+    def get_all_event_tags(self) -> List[str]:
+        """获取当前鱼类库中所有不为空的节日标签列表"""
+        return sorted({(f.event_tag or "").strip() for f in self.get_all_fish() if f.event_tag and f.event_tag.strip()})
 
     # --- Rod Read Methods ---
     def get_rod_by_id(self, rod_id: int) -> Optional[Rod]:
@@ -398,29 +437,84 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
     # ==========================================================
 
     # --- Fish Admin CRUD ---
-    def add_fish_template(self, data: Dict[str, Any]) -> None:
+    def add_fish_template(self, data: Dict[str, Any]) -> int:
+        is_event_only = 1 if data.get("is_event_only") in (True, 1, "1", "true", "on", "yes") else 0
+        event_tag = str(data.get("event_tag") or "").strip() or None
+        event_id = data.get("event_id")
+        event_id = int(event_id) if event_id not in (None, "", 0, "0") else None
+        sell_currency = str(data.get("sell_currency") or "coins").strip().lower()
+        if sell_currency not in ("coins", "premium"):
+            sell_currency = "coins"
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            params = {
+                "name": data.get("name"),
+                "description": data.get("description"),
+                "rarity": int(data.get("rarity") or 1),
+                "base_value": int(data.get("base_value") or 0),
+                "min_weight": int(data.get("min_weight") or 1),
+                "max_weight": int(data.get("max_weight") or 100),
+                "icon_url": data.get("icon_url"),
+                "is_event_only": is_event_only,
+                "event_tag": event_tag,
+                "sell_currency": sell_currency,
+                "event_id": event_id,
+            }
             cursor.execute("""
-                INSERT INTO fish (name, description, rarity, base_value, min_weight, max_weight, icon_url)
-                VALUES (:name, :description, :rarity, :base_value, :min_weight, :max_weight, :icon_url)
-            """, {**data, "icon_url": data.get("icon_url")})
+                INSERT INTO fish (
+                    name, description, rarity, base_value, min_weight, max_weight,
+                    icon_url, is_event_only, event_tag, sell_currency, event_id
+                )
+                VALUES (
+                    :name, :description, :rarity, :base_value, :min_weight, :max_weight,
+                    :icon_url, :is_event_only, :event_tag, :sell_currency, :event_id
+                )
+            """, params)
+            new_fish_id = int(cursor.lastrowid or 0)
             conn.commit()
         with self._cache_lock:
             self._fish_cache.clear()
             self._all_fish_cached = False
+        return new_fish_id
 
     def update_fish_template(self, fish_id: int, data: Dict[str, Any]) -> None:
         data["fish_id"] = fish_id
+        is_event_only = 1 if data.get("is_event_only") in (True, 1, "1", "true", "on", "yes") else 0
+        event_tag = str(data.get("event_tag") or "").strip() or None
+        event_id = data.get("event_id")
+        event_id = int(event_id) if event_id not in (None, "", 0, "0") else None
+        sell_currency = str(data.get("sell_currency") or "coins").strip().lower()
+        if sell_currency not in ("coins", "premium"):
+            sell_currency = "coins"
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            current = cursor.execute("SELECT sell_currency FROM fish WHERE fish_id = ?", (fish_id,)).fetchone()
+            if current and (current[0] or "coins") != sell_currency:
+                raise ValueError("鱼类的结算货币创建后不能修改，请新建鱼类。")
+            params = {
+                "fish_id": fish_id,
+                "name": data.get("name"),
+                "description": data.get("description"),
+                "rarity": int(data.get("rarity") or 1),
+                "base_value": int(data.get("base_value") or 0),
+                "min_weight": int(data.get("min_weight") or 1),
+                "max_weight": int(data.get("max_weight") or 100),
+                "icon_url": data.get("icon_url"),
+                "is_event_only": is_event_only,
+                "event_tag": event_tag,
+                "sell_currency": sell_currency,
+                "event_id": event_id,
+            }
             cursor.execute("""
                 UPDATE fish SET
                     name = :name, description = :description, rarity = :rarity,
                     base_value = :base_value, min_weight = :min_weight,
-                    max_weight = :max_weight, icon_url = :icon_url
+                    max_weight = :max_weight, icon_url = :icon_url,
+                    is_event_only = :is_event_only, event_tag = :event_tag,
+                    sell_currency = :sell_currency, event_id = :event_id
                 WHERE fish_id = :fish_id
-            """, {**data, "icon_url": data.get("icon_url")})
+            """, params)
             conn.commit()
         with self._cache_lock:
             self._fish_cache.clear()

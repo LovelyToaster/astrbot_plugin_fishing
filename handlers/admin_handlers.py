@@ -362,6 +362,8 @@ async def start_admin(plugin: "FishingPlugin", event: AstrMessageEvent):
             "fishing_zone_service": plugin.fishing_zone_service,
             "shop_service": plugin.shop_service,
             "exchange_service": plugin.exchange_service,
+            "festival_event_service": getattr(plugin, "festival_event_service", None),
+            "achievement_service": getattr(plugin, "achievement_service", None),
         }
         app = create_app(secret_key=plugin.secret_key, services=services_to_inject)
         config = Config()

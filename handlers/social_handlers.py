@@ -298,7 +298,7 @@ async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
     achievements = result["achievements"]
     parts = event.message_str.strip().split()[1:]
-    categories = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味")
+    categories = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味", "节日")
     if not parts:
         done = sum(bool(item["completed_at"]) for item in achievements)
         lines = [f"【🏆 成就】已完成 {done}/{len(achievements)}"]
@@ -342,7 +342,17 @@ async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
             lines.append(f"隐藏成就（编号 {ach['id']}）")
             continue
         lines.append(f"{ach['name']}（编号 {ach['id']}）")
-        lines.append(f"  {format_achievement_description(ach['description'])}｜奖励 {ach['premium_reward']} 高级货币")
+        reward_parts = []
+        if ach.get("premium_reward", 0) > 0:
+            reward_parts.append(f"{ach['premium_reward']} 高级货币")
+        rew = ach.get("reward")
+        if isinstance(rew, (tuple, list)) and len(rew) >= 2 and rew[0] == "coins" and int(rew[1] or 0) > 0:
+            coins_amt = int(rew[1]) * int(rew[2] if len(rew) >= 3 else 1)
+            reward_parts.append(f"{coins_amt} 金币")
+        if ach.get("reward_title"):
+            reward_parts.append(f"称号「{ach['reward_title']}」")
+        reward_str = " + ".join(reward_parts) if reward_parts else "0 高级货币"
+        lines.append(f"  {format_achievement_description(ach['description'])}｜奖励 {reward_str}")
         if ach.get("completed_at"):
             lines.append(f"  已完成：{safe_datetime_handler(ach['completed_at'])}")
         else:
