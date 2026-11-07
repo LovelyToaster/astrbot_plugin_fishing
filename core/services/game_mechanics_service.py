@@ -1,4 +1,4 @@
-from .account_lock import social_action
+from .account_lock import account_action, social_action
 from .electric_fish_rules import electric_fish_parameters
 import requests
 import random
@@ -383,6 +383,7 @@ class GameMechanicsService:
         
         return {"success": True, "message": message}
 
+    @account_action
     def perform_wipe_bomb(self, user_id: str, contribution_amount: int) -> Dict[str, Any]:
         """
         处理“擦弹”的完整逻辑。
@@ -685,8 +686,9 @@ class GameMechanicsService:
         if user.min_wipe_bomb_multiplier is None or reward_multiplier < user.min_wipe_bomb_multiplier:
             user.min_wipe_bomb_multiplier = reward_multiplier
         
-        # 8. 一次性将所有用户数据的变更保存到数据库
-        self.user_repo.update(user)
+        # 擦弹结算及成就、日常进度一起提交。
+        from .daily_activity_service import update_user_with_event
+        update_user_with_event(self.user_repo, user, "wipe")
 
         # 9. 记录日志
         log_entry = WipeBombLog(
@@ -766,7 +768,8 @@ class GameMechanicsService:
         if active_boost:
             self.buff_repo.delete(active_boost.id)
 
-        self.user_repo.update(user)
+        from .daily_activity_service import update_user_with_event
+        update_user_with_event(self.user_repo, user, "wheel")
 
     def _wof_failure_refund(self, user: User) -> Tuple[int, Optional[str], Dict[str, Any]]:
         card = self._get_wof_hextech_card(user)
@@ -857,6 +860,7 @@ class GameMechanicsService:
             self._log_hextech_change("wheel_of_fate_settlement", user.user_id, effect_id, details)
         return bonus, effect_id, details
 
+    @account_action
     def handle_wof_timeout(self, user_id: str) -> Dict[str, Any] | None:
         """检查并处理指定用户的游戏超时。如果处理了超时，返回一个结果字典。"""
         user = self.user_repo.get_by_id(user_id)
@@ -900,6 +904,7 @@ class GameMechanicsService:
             }
         return None
 
+    @account_action
     def start_wheel_of_fate(self, user_id: str, entry_fee: int) -> Dict[str, Any]:
         """开始一局“命运之轮”游戏。"""
         user = self.user_repo.get_by_id(user_id)
@@ -987,6 +992,7 @@ class GameMechanicsService:
             
         return False
 
+    @account_action
     def continue_wheel_of_fate(self, user_id: str, user_obj: User | None = None) -> Dict[str, Any]:
         """在命运之轮中继续挑战下一层。"""
 
@@ -1110,6 +1116,7 @@ class GameMechanicsService:
                 "hextech_details": effect_details,
             }
 
+    @account_action
     def cash_out_wheel_of_fate(self, user_id: str, is_final_win: bool = False) -> Dict[str, Any]:
         """从命运之轮中提现并结束游戏。"""
 

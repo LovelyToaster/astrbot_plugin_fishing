@@ -52,9 +52,9 @@ class ShowcaseService:
     @staticmethod
     def _capacity(user: Any) -> int:
         try:
-            return max(1, int(getattr(user, "showcase_capacity", 6) or 6))
+            return max(1, int(getattr(user, "showcase_capacity", 10) or 10))
         except (TypeError, ValueError):
-            return 6
+            return 10
 
     def _get_instance_and_name(
         self, user_id: str, item_type: str, instance_id: int

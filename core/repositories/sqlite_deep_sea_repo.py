@@ -6,6 +6,7 @@ import copy
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, Optional
+from ..utils import get_today
 
 
 class DeepSeaVersionConflictError(RuntimeError):
@@ -62,6 +63,7 @@ class SqliteDeepSeaRepository:
 
     def __init__(self, db_path: str):
         self.db_path = db_path
+        self.daily_activity_enabled = False
 
     @contextmanager
     def transaction(self, user_id: str):
@@ -71,7 +73,7 @@ class SqliteDeepSeaRepository:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("BEGIN IMMEDIATE")
-            tx = _DeepSeaTransaction(conn, str(user_id))
+            tx = _DeepSeaTransaction(conn, str(user_id), self.daily_activity_enabled)
             try:
                 yield tx
                 conn.commit()
@@ -83,10 +85,11 @@ class SqliteDeepSeaRepository:
 
 
 class _DeepSeaTransaction:
-    def __init__(self, conn: sqlite3.Connection, user_id: str):
+    def __init__(self, conn: sqlite3.Connection, user_id: str, daily_activity_enabled=False):
         self.conn = conn
         self.cursor = conn.cursor()
         self.user_id = user_id
+        self.daily_activity_enabled = daily_activity_enabled
 
     @contextmanager
     def _savepoint(self, name: str):
@@ -467,6 +470,10 @@ class _DeepSeaTransaction:
                     _now_text(),
                 ),
             )
+            if self.daily_activity_enabled:
+                from ..services.daily_activity_service import record_event
+                record_event(self.conn, self.user_id, get_today().isoformat(),
+                             "deep_sea", new_state["session_id"])
         return settlement
 
     @staticmethod

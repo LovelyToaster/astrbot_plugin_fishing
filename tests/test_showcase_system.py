@@ -1,4 +1,5 @@
 import sqlite3
+import importlib
 import sys
 import tempfile
 import types
@@ -215,6 +216,21 @@ class ShowcaseThemeServiceTests(unittest.TestCase):
         result = service.set_theme("u1", "R9", "黑金")
         self.assertTrue(result["success"])
         self.assertEqual(updated[-1], (1, "midnight"))
+
+    def test_new_capacity_and_existing_capacity_migration(self):
+        from core.domain.models import User
+
+        self.assertEqual(User(user_id="new", nickname="new", created_at=None).showcase_capacity, 10)
+        self.assertEqual(ShowcaseService._capacity(SimpleNamespace()), 10)
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE users(user_id TEXT PRIMARY KEY, showcase_capacity INTEGER)")
+            conn.executemany("INSERT INTO users VALUES (?, ?)", [("default", 6), ("custom", 12), ("missing", None)])
+            importlib.import_module("core.database.migrations.076_expand_showcase_capacity").up(conn.cursor())
+            self.assertEqual(dict(conn.execute("SELECT user_id, showcase_capacity FROM users")),
+                             {"default": 10, "custom": 16, "missing": 10})
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

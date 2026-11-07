@@ -15,6 +15,7 @@ from ..repositories.abstract_repository import (
 from .gacha_service import GachaService
 from ..domain.models import User, TaxRecord
 from ..utils import get_now, get_today, calculate_fish_unit_value, get_user_coins_chance_by_repo
+from .account_lock import account_action
 
 
 
@@ -168,6 +169,7 @@ class UserService:
                 return {}
         return {}
 
+    @account_action
     def daily_sign_in(self, user_id: str) -> Dict[str, Any]:
         user = self.user_repo.get_by_id(user_id)
         if not user:
@@ -212,8 +214,11 @@ class UserService:
         user.coins += total_coins
         user.premium_currency += total_premium
         user.last_login_time = get_now()
-        self.user_repo.update(user)
-        self.log_repo.add_check_in(user_id, today)
+        if callable(getattr(type(self.user_repo), "update_with_checkin", None)):
+            self.user_repo.update_with_checkin(user, today)
+        else:
+            self.user_repo.update(user)
+            self.log_repo.add_check_in(user_id, today)
 
         # --- 每日免费抽卡（保留） ---
         free_gacha_reward_msg = ""
@@ -262,6 +267,7 @@ class UserService:
             current_day -= 1
         return days
 
+    @account_action
     def makeup_sign_in(self, user_id: str) -> Dict[str, Any]:
         """补签：自动找到最近未签到的一天进行补签"""
         user = self.user_repo.get_by_id(user_id)

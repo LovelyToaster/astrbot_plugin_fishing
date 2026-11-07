@@ -1178,8 +1178,9 @@ class FishingService:
             }
         )
 
-        # 更新用户信息
-        self.user_repo.update(user)
+        # 保存本次钓获与日常进度，使用同一个用户更新事务。
+        from .daily_activity_service import update_user_with_event
+        update_user_with_event(self.user_repo, user, "fishing")
 
         # 记录日志
         record = FishingRecord(

@@ -249,7 +249,7 @@ class User:
     consecutive_login_days: int = 0
     fish_pond_capacity: int = 480
     aquarium_capacity: int = 50  # 水族箱容量
-    showcase_capacity: int = 6  # 展示柜容量
+    showcase_capacity: int = 10  # 展示柜容量
     showcase_signature: str = "快来参观我的展示柜吧！"  # 展示柜个性签名
     fishing_zone_id: int = 1  # 默认钓鱼区域ID
     exchange_account_status: bool = False # 交易所账户状态

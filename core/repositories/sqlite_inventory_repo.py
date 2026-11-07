@@ -3,13 +3,14 @@ import threading
 from typing import Optional, List, Dict, Any, Set
 from datetime import datetime
 import json
+from uuid import uuid4
 
 from astrbot.api import logger
 # 导入抽象基类和领域模型
 from .abstract_repository import AbstractInventoryRepository
 from ..domain.models import UserFishInventoryItem, UserAquariumItem, UserRodInstance, UserAccessoryInstance, FishingZone, AquariumUpgrade, UserShowcaseItem
 from ..database.connection_manager import DatabaseConnectionManager
-from ..utils import calculate_fish_unit_value
+from ..utils import calculate_fish_unit_value, get_today
 
 
 class InsufficientFishQuantityError(Exception):
@@ -23,6 +24,7 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
     def __init__(self, db_path: str):
         self.db_path = db_path
         self._connection_manager = DatabaseConnectionManager(db_path)
+        self.daily_activity_enabled = False
 
     def _get_connection(self) -> sqlite3.Connection:
         """获取一个线程安全的数据库连接。"""
@@ -205,6 +207,16 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                     (coins, coins, premium, user_id)).rowcount
                 if changed != 1:
                     raise ValueError("找不到玩家资料")
+                fish_sold = sum(int(record["quantity"]) for record in records)
+                if fish_sold > 0:
+                    conn.execute("""INSERT INTO achievement_counters(user_id, metric, value)
+                        VALUES (?, 'fish_sold', ?)
+                        ON CONFLICT(user_id, metric) DO UPDATE SET value=value+excluded.value""",
+                        (user_id, fish_sold))
+                    if self.daily_activity_enabled:
+                        from ..services.daily_activity_service import record_event
+                        record_event(conn, user_id, get_today().isoformat(),
+                                     "fish_sold", uuid4().hex, fish_sold)
                 conn.commit()
             except Exception:
                 conn.rollback()

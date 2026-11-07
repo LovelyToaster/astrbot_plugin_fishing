@@ -321,8 +321,39 @@ class FestivalEventsSystemTests(unittest.TestCase):
             self.inv_service.sell_fish_by_rarity("u_player_1", 2)
         self.assertEqual(self.inv_repo.get_fish_inventory("u_player_1")[0].quantity, 2)
         self.assertEqual(self.user_repo.get_by_id("u_player_1").premium_currency, 5)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT value FROM achievement_counters WHERE user_id=? AND metric='fish_sold'",
+                ("u_player_1",),
+            ).fetchone())
+
+    def test_user_game_events_and_signin_commit_with_balance(self):
+        from datetime import date
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute('CREATE TABLE check_ins (user_id TEXT, check_in_date TEXT, PRIMARY KEY(user_id, check_in_date))')
+            importlib.import_module('core.database.migrations.075_add_daily_activity').up(conn.cursor())
+        self.user_repo.daily_activity_enabled = True
+        user = self.user_repo.get_by_id('u_player_1')
+        user.coins += 50
+        self.user_repo.update_with_game_event(user, 'wipe')
+        self.user_repo.update_with_checkin(user, date(2026, 11, 5))
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT value FROM achievement_counters WHERE user_id='u_player_1' AND metric='wipe_completed'").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT value FROM daily_activity_progress WHERE user_id='u_player_1' AND metric='wipe'").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT value FROM daily_activity_progress WHERE user_id='u_player_1' AND metric='signin'").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT coins FROM users WHERE user_id='u_player_1'").fetchone()[0], 2050)
+            conn.execute("CREATE TRIGGER fail_activity BEFORE INSERT ON achievement_counters BEGIN SELECT RAISE(ABORT, 'test'); END")
+        user.coins += 100
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.user_repo.update_with_game_event(user, 'wipe')
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT coins FROM users WHERE user_id='u_player_1'").fetchone()[0], 2050)
+            self.assertEqual(conn.execute("SELECT value FROM achievement_counters WHERE user_id='u_player_1' AND metric='wipe_completed'").fetchone()[0], 1)
 
     def test_keep_one_and_multi_rarity_sell_preserve_currency_and_value(self):
+        with sqlite3.connect(self.db_path) as conn:
+            importlib.import_module('core.database.migrations.075_add_daily_activity').up(conn.cursor())
+        self.inv_repo.daily_activity_enabled = True
         fish_ids = []
         for rarity, currency in ((1, "coins"), (2, "premium")):
             fish_ids.append(self.item_service.add_fish_template({
@@ -338,6 +369,15 @@ class FestivalEventsSystemTests(unittest.TestCase):
         result = self.inv_service.sell_fish_by_rarities("u_player_1", [1, 2])
         self.assertEqual((result["gained_coins"], result["gained_premium"]), (10, 10))
         self.assertEqual(self.user_repo.get_by_id("u_player_1").premium_currency, 65)
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT value FROM achievement_counters WHERE user_id=? AND metric='fish_sold'",
+                ("u_player_1",),
+            ).fetchone()[0], 8)
+            self.assertEqual(conn.execute(
+                "SELECT value FROM daily_activity_progress WHERE user_id=? AND metric='fish_sold'",
+                ("u_player_1",),
+            ).fetchone()[0], 8)
 
     def test_sell_everything_reloads_balance_before_opening_money_bags(self):
         from unittest.mock import patch

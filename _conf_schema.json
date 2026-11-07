@@ -1,4 +1,15 @@
 {
+  "daily_activity": {
+    "description": "日常活跃度系统",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用日常活跃度",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
   "webui": {
     "description": "Web管理界面配置",
     "type": "object",

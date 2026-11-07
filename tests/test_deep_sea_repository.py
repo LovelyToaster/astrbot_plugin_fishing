@@ -155,6 +155,11 @@ class SqliteDeepSeaRepositoryTests(unittest.TestCase):
             return dict(conn.execute("SELECT * FROM users WHERE user_id = 'u1'").fetchone())
 
     def test_start_and_settlement_grant_exact_cargo_once(self):
+        with self.connection() as conn:
+            conn.execute("ALTER TABLE users ADD COLUMN is_ai INTEGER NOT NULL DEFAULT 0")
+            importlib.import_module('core.database.migrations.075_add_daily_activity').up(conn.cursor())
+            conn.commit()
+        self.repo.daily_activity_enabled = True
         cargo = {
             "coins": 250,
             "premium": 2,
@@ -201,10 +206,12 @@ class SqliteDeepSeaRepositoryTests(unittest.TestCase):
                 "SELECT quantity FROM user_items WHERE user_id = 'u1' AND item_id = 1"
             ).fetchone()[0]
             settlement_count = conn.execute("SELECT COUNT(*) FROM deep_sea_settlements").fetchone()[0]
+            activity = conn.execute("SELECT value FROM daily_activity_progress WHERE user_id='u1' AND metric='deep_sea'").fetchone()[0]
         self.assertEqual(fish_rows, [(0, 100, 5), (1, 150, 1)])
         self.assertEqual(bait_qty, 7)
         self.assertEqual(item_qty, 3)
         self.assertEqual(settlement_count, 1)
+        self.assertEqual(activity, 1)
 
     def test_start_is_atomic_and_enforces_active_and_daily_limits(self):
         state = self.make_state()

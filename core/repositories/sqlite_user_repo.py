@@ -1,7 +1,8 @@
 import dataclasses
 import sqlite3
 import threading
-from datetime import datetime
+from uuid import uuid4
+from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
 from astrbot.api import logger
@@ -16,6 +17,7 @@ class SqliteUserRepository(AbstractUserRepository):
         self.db_path = db_path
         self.statistics_repo = statistics_repo
         self._local = threading.local()
+        self.daily_activity_enabled = False
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
@@ -120,7 +122,7 @@ class SqliteUserRepository(AbstractUserRepository):
             is_system=bool(row["is_system"]) if "is_system" in row_keys else False,
 
             # --- [展示柜系统] 添加展示柜字段的读取 ---
-            showcase_capacity=row["showcase_capacity"] if "showcase_capacity" in row_keys else 6,
+            showcase_capacity=row["showcase_capacity"] if "showcase_capacity" in row_keys else 10,
             showcase_signature=row["showcase_signature"] if "showcase_signature" in row_keys else "快来参观我的展示柜吧！",
         )
 
@@ -151,7 +153,7 @@ class SqliteUserRepository(AbstractUserRepository):
             cursor.execute(sql, tuple(values))
             conn.commit()
 
-    def update(self, user: User) -> None:
+    def update(self, user: User, _game_event=None, _checkin_date=None) -> None:
         """
         [已修正] 更新一个现有的用户记录。
         这个版本是动态的，可以处理 User 模型中的所有字段，未来扩展也无需修改。
@@ -172,6 +174,14 @@ class SqliteUserRepository(AbstractUserRepository):
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
+                if _checkin_date is not None:
+                    cursor.execute("INSERT INTO check_ins(user_id, check_in_date) VALUES (?, ?)",
+                                   (user.user_id, _checkin_date))
+                    cursor.execute("""DELETE FROM check_ins WHERE user_id=? AND check_in_date NOT IN
+                        (SELECT check_in_date FROM check_ins WHERE user_id=? ORDER BY check_in_date DESC LIMIT 50)""",
+                        (user.user_id, user.user_id))
+                    cursor.execute("DELETE FROM check_ins WHERE check_in_date < ?",
+                                   (_checkin_date - timedelta(days=30),))
                 cursor.execute("SELECT coins FROM users WHERE user_id = ?", (user.user_id,))
                 previous_row = cursor.fetchone()
                 if previous_row is not None:
@@ -181,6 +191,18 @@ class SqliteUserRepository(AbstractUserRepository):
                     logger.warning(f"尝试更新不存在的用户 {user.user_id}，将转为添加操作。")
                     self.add(user) # 如果更新失败（比如用户不存在），则尝试添加
                 else:
+                    if _game_event in ("wipe", "wheel"):
+                        cursor.execute("""INSERT INTO achievement_counters(user_id, metric, value)
+                            VALUES (?, ?, 1) ON CONFLICT(user_id, metric)
+                            DO UPDATE SET value=value+1""", (user.user_id, _game_event + "_completed"))
+                    if _game_event and self.daily_activity_enabled:
+                        from ..services.daily_activity_service import record_event
+                        from ..utils import get_today
+                        record_event(conn, user.user_id, get_today().isoformat(), _game_event, uuid4().hex)
+                    if _checkin_date is not None and self.daily_activity_enabled:
+                        from ..services.daily_activity_service import record_event
+                        record_event(conn, user.user_id, _checkin_date.isoformat(),
+                                     "signin", _checkin_date.isoformat())
                     conn.commit()
             if coin_delta and self.statistics_repo:
                 self.statistics_repo.add_log(
@@ -193,6 +215,14 @@ class SqliteUserRepository(AbstractUserRepository):
         except sqlite3.Error as e:
             logger.error(f"更新用户 {user.user_id} 数据时发生数据库错误: {e}")
             raise
+
+    def update_with_game_event(self, user: User, metric: str) -> None:
+        if metric not in ("fishing", "wipe", "wheel"):
+            raise ValueError("unknown game event")
+        self.update(user, _game_event=metric)
+
+    def update_with_checkin(self, user: User, checkin_date) -> None:
+        self.update(user, _checkin_date=checkin_date)
 
     def adjust_balance(
         self,

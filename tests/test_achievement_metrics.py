@@ -90,9 +90,25 @@ class AchievementMetricsTests(unittest.TestCase):
 
     def test_new_definitions_have_unique_ids_and_expected_rewards(self):
         definitions = all_milestones()
-        self.assertEqual(len(definitions), 53)
-        self.assertEqual(len({item.id for item in definitions}), 53)
-        self.assertEqual(sum(item.premium_reward for item in definitions), 320)
+        self.assertEqual(len(definitions), 78)
+        self.assertEqual(len({item.id for item in definitions}), 78)
+        self.assertEqual(sum(item.premium_reward for item in definitions), 600)
+
+    def test_new_lifetime_series_use_their_existing_metric_thresholds(self):
+        definitions = {item.id: item for item in all_milestones()}
+        for achievement_id, metric, target in (
+            (153, 'fish_count', 1000000),
+            (156, 'deep_sea_runs', 100),
+            (159, 'checkin_days', 730),
+            (162, 'fish_sold', 1000),
+            (165, 'deep_sea_settled', 10),
+            (168, 'wheel_completed', 10),
+            (171, 'wipe_completed', 10),
+            (174, 'daily_activity_completed', 7),
+        ):
+            achievement = definitions[achievement_id]
+            self.assertFalse(achievement.check(SimpleNamespace(metrics={metric: target - 1})))
+            self.assertTrue(achievement.check(SimpleNamespace(metrics={metric: target})))
 
     def test_full_catalog_matches_approved_total(self):
         if 'astrbot.api' not in sys.modules:
@@ -102,9 +118,9 @@ class AchievementMetricsTests(unittest.TestCase):
             sys.modules['astrbot.api'] = api
         from core.services.achievement_service import AchievementService, LEGACY_PREMIUM_REWARDS
         service = AchievementService(None, None, None, None, None)
-        self.assertEqual(len(service.achievements), 72)
+        self.assertEqual(len(service.achievements), 97)
         self.assertEqual(sum(LEGACY_PREMIUM_REWARDS.values()) + sum(
-            item.premium_reward for item in all_milestones()), 390)
+            item.premium_reward for item in all_milestones()), 670)
         self.assertNotIn(29, [item.id for item in service.achievements])
 
     def test_legacy_and_new_milestones_are_backfilled_once(self):

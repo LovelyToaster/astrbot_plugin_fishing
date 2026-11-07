@@ -241,9 +241,9 @@ def draw_showcase_image(
     nickname = str(data.get("nickname") or "未知钓客")
     signature = str(data.get("signature") or "快来参观我的展示柜吧！")
     try:
-        capacity = max(1, int(data.get("capacity", 6) or 6))
+        capacity = max(1, int(data.get("capacity", 10) or 10))
     except (TypeError, ValueError):
-        capacity = 6
+        capacity = 10
     slots = list(data.get("slots") or [])
     slot_themes = list(data.get("slot_themes") or [])
     count = sum(slot is not None for slot in slots[:capacity])

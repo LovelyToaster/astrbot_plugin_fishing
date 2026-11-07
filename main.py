@@ -51,6 +51,7 @@ from .core.services.shop_service import ShopService
 from .core.services.market_service import MarketService
 from .core.services.gacha_service import GachaService
 from .core.services.achievement_service import AchievementService
+from .core.services.daily_activity_service import DailyActivityService
 from .core.services.game_mechanics_service import GameMechanicsService
 from .core.services.effect_manager import EffectManager
 from .core.services.fishing_zone_service import FishingZoneService
@@ -420,6 +421,10 @@ class FishingPlugin(Star):
         self.shop_repo = SqliteShopRepository(db_path)
         self.log_repo = SqliteLogRepository(db_path)
         self.achievement_repo = SqliteAchievementRepository(db_path)
+        self.daily_activity_enabled = config.get("daily_activity", {}).get("enabled", True)
+        self.daily_activity_service = DailyActivityService(db_path)
+        self.user_repo.daily_activity_enabled = self.daily_activity_enabled
+        self.inventory_repo.daily_activity_enabled = self.daily_activity_enabled
         self.buff_repo = SqliteUserBuffRepository(db_path)
         self.exchange_repo = SqliteExchangeRepository(db_path)
         self.bank_repo = SqliteBankRepository(db_path)
@@ -627,6 +632,7 @@ class FishingPlugin(Star):
             config=self.game_config,
             hextech_service=self.hextech_service,
         )
+        self.deep_sea_service.adventure_repo.daily_activity_enabled = self.daily_activity_enabled
 
 
         # 3.2 实例化效果管理器并自动注册所有效果（需要在fishing_service之后）
@@ -663,6 +669,7 @@ class FishingPlugin(Star):
 
         # 启动红包清理任务
         self._red_packet_cleanup_task = asyncio.create_task(self._red_packet_cleanup_scheduler())
+        self._daily_activity_notice_task = asyncio.create_task(self._daily_activity_notice_scheduler())
 
         # --- 5. 初始化核心游戏数据 ---
         data_setup_service = DataSetupService(
@@ -1297,6 +1304,29 @@ class FishingPlugin(Star):
                 logger.error("成就检查失败，将由后台重试", exc_info=True)
         self._main_loop.run_in_executor(None, check)
 
+    async def _daily_activity_notice_scheduler(self):
+        last_cleanup = None
+        while True:
+            try:
+                if self.daily_activity_enabled:
+                    today = get_now().date()
+                    if today != last_cleanup:
+                        self.daily_activity_service.prune_old_history()
+                        last_cleanup = today
+                    for user_id, activity_date, origin, platform_user_id in self.daily_activity_service.pending_notices():
+                        chain = MessageChain()
+                        chain.chain.append(Comp.At(qq=platform_user_id))
+                        chain.message(" 🎉 今日活跃度已达到 100！使用 /日常 领取奖励。")
+                        try:
+                            result = await self.context.send_message(origin, chain)
+                            if result is not False:
+                                self.daily_activity_service.mark_notice_sent(user_id, activity_date)
+                        except Exception as exc:
+                            logger.warning(f"日常活跃提醒发送失败，将稍后重试: {exc}")
+            except Exception as exc:
+                logger.warning(f"日常活跃提醒调度失败: {exc}")
+            await asyncio.sleep(10)
+
     def _schedule_achievement_notice(self, user_id):
         if self._main_loop.is_running():
             future = asyncio.run_coroutine_threadsafe(self._send_achievement_notice(str(user_id)), self._main_loop)
@@ -1402,6 +1432,38 @@ class FishingPlugin(Star):
         """每日签到领取奖励，连续签到奖励更丰厚"""
         async for r in common_handlers.sign_in(self, event):
             yield r
+
+    @filter.command("日常")
+    async def daily_activity(self, event: AstrMessageEvent):
+        """查看日常活跃度，或使用 /日常 领取 获取奖励。"""
+        if not self.daily_activity_enabled:
+            yield event.plain_result("日常活跃系统当前未开启。")
+            return
+        user_id = self._get_effective_user_id(event)
+        args = event.message_str.strip().split()
+        if len(args) > 1 and args[1] == "领取":
+            result = self.daily_activity_service.claim(user_id)
+            if result is None:
+                yield event.plain_result("请先注册后再使用日常活跃系统。")
+            elif result["coins"] or result["premium_currency"]:
+                yield event.plain_result(f"🎁 领取成功：{result['coins']} 金币、{result['premium_currency']} 高级货币。")
+            else:
+                yield event.plain_result("当前没有可领取的日常奖励。")
+            return
+        state = self.daily_activity_service.view(user_id)
+        if state is None:
+            yield event.plain_result("请先注册后再使用日常活跃系统。")
+            return
+        lines = [f"📅 {state['date']} 日常活跃度：{state['points']}/100"]
+        for name, metric, target, points in state['snapshot']['tasks']:
+            value = min(state['values'].get(metric, 0), target)
+            lines.append(f"{'✅' if value >= target else '▫️'} {name} {value}/{target}（{points} 活跃度）")
+        lines.append("\n活跃奖励：")
+        for threshold, coins, premium in state['snapshot']['tiers']:
+            status = "已领取" if threshold in state['claimed'] else ("可领取" if state['points'] >= threshold else "未达成")
+            lines.append(f"{threshold}：{coins} 金币、{premium} 高级货币（{status}）")
+        lines.append("使用 /日常 领取；未领取奖励于当日结束后过期。")
+        yield event.plain_result("\n".join(lines))
 
     @filter.command("补签")
     @_hextech_prompt_after_command
@@ -2835,6 +2897,9 @@ class FishingPlugin(Star):
         # 取消红包清理任务
         if hasattr(self, '_red_packet_cleanup_task') and self._red_packet_cleanup_task:
             self._red_packet_cleanup_task.cancel()
+
+        if hasattr(self, '_daily_activity_notice_task') and self._daily_activity_notice_task:
+            self._daily_activity_notice_task.cancel()
 
         if hasattr(self, '_statistics_report_task') and self._statistics_report_task:
             self._statistics_report_task.cancel()
