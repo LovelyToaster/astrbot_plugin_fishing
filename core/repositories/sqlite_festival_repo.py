@@ -1,3 +1,4 @@
+from ..database.connections import open_database_connection
 import json
 import sqlite3
 import threading
@@ -6,32 +7,15 @@ from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
 from ..domain.models import FestivalEvent, FestivalAchievementSpec
-from ..utils import get_now
+from ..utils import get_now, get_naive_now, as_game_time
 
 
 def _parse_datetime(value: Any) -> Optional[datetime]:
     if not value:
         return None
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo else value
-    text = str(value).strip()
-    if not text:
-        return None
-    text_norm = text.replace("T", " ")
-    for fmt in (
-        "%Y-%m-%d %H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d",
-    ):
-        try:
-            return datetime.strptime(text_norm, fmt)
-        except ValueError:
-            continue
     try:
-        dt = datetime.fromisoformat(text)
-        return dt.replace(tzinfo=None) if dt.tzinfo else dt
-    except ValueError:
+        return as_game_time(value, naive=True)
+    except (ValueError, TypeError, AttributeError):
         logger.warning(f"[SqliteFestivalRepository] 无法解析时间格式: {value}")
         return None
 
@@ -89,11 +73,8 @@ class SqliteFestivalRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, foreign_keys=False)
             self._local.connection = conn
         return conn
 
@@ -159,7 +140,7 @@ class SqliteFestivalRepository:
             return self._row_to_event(cursor.fetchone())
 
     def get_active_events(self, now: Optional[datetime] = None) -> List[FestivalEvent]:
-        check_now = now or datetime.now()
+        check_now = now or get_naive_now()
         events = self.get_all_events()
         return [ev for ev in events if ev.is_active(check_now)]
 
@@ -179,7 +160,7 @@ class SqliteFestivalRepository:
             try:
                 now_str = get_now().strftime("%Y%m%d")
             except Exception:
-                now_str = datetime.now().strftime("%Y%m%d")
+                now_str = get_naive_now().strftime("%Y%m%d")
             event_key = f"event_{now_str}_{uuid.uuid4().hex[:6]}"
         if not event_tag:
             event_tag = event_key

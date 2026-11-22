@@ -1,10 +1,9 @@
+from .account_lock import account_action
 from typing import Dict, Any, Optional, List, Tuple
 from datetime import timedelta, datetime
 import logging
 import json
 import random
-import threading
-import time
 
 try:
     logger = __import__("astrbot.api", fromlist=["logger"]).logger
@@ -52,17 +51,42 @@ class CatService:
         self.max_cats_per_user = config.get("cat", {}).get("max_cats_per_user", 5)
         self.adopt_cost = config.get("cat", {}).get("adopt_cost", 500)
         
-        self._decay_thread: Optional[threading.Thread] = None
-        self._decay_running = False
         self._decay_interval = config.get("cat", {}).get("decay_interval_minutes", 30)
         self._fishing_service: Any = None  # 将在外部设置，用于触发周期鱼池刷新
 
+    def _apply_event_coins(self, user_id, delta):
+        with self.user_repo.write_transaction() as conn:
+            current = self.user_repo.get_by_id(user_id, conn=conn)
+            if not current:
+                return
+            applied_delta = max(-current.coins, int(delta))
+            if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=applied_delta):
+                raise ValueError("猫咪事件金币结算失败")
+        self.user_repo.record_balance_statistics(user_id, applied_delta, source="cat_event")
+
+    def _run_cat_transaction(self, user_id, action, *args):
+        try:
+            with self.user_repo.write_transaction() as conn:
+                before = self.user_repo.get_by_id(user_id, conn=conn)
+                result = action(user_id, *args, conn=conn)
+                after = self.user_repo.get_by_id(user_id, conn=conn)
+            if before and after:
+                self.user_repo.record_balance_statistics(user_id, after.coins - before.coins, source="cat")
+            return result
+        except Exception as exc:
+            logger.error(f"猫咪操作结算失败 ({user_id}): {exc}")
+            return {"success": False, "message": "猫咪操作失败，请稍后重试"}
+
+    @account_action
     def adopt_cat(self, user_id: str, nickname: Optional[str] = None) -> Dict[str, Any]:
-        user = self.user_repo.get_by_id(user_id)
+        return self._run_cat_transaction(user_id, self._adopt_cat, nickname)
+
+    def _adopt_cat(self, user_id: str, nickname: Optional[str] = None, *, conn) -> Dict[str, Any]:
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
-        current_cats = self.cat_repo.get_user_cat_count(user_id)
+        current_cats = self.cat_repo.get_user_cat_count(user_id, conn=conn)
         if current_cats >= self.max_cats_per_user:
             return {
                 "success": False,
@@ -72,12 +96,13 @@ class CatService:
         if user.coins < self.adopt_cost:
             return {"success": False, "message": f"金币不足，领养需要 {self.adopt_cost} 金币"}
 
-        cats = self.cat_repo.get_all_cats()
+        cats = self.cat_repo.get_all_cats(conn=conn)
         if not cats:
             return {"success": False, "message": "当前没有可领养的猫咪"}
 
         user.coins -= self.adopt_cost
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=-self.adopt_cost, required_coins=self.adopt_cost):
+            raise ValueError("猫咪操作扣款失败")
 
         selected_cat = random.choice(cats)
 
@@ -103,25 +128,16 @@ class CatService:
             pattern=self._random_pattern(),
         )
 
-        try:
-            created = self.cat_repo.add_cat_instance(cat_instance)
-            if isinstance(created, UserCatInstance):
-                cat_instance = created
-            elif isinstance(created, int):
-                fetched = self.cat_repo.get_cat_instance(created)
-                if fetched:
-                    cat_instance = fetched
-                else:
-                    user.coins += self.adopt_cost
-                    self.user_repo.update(user)
-                    return {"success": False, "message": "领养失败"}
-        except Exception as e:
-            user.coins += self.adopt_cost
-            self.user_repo.update(user)
-            logger.error(f"领养猫咪失败: {e}")
-            return {"success": False, "message": "领养失败"}
+        created = self.cat_repo.add_cat_instance(cat_instance, conn=conn)
+        if isinstance(created, UserCatInstance):
+            cat_instance = created
+        elif isinstance(created, int):
+            fetched = self.cat_repo.get_cat_instance(created, conn=conn)
+            if not fetched:
+                raise ValueError("领养后未找到猫咪记录")
+            cat_instance = fetched
 
-        self._safe_log(user_id, "cat_adopt", f"领养猫咪: {selected_cat.name}({cat_instance.cat_instance_id})")
+        self._safe_log(user_id, "cat_adopt", f"领养猫咪: {selected_cat.name}({cat_instance.cat_instance_id})", conn=conn)
         logger.info(f"用户 {user_id} 领养猫咪成功: {selected_cat.name}#{cat_instance.cat_instance_id}")
 
         return {
@@ -281,8 +297,7 @@ class CatService:
         if reward_type == "coins" and reward_value:
             user = self.user_repo.get_by_id(user_id)
             if user:
-                user.coins = max(0, user.coins + int(reward_value))
-                self.user_repo.update(user)
+                self._apply_event_coins(user_id, int(reward_value))
                 reward_info["coins"] = int(reward_value)
 
         elif reward_type == "exp" and reward_value:
@@ -347,8 +362,7 @@ class CatService:
             elif penalty_type == "coins" and penalty_value < 0:
                 user = self.user_repo.get_by_id(user_id)
                 if user:
-                    user.coins = max(0, user.coins + penalty_value)
-                    self.user_repo.update(user)
+                    self._apply_event_coins(user_id, penalty_value)
                     reward_info["coins_penalty"] = abs(penalty_value)
 
         event_record = UserCatEventRecord(
@@ -412,20 +426,24 @@ class CatService:
 
         return None
 
+    @account_action
     def treat_cat(self, user_id: str, cat_instance_id: int) -> Dict[str, Any]:
-        disease = self._get_active_disease(cat_instance_id)
+        return self._run_cat_transaction(user_id, self._treat_cat, cat_instance_id)
+
+    def _treat_cat(self, user_id: str, cat_instance_id: int, *, conn) -> Dict[str, Any]:
+        disease = self._get_active_disease(cat_instance_id, conn=conn)
         if not disease:
             return {"success": False, "message": "猫咪没有生病"}
 
         disease_info = next(
-            (d for d in self._get_cat_diseases() if int(d["disease_id"]) == disease.disease_id),
+            (d for d in self._get_cat_diseases(conn=conn) if int(d["disease_id"]) == disease.disease_id),
             None,
         )
-        cat = self.cat_repo.get_cat_instance(cat_instance_id)
+        cat = self.cat_repo.get_cat_instance(cat_instance_id, conn=conn)
         if not cat or cat.user_id != user_id:
             return {"success": False, "message": "猫咪不存在"}
 
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -433,19 +451,21 @@ class CatService:
         if user.coins < cost:
             return {"success": False, "message": f"金币不足，治疗需要 {cost} 金币"}
         user.coins -= cost
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=-cost, required_coins=cost):
+            raise ValueError("猫咪操作扣款失败")
 
         disease.is_treated = True
         disease.treatment_start = get_now()
-        self._update_cat_disease_record(disease)
+        self._update_cat_disease_record(disease, conn=conn)
 
         cat.health = min(100, cat.health + 20)
-        self.cat_repo.update_cat_instance(cat)
+        self.cat_repo.update_cat_instance(cat, conn=conn)
 
         self._safe_log(
             user_id,
             "cat_treat",
             f"治疗猫咪: cat={cat_instance_id}, disease={disease.disease_name}",
+            conn=conn,
         )
 
         return {
@@ -824,9 +844,9 @@ class CatService:
     def _random_pattern(self) -> str:
         return random.choice(["纯色", "虎斑", "奶牛斑", "橘斑", "龟甲"])
 
-    def _safe_log(self, user_id: str, log_type: str, message: str) -> None:
+    def _safe_log(self, user_id: str, log_type: str, message: str, *, conn=None) -> None:
         try:
-            self.log_repo.add_log(user_id, log_type, message)
+            self.log_repo.add_log(user_id, log_type, message, conn=conn)
         except Exception as e:
             logger.warning(f"记录猫咪日志失败: {e}")
 
@@ -865,7 +885,7 @@ class CatService:
         except Exception:
             return []
 
-    def _get_cat_diseases(self) -> List[Dict[str, Any]]:
+    def _get_cat_diseases(self, *, conn=None) -> List[Dict[str, Any]]:
         try:
             from ..initial_data import CAT_DISEASES
 
@@ -874,7 +894,7 @@ class CatService:
             pass
 
         try:
-            diseases = self.cat_repo.get_all_diseases()
+            diseases = self.cat_repo.get_all_diseases(conn=conn)
             result: List[Dict[str, Any]] = []
             for d in diseases:
                 if isinstance(d, CatDisease):
@@ -897,11 +917,11 @@ class CatService:
         except Exception:
             return []
 
-    def _get_active_disease(self, cat_instance_id: int) -> Optional[UserCatDisease]:
+    def _get_active_disease(self, cat_instance_id: int, *, conn=None) -> Optional[UserCatDisease]:
         if hasattr(self.cat_repo, "get_active_disease"):
-            return getattr(self.cat_repo, "get_active_disease")(cat_instance_id)
+            return getattr(self.cat_repo, "get_active_disease")(cat_instance_id, conn=conn)
         if hasattr(self.cat_repo, "get_cat_active_diseases"):
-            diseases = getattr(self.cat_repo, "get_cat_active_diseases")(cat_instance_id)
+            diseases = getattr(self.cat_repo, "get_cat_active_diseases")(cat_instance_id, conn=conn)
             return diseases[0] if diseases else None
         return None
 
@@ -974,12 +994,12 @@ class CatService:
             self.inventory_repo.update_fishing_zone(zone)
         return fish
 
-    def _update_cat_disease_record(self, disease: UserCatDisease) -> None:
+    def _update_cat_disease_record(self, disease: UserCatDisease, *, conn=None) -> None:
         if hasattr(self.cat_repo, "update_cat_disease"):
-            getattr(self.cat_repo, "update_cat_disease")(disease)
+            getattr(self.cat_repo, "update_cat_disease")(disease, conn=conn)
             return
         if hasattr(self.cat_repo, "update_user_disease"):
-            getattr(self.cat_repo, "update_user_disease")(disease)
+            getattr(self.cat_repo, "update_user_disease")(disease, conn=conn)
 
     def _add_cat_event_record(self, event: UserCatEventRecord) -> None:
         if hasattr(self.cat_repo, "add_cat_event"):
@@ -1006,34 +1026,21 @@ class CatService:
         if hasattr(self.inventory_repo, "update_item_quantity"):
             getattr(self.inventory_repo, "update_item_quantity")(user_id, item_id, quantity)
 
-    def start_cat_decay_task(self):
-        if self._decay_thread and self._decay_thread.is_alive():
-            logger.info("猫咪属性衰减线程已在运行中")
-            return
-        self._decay_running = True
-        self._decay_thread = threading.Thread(target=self._cat_decay_loop, daemon=True)
-        self._decay_thread.start()
-        logger.info("猫咪属性衰减线程已启动")
+    @property
+    def maintenance_interval_seconds(self):
+        return self._decay_interval * 60
 
-    def stop_cat_decay_task(self):
-        self._decay_running = False
-        if self._decay_thread:
-            self._decay_thread.join(timeout=2.0)
-            logger.info("猫咪属性衰减线程已停止")
+    def run_maintenance_round(self, should_stop):
+        self._process_cat_decay(should_stop)
+        if not should_stop():
+            self._process_cat_diseases(should_stop)
 
-    def _cat_decay_loop(self):
-        while self._decay_running:
-            try:
-                self._process_cat_decay()
-                self._process_cat_diseases()
-            except Exception as e:
-                logger.error(f"猫咪属性衰减处理出错: {e}")
-            time.sleep(self._decay_interval * 60)
-
-    def _process_cat_decay(self):
+    def _process_cat_decay(self, should_stop):
         all_cats = self.cat_repo.get_all_cat_instances()
         now = get_now()
         for cat in all_cats:
+            if should_stop():
+                return
             try:
                 changed = False
                 last_feed = cat.last_feed_time or cat.obtained_at
@@ -1061,10 +1068,12 @@ class CatService:
             except Exception as e:
                 logger.warning(f"处理猫咪 {cat.cat_instance_id} 衰减失败: {e}")
 
-    def _process_cat_diseases(self):
+    def _process_cat_diseases(self, should_stop):
         all_cats = self.cat_repo.get_all_cat_instances()
         decay_ratio = self._decay_interval / 60.0
         for cat in all_cats:
+            if should_stop():
+                return
             try:
                 disease = self._get_active_disease(cat.cat_instance_id)
                 if not disease:

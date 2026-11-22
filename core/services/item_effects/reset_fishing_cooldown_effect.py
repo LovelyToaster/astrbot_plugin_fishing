@@ -23,8 +23,12 @@ class ResetFishingCooldownEffect(AbstractItemEffect):
         if not self.fishing_service:
             raise ValueError("ResetFishingCooldownEffect requires fishing_service dependency")
 
+    def prepare(self):
+        self.fishing_service.prepare_fishing_period()
+
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         # 检查最大使用量限制
         if quantity > 99:
@@ -35,7 +39,7 @@ class ResetFishingCooldownEffect(AbstractItemEffect):
         
         # 单次使用：直接执行钓鱼并返回详细结果
         if quantity == 1:
-            result = self.fishing_service.go_fish(user.user_id)
+            result = self.fishing_service.go_fish(user.user_id, conn=conn, postcommit_actions=postcommit_actions)
             if not result or not result.get("success"):
                 return {
                     "success": False,
@@ -44,7 +48,7 @@ class ResetFishingCooldownEffect(AbstractItemEffect):
             
             # 获取钓鱼成本
             inventory_repo = self.fishing_service.inventory_repo
-            zone = inventory_repo.get_zone_by_id(user.fishing_zone_id)
+            zone = inventory_repo.get_zone_by_id(user.fishing_zone_id, conn=conn)
             fishing_cost = zone.fishing_cost if zone else 10
             
             # 构建单次钓鱼消息
@@ -78,7 +82,7 @@ class ResetFishingCooldownEffect(AbstractItemEffect):
         equipment_broken_messages = []
         
         for _ in range(quantity):
-            result = self.fishing_service.go_fish(user.user_id)
+            result = self.fishing_service.go_fish(user.user_id, conn=conn, postcommit_actions=postcommit_actions)
             if result and result.get("success"):
                 success_count += 1
                 fish = result['fish']

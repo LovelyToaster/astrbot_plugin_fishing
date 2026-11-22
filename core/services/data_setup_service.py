@@ -1,3 +1,4 @@
+from ..utils import get_server_now
 from ..repositories.abstract_repository import (
     AbstractItemTemplateRepository,
     AbstractGachaRepository,
@@ -361,7 +362,7 @@ class DataSetupService:
                     user_id="SYSTEM",
                     nickname="系统银行",
                     coins=0,
-                    created_at=datetime.now(),
+                    created_at=get_server_now(),
                     max_coins=0
                 )
                 self.user_repo.add(system_user)

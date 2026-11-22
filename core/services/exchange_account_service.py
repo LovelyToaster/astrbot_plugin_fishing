@@ -26,7 +26,7 @@ class ExchangeAccountService:
             
             # 开通账户
             user.exchange_account_status = True
-            self.user_repo.update(user)
+            self.user_repo.update_player_fields(user_id, {"exchange_account_status": True})
             
             return {"success": True, "message": "交易所账户开通成功！"}
         except Exception as e:

@@ -4,6 +4,7 @@ AI 玩家状态仓储的 SQLite 实现 (SqliteAIPlayerStateRepository)
 提供 ai_player_state 表的 get_or_create 和 update_field 操作，
 用于持久化 AI 玩家的节流/惩罚时间戳，防止重启后滥用。
 """
+from ..database.connections import open_database_connection
 
 import sqlite3
 import threading
@@ -34,10 +35,8 @@ class SqliteAIPlayerStateRepository(AbstractAIPlayerStateRepository):
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 

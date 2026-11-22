@@ -1,4 +1,6 @@
+from ..database.connections import open_database_connection
 import dataclasses
+from contextlib import nullcontext
 import sqlite3
 import threading
 from uuid import uuid4
@@ -7,6 +9,7 @@ from typing import Optional, List, Dict, Any
 
 from astrbot.api import logger
 
+from ..database.connection_manager import write_transaction
 from ..domain.models import User, TaxRecord
 from .abstract_repository import AbstractUserRepository
 
@@ -21,10 +24,8 @@ class SqliteUserRepository(AbstractUserRepository):
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 
@@ -126,12 +127,14 @@ class SqliteUserRepository(AbstractUserRepository):
             showcase_signature=row["showcase_signature"] if "showcase_signature" in row_keys else "快来参观我的展示柜吧！",
         )
 
-    def get_by_id(self, user_id: str) -> Optional[User]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-            row = cursor.fetchone()
-            return self._row_to_user(row)
+    def write_transaction(self):
+        return write_transaction(self._get_connection())
+
+    def get_by_id(self, user_id: str, *, conn=None) -> Optional[User]:
+        if conn is None:
+            conn = self._get_connection()
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row)
 
     def check_exists(self, user_id: str) -> bool:
         with self._get_connection() as conn:
@@ -153,76 +156,192 @@ class SqliteUserRepository(AbstractUserRepository):
             cursor.execute(sql, tuple(values))
             conn.commit()
 
-    def update(self, user: User, _game_event=None, _checkin_date=None) -> None:
-        """
-        [已修正] 更新一个现有的用户记录。
-        这个版本是动态的，可以处理 User 模型中的所有字段，未来扩展也无需修改。
-        自动更新 max_coins 如果当前金币数超过历史最高。
-        """
-        # 自动更新历史最高金币数
-        if user.coins > user.max_coins:
-            user.max_coins = user.coins
-        
-        fields = [f.name for f in dataclasses.fields(User) if f.name != 'user_id']
-        set_clause = ", ".join([f"{field} = ?" for field in fields])
-        values = [getattr(user, field) for field in fields]
-        values.append(user.user_id)
-        
-        sql = f"UPDATE users SET {set_clause} WHERE user_id = ?"
+    def settle_social(self, conn, before: User, after: User, *, kind: str):
+        fields = {"steal": "last_steal_time", "electric_fish": "last_electric_fish_time"}
+        if kind not in fields:
+            raise ValueError("无效的社交操作")
+        if not self.apply_balance_delta(conn, before.user_id, coins_delta=after.coins - before.coins):
+            raise ValueError("社交操作余额结算失败")
+        name = fields[kind]
+        conn.execute(f"UPDATE users SET {name}=? WHERE user_id=?", (getattr(after, name), before.user_id))
 
-        coin_delta = 0
+    def settle_wheel(self, conn, before: User, after: User, *, completed: int):
+        if not self.apply_balance_delta(conn, before.user_id, coins_delta=after.coins - before.coins):
+            raise ValueError("命运之轮余额结算失败")
+        names = ("in_wheel_of_fate", "wof_current_level", "wof_current_prize", "wof_entry_fee",
+                 "wof_last_action_time", "last_wof_play_time", "wof_plays_today", "last_wof_date",
+                 "wof_used_protection", "wof_hextech_snapshot")
+        conn.execute("UPDATE users SET " + ", ".join(f"{name}=?" for name in names) + " WHERE user_id=?",
+                     (*[getattr(after, name) for name in names], before.user_id))
+        if completed:
+            conn.execute("""INSERT INTO achievement_counters(user_id, metric, value)
+                VALUES (?, 'wheel_completed', ?) ON CONFLICT(user_id, metric)
+                DO UPDATE SET value=value+excluded.value""", (before.user_id, completed))
+            if self.daily_activity_enabled:
+                from ..services.daily_activity_service import record_event
+                from ..utils import get_today
+                for _ in range(completed):
+                    record_event(conn, before.user_id, get_today().isoformat(), "wheel", uuid4().hex)
+
+    def settle_wipe_bomb(self, conn, before: User, after: User, *, completed: bool):
+        if not self.apply_balance_delta(conn, before.user_id, coins_delta=after.coins - before.coins):
+            raise ValueError("擦弹余额结算失败")
+        conn.execute("""UPDATE users SET wipe_bomb_attempts_today=?, last_wipe_bomb_date=?,
+                     wipe_bomb_forecast=?, max_wipe_bomb_multiplier=?, min_wipe_bomb_multiplier=?
+                     WHERE user_id=?""", (after.wipe_bomb_attempts_today, after.last_wipe_bomb_date,
+                     after.wipe_bomb_forecast, after.max_wipe_bomb_multiplier,
+                     after.min_wipe_bomb_multiplier, before.user_id))
+        if completed:
+            conn.execute("""INSERT INTO achievement_counters(user_id, metric, value)
+                VALUES (?, 'wipe_completed', 1) ON CONFLICT(user_id, metric)
+                DO UPDATE SET value=value+1""", (before.user_id,))
+            if self.daily_activity_enabled:
+                from ..services.daily_activity_service import record_event
+                record_event(conn, before.user_id, after.last_wipe_bomb_date, "wipe", uuid4().hex)
+
+    def settle_checkin(self, conn, user: User, *, coins_delta: int = 0,
+                       premium_delta: int = 0, checkin_date=None) -> None:
+        """只更新签到拥有的状态；记录和奖励由调用方在同一事务提交。"""
+        if not self.apply_balance_delta(conn, user.user_id, coins_delta=coins_delta,
+                                        premium_currency_delta=premium_delta):
+            raise ValueError("签到余额结算失败")
+        conn.execute("""UPDATE users SET consecutive_login_days=?, last_login_time=?,
+                     makeup_count_month=?, makeup_count=? WHERE user_id=?""",
+                     (user.consecutive_login_days, user.last_login_time,
+                      user.makeup_count_month, user.makeup_count, user.user_id))
+        if checkin_date is not None and self.daily_activity_enabled:
+            from ..services.daily_activity_service import record_event
+            record_event(conn, user.user_id, checkin_date.isoformat(), "signin", checkin_date.isoformat())
+
+    def settle_fishing(self, conn, before: User, after: User, *, caught: bool) -> None:
+        """在调用方事务内结算一竿，仅写钓鱼拥有的字段。"""
+        if not self.apply_balance_delta(
+            conn, before.user_id,
+            coins_delta=after.coins - before.coins,
+            premium_currency_delta=(after.premium_currency or 0) - (before.premium_currency or 0),
+        ):
+            raise ValueError("钓鱼余额结算失败")
+        counters = ("total_fishing_count", "total_weight_caught", "total_coins_earned")
+        states = ("fishing_zone_id", "current_bait_id", "bait_start_time",
+                  "equipped_rod_instance_id", "equipped_accessory_instance_id", "last_fishing_time")
+        clauses, values = [], []
+        for name in counters:
+            delta = getattr(after, name) - getattr(before, name)
+            if delta:
+                clauses.append(f"{name} = COALESCE({name}, 0) + ?")
+                values.append(delta)
+        for name in states:
+            if getattr(after, name) != getattr(before, name):
+                clauses.append(f"{name} = ?")
+                values.append(getattr(after, name))
+        if clauses:
+            conn.execute("UPDATE users SET " + ", ".join(clauses) + " WHERE user_id = ?",
+                         (*values, before.user_id))
+        if caught and self.daily_activity_enabled:
+            from ..services.daily_activity_service import record_event
+            from ..utils import get_today
+            record_event(conn, before.user_id, get_today().isoformat(), "fishing", uuid4().hex)
+
+    def update_nickname(self, user_id: str, nickname: str) -> bool:
+        with self.write_transaction() as conn:
+            return conn.execute(
+                "UPDATE users SET nickname = ? WHERE user_id = ?", (nickname, user_id)
+            ).rowcount == 1
+
+    def update_player_fields(self, user_id: str, fields: Dict[str, Any], *, conn=None) -> bool:
+        allowed = {
+            "nickname", "coins", "premium_currency", "total_fishing_count",
+            "total_weight_caught", "total_coins_earned", "consecutive_login_days",
+            "last_sicbo_time", "wipe_bomb_forecast", "last_steal_time", "aquarium_capacity", "showcase_signature", "exchange_account_status", "is_ai",
+            "current_title_id", "current_bait_id", "bait_start_time",
+            "equipped_rod_instance_id", "equipped_accessory_instance_id",
+            "fish_pond_capacity", "fishing_zone_id", "auto_fishing_enabled", "last_fishing_time",
+        }
+        if fields.keys() - allowed:
+            raise ValueError("Unsupported player field")
+        if not fields:
+            return self.check_exists(user_id)
+
+        assignments = [f"{name} = ?" for name in fields]
+        values = list(fields.values())
+        delta = 0
+        with (nullcontext(conn) if conn is not None else self.write_transaction()) as active:
+            if "coins" in fields:
+                row = active.execute("SELECT coins FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                if row is None:
+                    return False
+                delta = fields["coins"] - int(row[0] or 0)
+                assignments.append("max_coins = MAX(COALESCE(max_coins, 0), ?)")
+                values.append(fields["coins"])
+            updated = active.execute(
+                f"UPDATE users SET {', '.join(assignments)} WHERE user_id = ?",
+                (*values, user_id),
+            ).rowcount == 1
+        if updated and conn is None:
+            self.record_balance_statistics(user_id, delta, source="user_balance_update")
+        return updated
+
+    def apply_balance_delta(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        *,
+        coins_delta: int = 0,
+        premium_currency_delta: int = 0,
+        required_coins: int = 0,
+        required_premium_currency: int = 0,
+    ) -> bool:
+        """Apply a guarded balance update on the caller's transaction."""
+        coins_delta = int(coins_delta)
+        premium_currency_delta = int(premium_currency_delta)
+        return conn.execute(
+            """
+            UPDATE users
+            SET coins = COALESCE(coins, 0) + ?,
+                premium_currency = COALESCE(premium_currency, 0) + ?,
+                max_coins = MAX(COALESCE(max_coins, 0), COALESCE(coins, 0) + ?)
+            WHERE user_id = ?
+              AND COALESCE(coins, 0) >= ?
+              AND COALESCE(premium_currency, 0) >= ?
+              AND COALESCE(coins, 0) + ? >= 0
+              AND COALESCE(premium_currency, 0) + ? >= 0
+            """,
+            (
+                coins_delta, premium_currency_delta, coins_delta, str(user_id),
+                max(0, int(required_coins)), max(0, int(required_premium_currency)),
+                coins_delta, premium_currency_delta,
+            ),
+        ).rowcount == 1
+
+    def record_balance_statistics(self, user_id: str, coins_delta: int, *, source: str) -> None:
+        if not coins_delta or not self.statistics_repo:
+            return
         try:
-            with self._get_connection() as conn:
-                cursor = conn.cursor()
-                if _checkin_date is not None:
-                    cursor.execute("INSERT INTO check_ins(user_id, check_in_date) VALUES (?, ?)",
-                                   (user.user_id, _checkin_date))
-                    cursor.execute("""DELETE FROM check_ins WHERE user_id=? AND check_in_date NOT IN
-                        (SELECT check_in_date FROM check_ins WHERE user_id=? ORDER BY check_in_date DESC LIMIT 50)""",
-                        (user.user_id, user.user_id))
-                    cursor.execute("DELETE FROM check_ins WHERE check_in_date < ?",
-                                   (_checkin_date - timedelta(days=30),))
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (user.user_id,))
-                previous_row = cursor.fetchone()
-                if previous_row is not None:
-                    coin_delta = int(user.coins or 0) - int(previous_row[0] or 0)
-                cursor.execute(sql, tuple(values))
-                if cursor.rowcount == 0:
-                    logger.warning(f"尝试更新不存在的用户 {user.user_id}，将转为添加操作。")
-                    self.add(user) # 如果更新失败（比如用户不存在），则尝试添加
-                else:
-                    if _game_event in ("wipe", "wheel"):
-                        cursor.execute("""INSERT INTO achievement_counters(user_id, metric, value)
-                            VALUES (?, ?, 1) ON CONFLICT(user_id, metric)
-                            DO UPDATE SET value=value+1""", (user.user_id, _game_event + "_completed"))
-                    if _game_event and self.daily_activity_enabled:
-                        from ..services.daily_activity_service import record_event
-                        from ..utils import get_today
-                        record_event(conn, user.user_id, get_today().isoformat(), _game_event, uuid4().hex)
-                    if _checkin_date is not None and self.daily_activity_enabled:
-                        from ..services.daily_activity_service import record_event
-                        record_event(conn, user.user_id, _checkin_date.isoformat(),
-                                     "signin", _checkin_date.isoformat())
-                    conn.commit()
-            if coin_delta and self.statistics_repo:
-                self.statistics_repo.add_log(
-                    user_id=user.user_id,
-                    action_type="coin_earn" if coin_delta > 0 else "coin_spend",
-                    success=True,
-                    coin_amount=coin_delta,
-                    details={"source": "user_balance_update"},
-                )
-        except sqlite3.Error as e:
-            logger.error(f"更新用户 {user.user_id} 数据时发生数据库错误: {e}")
-            raise
+            self.statistics_repo.add_log(
+                user_id=str(user_id),
+                action_type="coin_earn" if coins_delta > 0 else "coin_spend",
+                success=True,
+                coin_amount=coins_delta,
+                details={"source": source},
+            )
+        except Exception as exc:
+            logger.error(f"已更新用户 {user_id} 余额，但记录货币统计日志失败: {exc}")
 
-    def update_with_game_event(self, user: User, metric: str) -> None:
-        if metric not in ("fishing", "wipe", "wheel"):
-            raise ValueError("unknown game event")
-        self.update(user, _game_event=metric)
-
-    def update_with_checkin(self, user: User, checkin_date) -> None:
-        self.update(user, _checkin_date=checkin_date)
+    def deduct_balance_up_to(self, user_id: str, amount: int, *, currency="coins") -> int:
+        """管理员批量扣款在事务内读取当前余额，至多扣到零。"""
+        if currency not in ("coins", "premium_currency") or amount < 0:
+            raise ValueError("无效的扣款参数")
+        with self.write_transaction() as conn:
+            row = conn.execute(f"SELECT {currency} FROM users WHERE user_id=?", (user_id,)).fetchone()
+            if row is None:
+                return 0
+            deduction = min(max(0, int(row[0] or 0)), int(amount))
+            kwargs = {"coins_delta" if currency == "coins" else "premium_currency_delta": -deduction}
+            if not self.apply_balance_delta(conn, user_id, **kwargs):
+                raise ValueError("管理员扣款失败")
+        if currency == "coins":
+            self.record_balance_statistics(user_id, -deduction, source="admin_deduction")
+        return deduction
 
     def adjust_balance(
         self,
@@ -233,54 +352,16 @@ class SqliteUserRepository(AbstractUserRepository):
         required_premium_currency: int = 0,
     ) -> bool:
         """Atomically adjust currencies without overwriting unrelated user fields."""
-        coins_delta = int(coins_delta)
-        premium_currency_delta = int(premium_currency_delta)
-        required_coins = max(0, int(required_coins))
-        required_premium_currency = max(0, int(required_premium_currency))
         try:
-            with self._get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    UPDATE users
-                    SET coins = coins + ?,
-                        premium_currency = premium_currency + ?,
-                        max_coins = MAX(COALESCE(max_coins, 0), coins + ?)
-                    WHERE user_id = ?
-                      AND COALESCE(coins, 0) >= ?
-                      AND COALESCE(premium_currency, 0) >= ?
-                      AND coins + ? >= 0
-                      AND premium_currency + ? >= 0
-                    """,
-                    (
-                        coins_delta,
-                        premium_currency_delta,
-                        coins_delta,
-                        str(user_id),
-                        required_coins,
-                        required_premium_currency,
-                        coins_delta,
-                        premium_currency_delta,
-                    ),
+            with self.write_transaction() as conn:
+                updated = self.apply_balance_delta(
+                    conn, user_id, coins_delta=coins_delta,
+                    premium_currency_delta=premium_currency_delta,
+                    required_coins=required_coins,
+                    required_premium_currency=required_premium_currency,
                 )
-                updated = cursor.rowcount == 1
-                if updated:
-                    conn.commit()
-            if updated and coins_delta and self.statistics_repo:
-                try:
-                    self.statistics_repo.add_log(
-                        user_id=str(user_id),
-                        action_type="coin_earn" if coins_delta > 0 else "coin_spend",
-                        success=True,
-                        coin_amount=coins_delta,
-                        details={"source": "atomic_balance_adjustment"},
-                    )
-                except Exception as log_error:
-                    # The currency update is already committed; a secondary
-                    # statistics failure must not interrupt reward settlement.
-                    logger.error(
-                        f"已更新用户 {user_id} 余额，但记录货币统计日志失败: {log_error}"
-                    )
+            if updated:
+                self.record_balance_statistics(user_id, int(coins_delta), source="atomic_balance_adjustment")
             return updated
         except sqlite3.Error as e:
             logger.error(f"原子更新用户 {user_id} 货币余额时发生数据库错误: {e}")

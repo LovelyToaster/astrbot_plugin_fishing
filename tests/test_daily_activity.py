@@ -106,10 +106,10 @@ class DailyActivityTests(unittest.TestCase):
             self.service.mark_notice_sent('u', self.day)
             self.assertEqual(self.service.pending_notices(), [])
 
-    def test_notice_scheduler_mentions_player_and_acknowledges(self):
+    def test_notice_job_mentions_player_and_acknowledges(self):
         tree = ast.parse((Path(__file__).parents[1] / 'main.py').read_text(encoding='utf-8'))
         plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'FishingPlugin')
-        method = next(node for node in plugin.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_daily_activity_notice_scheduler')
+        method = next(node for node in plugin.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_send_daily_activity_notices')
         module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
 
         class Chain:
@@ -119,8 +119,8 @@ class DailyActivityTests(unittest.TestCase):
                 self.chain.append(text)
                 return self
 
-        async def stop(_):
-            raise asyncio.CancelledError()
+        async def run_sync(callback, *args):
+            return callback(*args)
 
         sent, acknowledged = [], []
         async def send(origin, chain):
@@ -132,15 +132,15 @@ class DailyActivityTests(unittest.TestCase):
             pending_notices=lambda: [('u', self.day, 'group', 'player')],
             mark_notice_sent=lambda user, date: acknowledged.append((user, date)),
         )
-        owner = SimpleNamespace(daily_activity_enabled=True, daily_activity_service=service,
+        owner = SimpleNamespace(daily_activity_service=service, _daily_activity_last_cleanup=None,
+                                _scheduler=SimpleNamespace(run_sync=run_sync),
                                 context=SimpleNamespace(send_message=send))
-        namespace = {'asyncio': SimpleNamespace(sleep=stop), 'MessageChain': Chain,
+        namespace = {'MessageChain': Chain,
                      'Comp': SimpleNamespace(At=lambda qq: ('at', qq)),
                      'get_now': lambda: SimpleNamespace(date=lambda: self.day),
                      'logger': SimpleNamespace(warning=lambda *args: None)}
         exec(compile(module, 'main.py', 'exec'), namespace)
-        with self.assertRaises(asyncio.CancelledError):
-            namespace['_daily_activity_notice_scheduler'](owner).send(None)
+        asyncio.run(namespace['_send_daily_activity_notices'](owner))
         self.assertEqual(sent[0][0], 'group')
         self.assertEqual(sent[0][1][0], ('at', 'player'))
         self.assertIn('/日常 领取', sent[0][1][1])

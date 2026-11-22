@@ -43,18 +43,6 @@ class ExchangeService:
         """重置价格到初始值（管理员）"""
         return self.price_service.reset_prices_to_initial()
 
-    def update_daily_prices(self):
-        """更新每日价格"""
-        return self.price_service.update_daily_prices()
-
-    def start_daily_price_update_task(self):
-        """启动每日价格更新任务"""
-        return self.price_service.start_daily_price_update_task()
-
-    def stop_daily_price_update_task(self):
-        """停止每日价格更新任务"""
-        return self.price_service.stop_daily_price_update_task()
-
     # 账户管理相关方法
     def open_exchange_account(self, user_id: str) -> Dict[str, Any]:
         """开通交易所账户"""

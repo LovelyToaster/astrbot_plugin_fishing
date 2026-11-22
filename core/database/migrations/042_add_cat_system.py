@@ -90,11 +90,6 @@ def up(cursor: sqlite3.Cursor):
     """)
 
     cursor.execute("""
-        CREATE INDEX IF NOT EXISTS idx_cats_rarity
-        ON cats(rarity)
-    """)
-
-    cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_user_cat_instances_user
         ON user_cat_instances(user_id)
     """)

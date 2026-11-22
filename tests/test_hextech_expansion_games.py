@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 import sys
 import types
 import unittest
@@ -56,12 +57,28 @@ class FakeUserRepository:
         self.users = {user.user_id: user for user in users}
         self.updates = []
 
-    def get_by_id(self, user_id):
+    def get_by_id(self, user_id, *, conn=None):
         return self.users.get(user_id)
 
     def update(self, user):
         self.users[user.user_id] = user
         self.updates.append(user)
+
+    @contextmanager
+    def write_transaction(self):
+        yield None
+
+    def settle_social(self, conn, before, after, *, kind):
+        self.update(after)
+
+    def settle_wheel(self, conn, before, after, *, completed):
+        self.update(after)
+
+    def settle_wipe_bomb(self, conn, before, after, *, completed):
+        self.update(after)
+
+    def record_balance_statistics(self, *args, **kwargs):
+        pass
 
 
 class FakeInventoryRepository:
@@ -70,19 +87,19 @@ class FakeInventoryRepository:
         self.removed = []
         self.added = []
 
-    def get_fish_inventory(self, user_id):
+    def get_fish_inventory(self, user_id, *, conn=None):
         return list(self.inventories.get(user_id, []))
 
-    def get_user_equipped_accessory(self, _user_id):
+    def get_user_equipped_accessory(self, _user_id, *, conn=None):
         return None
 
-    def update_fish_quantity(self, user_id, fish_id, delta, quality_level=0, unit_value=None):
+    def update_fish_quantity(self, user_id, fish_id, delta, quality_level=0, unit_value=None, *, conn=None):
         self.removed.append((user_id, fish_id, delta, quality_level, unit_value))
 
-    def add_fish_to_inventory(self, user_id, fish_id, quantity=1, quality_level=0, unit_value=None):
+    def add_fish_to_inventory(self, user_id, fish_id, quantity=1, quality_level=0, unit_value=None, *, conn=None):
         self.added.append((user_id, fish_id, quantity, quality_level, unit_value))
 
-    def get_user_item_inventory(self, _user_id):
+    def get_user_item_inventory(self, _user_id, *, conn=None):
         return {}
 
 
@@ -98,7 +115,7 @@ class FakeTemplateRepository:
 
 
 class FakeBuffRepository:
-    def get_active_by_user_and_type(self, _user_id, _buff_type):
+    def get_active_by_user_and_type(self, _user_id, _buff_type, *, conn=None):
         return None
 
 
@@ -106,7 +123,7 @@ class FakeLogRepository:
     def __init__(self):
         self.wipe_logs = []
 
-    def add_wipe_bomb_log(self, entry):
+    def add_wipe_bomb_log(self, entry, *, conn=None):
         self.wipe_logs.append(entry)
 
 
@@ -116,11 +133,6 @@ class FakeHextechService:
 
     def get_selected_card(self, _actor_id):
         return self.card
-
-
-class NoopThreadPool:
-    def submit(self, *_args, **_kwargs):
-        return None
 
 
 def make_user(user_id, **values):
@@ -161,7 +173,7 @@ def make_service(users, inventories=None, fish=None, card=None, config=None):
     )
     service.statistics_repo = None
     service.hextech_service = FakeHextechService(card) if card is not None else None
-    service.thread_pool = NoopThreadPool()
+    service.register_background_submitter(lambda callback: None)
     return service
 
 

@@ -1,6 +1,5 @@
 from .account_lock import account_action
 import json
-import math
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
 
@@ -13,7 +12,7 @@ from ..repositories.abstract_repository import (
     AbstractItemTemplateRepository,
 )
 from .effect_manager import EffectManager
-from ..utils import calculate_after_refine
+from ..utils import calculate_after_refine, calculate_fish_unit_value, get_now, get_user_coins_chance_by_repo
 from .game_mechanics_service import GameMechanicsService
 
 
@@ -102,29 +101,7 @@ class InventoryService:
             return None
 
     def get_user_coins_chance(self, user_id: str) -> float:
-        """获取用户当前装备饰品带来的金币加成比例（例如 0.35 表示 +35%）"""
-        coins_chance = 0.0
-        try:
-            equipped_acc = self.inventory_repo.get_user_equipped_accessory(user_id)
-            if equipped_acc:
-                acc_template = self.item_template_repo.get_accessory_by_id(equipped_acc.accessory_id)
-                if acc_template:
-                    refined_coin_mod = calculate_after_refine(
-                        acc_template.bonus_coin_modifier,
-                        refine_level=equipped_acc.refine_level,
-                        rarity=acc_template.rarity
-                    )
-                    coins_chance += max(0.0, refined_coin_mod - 1.0)
-        except Exception as e:
-            logger.warning(f"获取用户 {user_id} 饰品金币加成失败: {e}")
-        return coins_chance
-
-    def calculate_fish_unit_value(self, base_value: int, quality_level: int = 0, coins_chance: float = 0.0) -> int:
-        """计算单条鱼包含品质（高品质翻倍）与金币加成后的确切单价"""
-        base_unit = base_value * (2 if quality_level == 1 else 1)
-        if coins_chance > 0:
-            return math.ceil(base_unit * (1.0 + coins_chance))
-        return base_unit
+        return get_user_coins_chance_by_repo(self.inventory_repo, self.item_template_repo, user_id)
 
     def get_user_fish_pond(self, user_id: str) -> Dict[str, Any]:
         """
@@ -136,7 +113,7 @@ class InventoryService:
         for item in inventory_items:
             fish_template = self.item_template_repo.get_fish_by_id(item.fish_id)
             if fish_template:
-                actual_value = item.unit_value or self.calculate_fish_unit_value(
+                actual_value = item.unit_value or calculate_fish_unit_value(
                     fish_template.base_value, item.quality_level, 0.0
                 )
                 sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
@@ -353,7 +330,7 @@ class InventoryService:
                 kept_groups.add(group)
                 sell_qty = max(0, item.quantity - keep_qty)
                 if sell_qty > 0:
-                    unit_val = item.unit_value or self.calculate_fish_unit_value(
+                    unit_val = item.unit_value or calculate_fish_unit_value(
                         fish_template.base_value, item.quality_level, 0.0
                     )
                     sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
@@ -447,7 +424,7 @@ class InventoryService:
             fish_id = item.fish_id
             fish_info = self.item_template_repo.get_fish_by_id(fish_id)
             if fish_info and fish_info.rarity == rarity:
-                unit_val = item.unit_value or self.calculate_fish_unit_value(
+                unit_val = item.unit_value or calculate_fish_unit_value(
                     fish_info.base_value, item.quality_level, 0.0
                 )
                 item_value = unit_val * item.quantity
@@ -551,7 +528,7 @@ class InventoryService:
         for item in fish_inventory:
             fish_template = self.item_template_repo.get_fish_by_id(item.fish_id)
             if fish_template and fish_template.rarity in unique_rarities:
-                unit_val = item.unit_value or self.calculate_fish_unit_value(
+                unit_val = item.unit_value or calculate_fish_unit_value(
                     fish_template.base_value, item.quality_level, 0.0
                 )
                 value = unit_val * item.quantity
@@ -677,7 +654,7 @@ class InventoryService:
             fish_id = item.fish_id
             fish_info = self.item_template_repo.get_fish_by_id(fish_id)
             if fish_info:
-                unit_val = item.unit_value or self.calculate_fish_unit_value(
+                unit_val = item.unit_value or calculate_fish_unit_value(
                     fish_info.base_value, item.quality_level, 0.0
                 )
                 fish_value = unit_val * item.quantity
@@ -811,77 +788,44 @@ class InventoryService:
         }
 
     def _auto_consume_money_bags(self, user) -> int:
-        """
-        自动消耗所有“钱袋”类道具（effect_type == "ADD_COINS"），返回获得金币总数。
-        不产生单独消息，直接修改用户金币并统计总额，用于砸锅卖铁聚合展示。
-        """
-        try:
-            # 获取用户道具持有情况与所有道具模板
-            user_items = self.inventory_repo.get_user_item_inventory(user.user_id)
-            all_items_tpl = self.item_template_repo.get_all_items()
-        except Exception:
-            return 0
+        result = self.open_all_money_bags(user.user_id)
+        latest = self.user_repo.get_by_id(user.user_id)
+        if latest:
+            user.coins = latest.coins
+        return int(result.get("total_gained", 0))
 
-        # 过滤出钱袋类可消耗道具
-        money_bag_templates = []
-        for tpl in all_items_tpl:
+    def _run_inventory_transaction(self, user_id, action, *args, postcommit_actions=None):
+        """装备、鱼饵和容量操作统一持有一笔资产事务。"""
+        with self.user_repo.write_transaction() as conn:
+            before = self.user_repo.get_by_id(user_id, conn=conn)
+            extra = {} if postcommit_actions is None else {"postcommit_actions": postcommit_actions}
+            result = action(user_id, *args, conn=conn, **extra)
+            after = self.user_repo.get_by_id(user_id, conn=conn)
+        if before and after:
+            self.user_repo.record_balance_statistics(
+                user_id, after.coins - before.coins, source="inventory",
+            )
+        for callback in postcommit_actions or ():
             try:
-                if getattr(tpl, "effect_type", None) == "ADD_COINS" and getattr(tpl, "is_consumable", False):
-                    money_bag_templates.append(tpl)
-            except Exception:
-                continue
-
-        if not money_bag_templates:
-            return 0
-
-        total_gained = 0
-        effect_handler = self.effect_manager.get_effect("ADD_COINS")
-        if not effect_handler:
-            return 0
-
-        for tpl in money_bag_templates:
-            qty = int(user_items.get(tpl.item_id, 0) or 0)
-            if qty <= 0:
-                continue
-            # 先扣减背包数量
-            try:
-                self.inventory_repo.decrease_item_quantity(user.user_id, tpl.item_id, qty)
-            except Exception:
-                # 若扣减失败，跳过该模板
-                continue
-            # 解析负载并应用效果，累计金币
-            try:
-                payload = json.loads(tpl.effect_payload or "{}")
-            except Exception:
-                payload = {}
-
-            try:
-                result = effect_handler.apply(user, tpl, payload, quantity=qty)
-                gained = int(result.get("coins_gained", 0) or 0)
-                total_gained += max(gained, 0)
-            except Exception:
-                # 某个模板应用失败，不影响其他模板
-                continue
-
-        # 最终确保用户数据已持久（effect 内已 update，这里稳健再更新一次）
-        try:
-            self.user_repo.update(user)
-        except Exception:
-            pass
-
-        return total_gained
+                callback()
+            except Exception as exc:
+                logger.warning(f"库存操作已提交，处理后续通知或统计失败: {exc}")
+        return result
 
     @account_action
     def sell_rod(self, user_id: str, rod_instance_id: int) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._sell_rod, rod_instance_id)
+
+    def _sell_rod(self, user_id: str, rod_instance_id: int, *, conn) -> Dict[str, Any]:
         """
         向系统出售指定的鱼竿。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证鱼竿是否属于该用户
-        user_rods = self.inventory_repo.get_user_rod_instances(user_id)
+        user_rods = self.inventory_repo.get_user_rod_instances(user_id, conn=conn)
         rod_to_sell = next((r for r in user_rods if r.rod_instance_id == rod_instance_id), None)
 
         if not rod_to_sell:
@@ -911,23 +855,28 @@ class InventoryService:
         if rod_to_sell.is_equipped:
             user.equipped_rod_instance_id = None
 
-        self.inventory_repo.delete_rod_instance(rod_instance_id)
+        self.inventory_repo.delete_rod_instance(rod_instance_id, conn=conn)
         user.coins += sell_price
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=sell_price):
+            raise ValueError("出售装备入账失败")
+        self.user_repo.update_player_fields(user_id, {"equipped_rod_instance_id": user.equipped_rod_instance_id}, conn=conn)
 
         return {"success": True, "message": f"成功出售鱼竿【{rod_template.name}】，获得 {sell_price} 金币"}
 
     @account_action
     def sell_all_rods(self, user_id: str) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._sell_all_rods)
+
+    def _sell_all_rods(self, user_id: str, *, conn) -> Dict[str, Any]:
         """
         向系统出售所有鱼竿。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取用户的鱼竿库存
-        user_rods = self.inventory_repo.get_user_rod_instances(user_id)
+        user_rods = self.inventory_repo.get_user_rod_instances(user_id, conn=conn)
         if not user_rods:
             return {"success": False, "message": "❌ 你没有可以卖出的鱼竿"}
 
@@ -953,24 +902,29 @@ class InventoryService:
         
         # 逐个删除可以卖出的鱼竿
         for rod_instance in rods_to_sell:
-            self.inventory_repo.delete_rod_instance(rod_instance.rod_instance_id)
+            self.inventory_repo.delete_rod_instance(rod_instance.rod_instance_id, conn=conn)
         
         # 更新用户金币
         user.coins += total_value
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=total_value):
+            raise ValueError("出售装备入账失败")
+        self.user_repo.update_player_fields(user_id, {"equipped_rod_instance_id": user.equipped_rod_instance_id}, conn=conn)
         return {"success": True, "message": f"💰 成功卖出 {len(rods_to_sell)} 根鱼竿，获得 {total_value} 金币"}
 
     @account_action
     def sell_accessory(self, user_id: str, accessory_instance_id: int) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._sell_accessory, accessory_instance_id)
+
+    def _sell_accessory(self, user_id: str, accessory_instance_id: int, *, conn) -> Dict[str, Any]:
         """
         向系统出售指定的饰品。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 1. 验证饰品是否属于该用户
-        user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
+        user_accessories = self.inventory_repo.get_user_accessory_instances(user_id, conn=conn)
         accessory_to_sell = next((a for a in user_accessories if a.accessory_instance_id == accessory_instance_id), None)
 
         if not accessory_to_sell:
@@ -999,22 +953,27 @@ class InventoryService:
         # 如果卖出的是当前装备的饰品，需要先卸下
         if accessory_to_sell.is_equipped:
             user.equipped_accessory_instance_id = None
-        self.inventory_repo.delete_accessory_instance(accessory_instance_id)
+        self.inventory_repo.delete_accessory_instance(accessory_instance_id, conn=conn)
         user.coins += sell_price
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=sell_price):
+            raise ValueError("出售装备入账失败")
+        self.user_repo.update_player_fields(user_id, {"equipped_accessory_instance_id": user.equipped_accessory_instance_id}, conn=conn)
         return {"success": True, "message": f"成功出售饰品【{accessory_template.name}】，获得 {sell_price} 金币"}
 
     @account_action
     def sell_all_accessories(self, user_id: str) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._sell_all_accessories)
+
+    def _sell_all_accessories(self, user_id: str, *, conn) -> Dict[str, Any]:
         """
         向系统出售所有饰品。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取用户的饰品库存
-        user_accessories = self.inventory_repo.get_user_accessory_instances(user_id)
+        user_accessories = self.inventory_repo.get_user_accessory_instances(user_id, conn=conn)
         if not user_accessories:
             return {"success": False, "message": "❌ 你没有可以卖出的饰品"}
 
@@ -1040,11 +999,13 @@ class InventoryService:
 
         # 逐个删除可以卖出的饰品
         for accessory_instance in accessories_to_sell:
-            self.inventory_repo.delete_accessory_instance(accessory_instance.accessory_instance_id)
+            self.inventory_repo.delete_accessory_instance(accessory_instance.accessory_instance_id, conn=conn)
         
         # 更新用户金币
         user.coins += total_value
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=total_value):
+            raise ValueError("出售装备入账失败")
+        self.user_repo.update_player_fields(user_id, {"equipped_accessory_instance_id": user.equipped_accessory_instance_id}, conn=conn)
 
         return {"success": True, "message": f"💰 成功卖出 {len(accessories_to_sell)} 件饰品，获得 {total_value} 金币"}
 
@@ -1066,10 +1027,13 @@ class InventoryService:
 
     @account_action
     def equip_item(self, user_id: str, instance_id: int, item_type: str) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._equip_item, instance_id, item_type)
+
+    def _equip_item(self, user_id: str, instance_id: int, item_type: str, *, conn) -> Dict[str, Any]:
         """
         装备一个物品（鱼竿或饰品）。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         equip_item_name = ""
@@ -1077,7 +1041,7 @@ class InventoryService:
         # 验证物品归属
         if item_type == "rod":
             # 获取目标实例并校验归属
-            target_instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, instance_id)
+            target_instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, instance_id, conn=conn)
             if not target_instance:
                 return {"success": False, "message": "❌ 鱼竿不存在或不属于你"}
             if target_instance.is_in_showcase:
@@ -1095,7 +1059,7 @@ class InventoryService:
             equip_item_name = self.item_template_repo.get_rod_by_id(equip_item_id).name
 
         elif item_type == "accessory":
-            instances = self.inventory_repo.get_user_accessory_instances(user_id)
+            instances = self.inventory_repo.get_user_accessory_instances(user_id, conn=conn)
             for instance in instances:
                 if instance.accessory_instance_id == instance_id:
                     equip_item_id = instance.accessory_id
@@ -1114,24 +1078,31 @@ class InventoryService:
         self.inventory_repo.set_equipment_status(
             user_id,
             rod_instance_id=user.equipped_rod_instance_id,
-            accessory_instance_id=user.equipped_accessory_instance_id
+            accessory_instance_id=user.equipped_accessory_instance_id,
+            conn=conn,
         )
         # 更新用户表
-        self.user_repo.update(user)
+        self.user_repo.update_player_fields(user_id, {
+            "equipped_rod_instance_id": user.equipped_rod_instance_id,
+            "equipped_accessory_instance_id": user.equipped_accessory_instance_id,
+        }, conn=conn)
 
         return {"success": True, "message": f"💫 装备 【{equip_item_name}】 成功！"}
 
     @account_action
     def use_bait(self, user_id: str, bait_id: int) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._use_bait, bait_id)
+
+    def _use_bait(self, user_id: str, bait_id: int, *, conn) -> Dict[str, Any]:
         """
         使用一个鱼饵。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 检查是否有此鱼饵
-        bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id)
+        bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
         if bait_inventory.get(bait_id, 0) <= 0:
             return {"success": False, "message": "你没有这个鱼饵"}
 
@@ -1141,9 +1112,11 @@ class InventoryService:
 
         # 更新用户当前鱼饵状态
         user.current_bait_id = bait_id
-        user.bait_start_time = datetime.now()
+        user.bait_start_time = get_now()
 
-        self.user_repo.update(user)
+        self.user_repo.update_player_fields(user_id, {
+            "current_bait_id": user.current_bait_id, "bait_start_time": user.bait_start_time,
+        }, conn=conn)
 
         return {"success": True, "message": f"💫 成功使用鱼饵【{bait_template.name}】"}
 
@@ -1161,11 +1134,15 @@ class InventoryService:
             "current_fish_count": sum(item.quantity for item in fish_inventory),
         }
 
+    @account_action
     def upgrade_fish_pond(self, user_id: str) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._upgrade_fish_pond)
+
+    def _upgrade_fish_pond(self, user_id: str, *, conn) -> Dict[str, Any]:
         """
         升级鱼塘容量。
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -1188,7 +1165,9 @@ class InventoryService:
         # 执行升级
         user.coins -= cost
         user.fish_pond_capacity = next_upgrade["to"]
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=-cost, required_coins=cost):
+            raise ValueError("鱼塘升级扣款失败")
+        self.user_repo.update_player_fields(user_id, {"fish_pond_capacity": user.fish_pond_capacity}, conn=conn)
 
         return {
             "success": True,
@@ -1198,6 +1177,9 @@ class InventoryService:
         }
     @account_action
     def refine(self, user_id, instance_id: int, item_type: str):
+        return self._run_inventory_transaction(user_id, self._refine, instance_id, item_type)
+
+    def _refine(self, user_id, instance_id: int, item_type: str, *, conn):
         """
         精炼鱼竿或饰品，提升其属性。
 
@@ -1207,7 +1189,7 @@ class InventoryService:
             item_type: 物品类型，"rod"或"accessory"
         """
         # 检查用户是否存在
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -1222,7 +1204,7 @@ class InventoryService:
         if item_type not in ["rod", "accessory"]:
             return {"success": False, "message": "❌ 不支持的精炼类型"}
 
-        config = self._get_item_config(item_type, instance_id, user_id)
+        config = self._get_item_config(item_type, instance_id, user_id, conn=conn)
         if not config["success"]:
             return config
 
@@ -1252,8 +1234,13 @@ class InventoryService:
 
         # 查找合适的消耗品进行精炼
         refine_result = self._find_refinement_candidate(
-            user, instance, same_items, refine_costs, id_field, item_type, success_rates
+            user, instance, same_items, refine_costs, id_field, item_type, success_rates, conn=conn
         )
+
+        if refine_result.get("destroyed"):
+            field = "equipped_rod_instance_id" if item_type == "rod" else "equipped_accessory_instance_id"
+            if getattr(user, field) == instance_id:
+                self.user_repo.update_player_fields(user_id, {field: None}, conn=conn)
 
         if not refine_result["success"]:
             # 如果是成功率失败，直接返回
@@ -1264,60 +1251,6 @@ class InventoryService:
 
         # 成功路径：直接返回结果，避免落入后续错误分支
         return refine_result
-
-        # 重构毁坏机制：根据稀有度调整毁坏概率
-        if instance.refine_level >= 6:
-            # 获取装备稀有度
-            rarity = template.rarity if hasattr(template, 'rarity') else 5
-            
-            # 根据稀有度设置毁坏概率：低星装备毁坏概率更低
-            if rarity <= 2:
-                destruction_chance = 0.1  # 1-2星：10%毁坏概率
-            elif rarity <= 4:
-                destruction_chance = 0.2  # 3-4星：20%毁坏概率
-            elif rarity <= 6:
-                destruction_chance = 0.25  # 5-6星：25%毁坏概率（降低了10%）
-            else:
-                destruction_chance = 0.4   # 7星+：40%毁坏概率（降低了10%）
-            
-            import random
-            if random.random() < destruction_chance:
-                # 根据稀有度设置保留概率：低星装备更容易保留
-                if rarity <= 2:
-                    survival_chance = 0.5  # 1-2星：50%概率保留
-                elif rarity <= 4:
-                    survival_chance = 0.3  # 3-4星：30%概率保留
-                else:
-                    survival_chance = 0.1  # 5星+：10%概率保留
-                
-                if random.random() < survival_chance:
-                    # 等级降1级，但保留装备
-                    instance.refine_level = max(1, instance.refine_level - 1)
-                    if item_type == "rod":
-                        self.inventory_repo.update_rod_instance(instance)
-                    else:  # accessory
-                        self.inventory_repo.update_accessory_instance(instance)
-                    
-                    return {
-                        "success": False,
-                        "message": f"💥 精炼失败！{item_name}等级降为 {instance.refine_level}，但装备得以保留！",
-                        "destroyed": False,
-                        "level_reduced": True,
-                        "new_refine_level": instance.refine_level
-                    }
-                else:
-                    # 完全毁坏装备
-                    if item_type == "rod":
-                        self.inventory_repo.delete_rod_instance(instance.rod_instance_id)
-                    else:  # accessory
-                        self.inventory_repo.delete_accessory_instance(instance.accessory_instance_id)
-                    
-                    return {
-                        "success": False,
-                        "message": f"💥 精炼失败！{item_name}在精炼过程中毁坏了！",
-                        "destroyed": True
-                    }
-
 
     def _get_refine_config_by_rarity(self, rarity: int, base_costs: dict) -> tuple:
         """
@@ -1430,10 +1363,10 @@ class InventoryService:
         else:
             return "normal"
 
-    def _get_item_config(self, item_type, instance_id, user_id) -> Dict[str, Any]:
+    def _get_item_config(self, item_type, instance_id, user_id, *, conn) -> Dict[str, Any]:
         """获取物品配置信息"""        
         if item_type == "rod":
-            instances = self.inventory_repo.get_user_rod_instances(user_id)
+            instances = self.inventory_repo.get_user_rod_instances(user_id, conn=conn)
             instance = next((i for i in instances if i.rod_instance_id == instance_id), None)
             if not instance:
                 return {"success": False, "message": "鱼竿不存在或不属于你"}
@@ -1441,7 +1374,7 @@ class InventoryService:
             # 锁定装备可以作为主装备精炼，但不能作为材料
 
             template = self.item_template_repo.get_rod_by_id(instance.rod_id)
-            same_items = self.inventory_repo.get_same_rod_instances(user_id, instance.rod_id)
+            same_items = self.inventory_repo.get_same_rod_instances(user_id, instance.rod_id, conn=conn)
 
             return {
                 "success": True,
@@ -1453,7 +1386,7 @@ class InventoryService:
             }
 
         else:  # accessory
-            instances = self.inventory_repo.get_user_accessory_instances(user_id)
+            instances = self.inventory_repo.get_user_accessory_instances(user_id, conn=conn)
             instance = next((i for i in instances if i.accessory_instance_id == instance_id), None)
             if not instance:
                 return {"success": False, "message": "饰品不存在或不属于你"}
@@ -1461,7 +1394,7 @@ class InventoryService:
             # 锁定装备可以作为主装备精炼，但不能作为材料
 
             template = self.item_template_repo.get_accessory_by_id(instance.accessory_id)
-            same_items = self.inventory_repo.get_same_accessory_instances(user_id, instance.accessory_id)
+            same_items = self.inventory_repo.get_same_accessory_instances(user_id, instance.accessory_id, conn=conn)
 
             return {
                 "success": True,
@@ -1472,7 +1405,7 @@ class InventoryService:
                 "id_field": "accessory_instance_id"
             }
 
-    def _find_refinement_candidate(self, user, instance, same_items, refine_costs, id_field, item_type, success_rates=None):
+    def _find_refinement_candidate(self, user, instance, same_items, refine_costs, id_field, item_type, success_rates=None, *, conn):
         """查找可用于精炼的候选物品"""
         refine_level_from = instance.refine_level
         min_cost = None
@@ -1538,12 +1471,13 @@ class InventoryService:
 
                     # 扣除金币
                     user.coins -= total_cost
-                    self.user_repo.update(user)
+                    if not self.user_repo.apply_balance_delta(conn, user.user_id, coins_delta=-total_cost, required_coins=total_cost):
+                        raise ValueError("精炼扣款失败")
                     # 消耗材料（候选）
                     if item_type == "rod":
-                        self.inventory_repo.delete_rod_instance(candidate.rod_instance_id)
+                        self.inventory_repo.delete_rod_instance(candidate.rod_instance_id, conn=conn)
                     else:
-                        self.inventory_repo.delete_accessory_instance(candidate.accessory_instance_id)
+                        self.inventory_repo.delete_accessory_instance(candidate.accessory_instance_id, conn=conn)
 
                     # 精炼失败时的三种结果：普通失败、降级失败、毁坏失败
                     failure_type = self._determine_failure_type(instance, template)
@@ -1551,7 +1485,7 @@ class InventoryService:
                     if failure_type == "downgrade":
                         # 降级失败：只有天命护符·神佑能防止降级
                         try:
-                            user_items = self.inventory_repo.get_user_item_inventory(user.user_id)
+                            user_items = self.inventory_repo.get_user_item_inventory(user.user_id, conn=conn)
                         except Exception:
                             user_items = {}
 
@@ -1581,7 +1515,7 @@ class InventoryService:
 
                         if chosen_tpl is not None:
                             # 自动消耗一个天命护符·神佑
-                            self.inventory_repo.decrease_item_quantity(user.user_id, chosen_tpl.item_id, 1)
+                            self.inventory_repo.decrease_item_quantity(user.user_id, chosen_tpl.item_id, 1, conn=conn)
                             return {
                                 "success": False,
                                 "message": f"🛡 {chosen_tpl.name} 生效！避免了等级降级。",
@@ -1592,9 +1526,9 @@ class InventoryService:
                         # 无天命护符：执行降级
                         instance.refine_level = max(1, instance.refine_level - 1)
                         if item_type == "rod":
-                            self.inventory_repo.update_rod_instance(instance)
+                            self.inventory_repo.update_rod_instance(instance, conn=conn)
                         else:
-                            self.inventory_repo.update_accessory_instance(instance)
+                            self.inventory_repo.update_accessory_instance(instance, conn=conn)
                         return {
                             "success": False,
                             "message": f"📉 精炼失败！{item_name_display}等级降为 {instance.refine_level}（已消耗材料与金币）。",
@@ -1608,7 +1542,7 @@ class InventoryService:
                     elif failure_type == "destruction":
                         # 毁坏失败：检查护符道具
                                 try:
-                                    user_items = self.inventory_repo.get_user_item_inventory(user.user_id)
+                                    user_items = self.inventory_repo.get_user_item_inventory(user.user_id, conn=conn)
                                 except Exception:
                                     user_items = {}
 
@@ -1660,14 +1594,14 @@ class InventoryService:
 
                                 if chosen_tpl is not None:
                                     # 自动消耗一个护符道具
-                                    self.inventory_repo.decrease_item_quantity(user.user_id, chosen_tpl.item_id, 1)
+                                    self.inventory_repo.decrease_item_quantity(user.user_id, chosen_tpl.item_id, 1, conn=conn)
                                     if chosen_mode == "downgrade":
                                         # 等级-1并保留
                                         instance.refine_level = max(1, instance.refine_level - 1)
                                         if item_type == "rod":
-                                            self.inventory_repo.update_rod_instance(instance)
+                                            self.inventory_repo.update_rod_instance(instance, conn=conn)
                                         else:
-                                            self.inventory_repo.update_accessory_instance(instance)
+                                            self.inventory_repo.update_accessory_instance(instance, conn=conn)
                                         return {
                                             "success": False,
                                             "message": f"🛡 {chosen_tpl.name} 生效（降级）！等级降为 {instance.refine_level}，本体保留。",
@@ -1688,7 +1622,7 @@ class InventoryService:
                                 # 若无护符道具，检查是否存在旧版Buff护符可抵消
                                 try:
                                     shield_buff = self.game_mechanics_service.buff_repo.get_active_by_user_and_type(
-                                        user.user_id, "REFINE_DESTRUCTION_SHIELD"
+                                        user.user_id, "REFINE_DESTRUCTION_SHIELD", conn=conn
                                     )
                                 except Exception:
                                     shield_buff = None
@@ -1703,19 +1637,19 @@ class InventoryService:
                                     if charges > 0:
                                         remaining = charges - 1
                                         if remaining <= 0:
-                                            self.game_mechanics_service.buff_repo.delete(shield_buff.id)
+                                            self.game_mechanics_service.buff_repo.delete(shield_buff.id, conn=conn)
                                         else:
                                             shield_payload.update({"charges": remaining, "mode": mode})
                                             shield_buff.payload = json.dumps(shield_payload)
-                                            self.game_mechanics_service.buff_repo.update(shield_buff)
+                                            self.game_mechanics_service.buff_repo.update(shield_buff, conn=conn)
                                         # 根据护符模式处理
                                         if mode == "downgrade":
                                             # 等级-1并保留
                                             instance.refine_level = max(1, instance.refine_level - 1)
                                             if item_type == "rod":
-                                                self.inventory_repo.update_rod_instance(instance)
+                                                self.inventory_repo.update_rod_instance(instance, conn=conn)
                                             else:
-                                                self.inventory_repo.update_accessory_instance(instance)
+                                                self.inventory_repo.update_accessory_instance(instance, conn=conn)
                                             return {
                                                 "success": False,
                                                 "message": f"🛡 精炼护符生效（降级）！等级降为 {instance.refine_level}，本体保留（剩余{remaining}）。",
@@ -1735,9 +1669,9 @@ class InventoryService:
 
                                 # 无护符：执行毁坏
                                 if item_type == "rod":
-                                    self.inventory_repo.delete_rod_instance(instance.rod_instance_id)
+                                    self.inventory_repo.delete_rod_instance(instance.rod_instance_id, conn=conn)
                                 else:
-                                    self.inventory_repo.delete_accessory_instance(instance.accessory_instance_id)
+                                    self.inventory_repo.delete_accessory_instance(instance.accessory_instance_id, conn=conn)
                                 return {
                                     "success": False,
                                     "message": f"💥 精炼失败！{item_name_display}在精炼过程中毁坏了！",
@@ -1756,7 +1690,7 @@ class InventoryService:
                         }
 
             # 执行精炼操作
-            is_first_infinite = self._perform_refinement(user, instance, candidate, new_refine_level, total_cost, item_type)
+            is_first_infinite = self._perform_refinement(user, instance, candidate, new_refine_level, total_cost, item_type, conn=conn)
             
             # 构建成功消息，包含耐久度信息
             if item_type == "rod":
@@ -1794,7 +1728,7 @@ class InventoryService:
         return {"success": False, "message": f"至少需要 {min_cost} 金币才能精炼，当前金币不足"}
 
     def _perform_refinement(
-        self, user, instance, candidate, new_refine_level, cost, item_type
+        self, user, instance, candidate, new_refine_level, cost, item_type, *, conn
     ):
         """执行精炼操作，返回是否首次获得无限耐久"""
         # 扣除金币
@@ -1849,44 +1783,39 @@ class InventoryService:
             if hasattr(instance, 'max_durability'):
                 instance.max_durability = new_max_durability
 
-        # 根据物品类型执行相应操作
-        atomic_refinement = getattr(self.inventory_repo, "complete_refinement", None)
-        if callable(atomic_refinement):
-            atomic_refinement(user.user_id, instance, candidate, cost, item_type, old_refine_level)
-            if cost and self.statistics_repo:
-                try:
-                    self.statistics_repo.add_log(
-                        user_id=user.user_id, action_type="coin_spend", success=True,
-                        coin_amount=-cost, details={"source": "user_balance_update"},
-                    )
-                except Exception:
-                    logger.warning("精炼成功，但金币统计记录写入失败", exc_info=True)
-            return is_first_infinite
-        if item_type == "rod":
-            self.inventory_repo.update_rod_instance(instance)
-            self.inventory_repo.delete_rod_instance(candidate.rod_instance_id)
-        else:  # accessory
-            self.inventory_repo.update_accessory_instance(instance)
-            self.inventory_repo.delete_accessory_instance(candidate.accessory_instance_id)
-
-        # 更新用户信息
-        self.user_repo.update(user)
-        
+        self.inventory_repo.complete_refinement(
+            user.user_id, instance, candidate, cost, item_type, old_refine_level, conn=conn,
+        )
         return is_first_infinite
 
     @account_action
     def use_item(self, user_id: str, item_id: int, quantity: int = 1) -> Dict[str, Any]:
+        if quantity <= 0:
+            return {"success": False, "message": "数量必须大于0"}
+        template = self.item_template_repo.get_item_by_id(item_id)
+        try:
+            effect = self.effect_manager.get_effect(template.effect_type) if template else None
+            if effect:
+                effect.prepare()
+            return self._run_inventory_transaction(
+                user_id, self._use_item, item_id, quantity, postcommit_actions=[],
+            )
+        except Exception as exc:
+            logger.error(f"使用道具结算失败 ({user_id}, {item_id}): {exc}")
+            return {"success": False, "message": "使用道具失败，请稍后重试"}
+
+    def _use_item(self, user_id: str, item_id: int, quantity: int = 1, *, conn=None, postcommit_actions=None) -> Dict[str, Any]:
         """
         使用一个或多个道具，并将效果处理委托给 EffectManager。
         """
         if quantity <= 0:
             return {"success": False, "message": "数量必须大于0"}
 
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
-        item_inventory = self.inventory_repo.get_user_item_inventory(user_id)
+        item_inventory = self.inventory_repo.get_user_item_inventory(user_id, conn=conn)
         available_quantity = item_inventory.get(item_id, 0)
         if available_quantity < quantity:
             return {"success": False, "message": f"你只有 {available_quantity} 个该道具，数量不足"}
@@ -1917,11 +1846,11 @@ class InventoryService:
             )
             
             # 传递 quantity 参数给效果处理器
-            result = effect_handler.apply(user, item_template, payload, quantity=quantity)
+            result = effect_handler.apply(user, item_template, payload, quantity=quantity, conn=conn, postcommit_actions=postcommit_actions)
 
             # 只有在效果处理成功时才消耗道具
             if result.get("success", False):
-                self.inventory_repo.decrease_item_quantity(user_id, item_id, quantity)
+                self.inventory_repo.decrease_item_quantity(user_id, item_id, quantity, conn=conn)
                 # 确保返回的消息包含道具名称和数量
                 final_message = f"成功使用了 {quantity} 个【{item_template.name}】！{result.get('message', '')}"
                 result["message"] = final_message
@@ -1932,10 +1861,13 @@ class InventoryService:
             return result
 
         except Exception as e:
+            if conn is not None:
+                raise
             # 异常处理，防止某个效果的bug导致整个流程中断
             # 在实际生产中，这里应该有更详细的日志记录
             return {"success": False, "message": f"使用道具时发生未知错误: {e}"}
 
+    @account_action
     def open_all_money_bags(self, user_id: str) -> Dict[str, Any]:
         """
         开启用户拥有的所有钱袋类道具（effect_type == "ADD_COINS" 且 is_consumable == True）
@@ -1984,32 +1916,14 @@ class InventoryService:
         opened_bags = 0
         bag_details = []
 
-        # 逐个开启钱袋
+        # 每种钱袋独立结算，失败不会消耗库存，也不会重复补偿。
         for tpl, quantity in owned_money_bags:
-            try:
-                # 消耗道具
-                self.inventory_repo.decrease_item_quantity(user_id, tpl.item_id, quantity)
-                
-                # 应用效果
-                payload = json.loads(tpl.effect_payload) if tpl.effect_payload else {}
-                result = effect_handler.apply(user, tpl, payload, quantity=quantity)
-                
-                if result.get("success", False):
-                    coins_gained = result.get("coins_gained", 0)
-                    total_gained += coins_gained
-                    opened_bags += quantity
-                    bag_details.append(f"  {tpl.name} x{quantity} → {coins_gained} 金币")
-                else:
-                    # 如果开启失败，恢复道具数量
-                    self.inventory_repo.increase_item_quantity(user_id, tpl.item_id, quantity)
-                    
-            except Exception as e:
-                # 如果开启失败，恢复道具数量
-                try:
-                    self.inventory_repo.increase_item_quantity(user_id, tpl.item_id, quantity)
-                except:
-                    pass
-                continue
+            result = self.use_item(user_id, tpl.item_id, quantity)
+            if result.get("success"):
+                coins_gained = int(result.get("coins_gained", 0))
+                total_gained += coins_gained
+                opened_bags += quantity
+                bag_details.append(f"  {tpl.name} x{quantity} → {coins_gained} 金币")
 
         # 构建返回消息
         if opened_bags == 0:
@@ -2026,16 +1940,20 @@ class InventoryService:
             "opened_bags": opened_bags
         }
 
+    @account_action
     def sell_item(self, user_id: str, item_id: int, quantity: int = 1) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._sell_item, item_id, quantity)
+
+    def _sell_item(self, user_id: str, item_id: int, quantity: int = 1, *, conn) -> Dict[str, Any]:
         """出售指定数量的道具，按照模板 cost 的一半计价（至少 1）。"""
         if quantity <= 0:
             return {"success": False, "message": "数量必须大于0"}
 
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
-        inv = self.inventory_repo.get_user_item_inventory(user_id)
+        inv = self.inventory_repo.get_user_item_inventory(user_id, conn=conn)
         owned_qty = inv.get(item_id, 0)
         if owned_qty <= 0:
             return {"success": False, "message": "❌ 你没有这个道具"}
@@ -2051,9 +1969,10 @@ class InventoryService:
         total = single_price * quantity
 
         # 扣减库存，增加金币
-        self.inventory_repo.decrease_item_quantity(user_id, item_id, quantity)
+        self.inventory_repo.decrease_item_quantity(user_id, item_id, quantity, conn=conn)
         user.coins += total
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=total):
+            raise ValueError("库存操作余额结算失败")
 
         return {
             "success": True,
@@ -2196,6 +2115,9 @@ class InventoryService:
     
     @account_action
     def repair_rod(self, user_id: str, rod_instance_id: int) -> Dict[str, Any]:
+        return self._run_inventory_transaction(user_id, self._repair_rod, rod_instance_id)
+
+    def _repair_rod(self, user_id: str, rod_instance_id: int, *, conn) -> Dict[str, Any]:
         """
         修复鱼竿耐久度，恢复到最大值。
 
@@ -2203,12 +2125,12 @@ class InventoryService:
             user_id: 用户ID
             rod_instance_id: 鱼竿实例ID
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取鱼竿实例
-        rod_instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, rod_instance_id)
+        rod_instance = self.inventory_repo.get_user_rod_instance_by_id(user_id, rod_instance_id, conn=conn)
         if not rod_instance:
             return {"success": False, "message": "鱼竿不存在或不属于你"}
 
@@ -2255,8 +2177,9 @@ class InventoryService:
         # 执行修复
         user.coins -= repair_cost
         rod_instance.current_durability = max_durability
-        self.inventory_repo.update_rod_instance(rod_instance)
-        self.user_repo.update(user)
+        self.inventory_repo.update_rod_instance(rod_instance, conn=conn)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=-repair_cost, required_coins=repair_cost):
+            raise ValueError("库存操作余额结算失败")
 
         return {
             "success": True,

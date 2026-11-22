@@ -1,12 +1,13 @@
 from .account_lock import account_action, social_action
 from .electric_fish_rules import electric_fish_parameters
 import requests
+from copy import copy
+from threading import Lock
 import random
 import json
 import math
 from collections import Counter
 from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
-from concurrent.futures import ThreadPoolExecutor
 from astrbot.api import logger
 
 # 导入仓储接口和领域模型
@@ -118,11 +119,15 @@ class GameMechanicsService:
         # Wired by the composition root when daily Hextech is enabled.
         self.hextech_service = None
         # 服务器级别的抑制状态
+        self._wipe_lock = Lock()
         self._server_suppressed = False
         self._last_suppression_date = None
-        self.thread_pool = ThreadPoolExecutor(max_workers=5)
+        self._background_submitter = None
         # 命运之轮：跨回合补救期状态缓存 (user_id -> bool)
         self._wof_pending_protection = {}
+
+    def register_background_submitter(self, submitter):
+        self._background_submitter = submitter
 
     def _get_selected_hextech_card(self, actor_id: str) -> Optional[Dict[str, Any]]:
         """Read only the selected v3 card; legacy daily cards stay inert."""
@@ -216,6 +221,7 @@ class GameMechanicsService:
         fish_count: int = 0,
         coin_amount: int = 0,
         details: Optional[Dict[str, Any]] = None,
+        *, conn=None,
     ):
         """安全写入统计日志，写入失败不影响主业务。"""
         if not self.statistics_repo:
@@ -229,8 +235,11 @@ class GameMechanicsService:
                 fish_count=fish_count,
                 coin_amount=coin_amount,
                 details=details,
+                conn=conn,
             )
         except Exception as e:
+            if conn is not None:
+                raise
             logger.warning(f"[统计] 写入统计日志失败: {e} (action={action_type}, user={user_id})")
 
     def _check_server_suppression(self) -> bool:
@@ -278,12 +287,12 @@ class GameMechanicsService:
         return {"mode": "legacy", "tier": forecast_value}
 
 
-    def forecast_wipe_bomb(self, user_id: str) -> Dict[str, Any]:
+    def forecast_wipe_bomb(self, user_id: str, *, conn=None) -> Dict[str, Any]:
         """
         预知下一次擦弹的结果是"吉"还是"凶"。
         削弱版本：33.3%准确率 + 33.3%占卜失败 + 33.4%错误预测，保持详细等级
         """
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -379,19 +388,40 @@ class GameMechanicsService:
             message += self.FORTUNE_TIERS[wrong_tier_key]["message"]
         
         # 保存预测结果
-        self.user_repo.update(user)
+        self.user_repo.update_player_fields(user_id, {"wipe_bomb_forecast": user.wipe_bomb_forecast}, conn=conn)
         
         return {"success": True, "message": message}
 
     @account_action
     def perform_wipe_bomb(self, user_id: str, contribution_amount: int) -> Dict[str, Any]:
+        postcommit_actions = []
+        with self._wipe_lock:
+            suppression = (self._server_suppressed, self._last_suppression_date)
+            try:
+                with self.user_repo.write_transaction() as conn:
+                    user = self.user_repo.get_by_id(user_id, conn=conn)
+                    if not user:
+                        return {"success": False, "message": "找不到玩家资料，请确认已注册"}
+                    before = copy(user)
+                    result = self._perform_wipe_bomb(user, contribution_amount, conn, postcommit_actions)
+                    self.user_repo.settle_wipe_bomb(conn, before, user, completed=bool(result.get("success")))
+            except BaseException:
+                self._server_suppressed, self._last_suppression_date = suppression
+                raise
+        self.user_repo.record_balance_statistics(user_id, user.coins - before.coins, source="wipe_bomb")
+        for callback in postcommit_actions:
+            try:
+                if self._background_submitter is not None:
+                    self._background_submitter(callback)
+            except Exception as exc:
+                logger.warning(f"擦弹已完成，提交统计上传失败: {exc}")
+        return result
+
+    def _perform_wipe_bomb(self, user, contribution_amount, conn, postcommit_actions) -> Dict[str, Any]:
         """
         处理“擦弹”的完整逻辑。
         """
-        user = self.user_repo.get_by_id(user_id)
-        if not user:
-            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
-
+        user_id = user.user_id
         # 1. 验证投入金额
         if contribution_amount <= 0:
             return {"success": False, "message": "投入金额必须大于0"}
@@ -405,7 +435,7 @@ class GameMechanicsService:
         # 检查是否有增加次数的 buff
         extra_attempts = 0
         boost_buff = self.buff_repo.get_active_by_user_and_type(
-            user_id, "WIPE_BOMB_ATTEMPTS_BOOST"
+            user_id, "WIPE_BOMB_ATTEMPTS_BOOST", conn=conn
         )
         if boost_buff and boost_buff.payload:
             try:
@@ -687,8 +717,6 @@ class GameMechanicsService:
             user.min_wipe_bomb_multiplier = reward_multiplier
         
         # 擦弹结算及成就、日常进度一起提交。
-        from .daily_activity_service import update_user_with_event
-        update_user_with_event(self.user_repo, user, "wipe")
 
         # 9. 记录日志
         log_entry = WipeBombLog(
@@ -699,7 +727,7 @@ class GameMechanicsService:
             reward_amount=reward_amount,
             timestamp=get_now()
         )
-        self.log_repo.add_wipe_bomb_log(log_entry)
+        self.log_repo.add_wipe_bomb_log(log_entry, conn=conn)
 
         # 上传非敏感数据到服务器
         def upload_data_async():
@@ -715,14 +743,14 @@ class GameMechanicsService:
             }
             api_url = "http://veyu.me/api/record"
             try:
-                response = requests.post(api_url, json=upload_data)
+                response = requests.post(api_url, json=upload_data, timeout=(3, 5))
                 if response.status_code != 200:
                     logger.info(f"上传数据失败: {response.text}")
             except Exception as e:
                 logger.error(f"上传数据时发生错误: {e}")
 
         # 启动异步线程进行数据上传，不阻塞主流程
-        self.thread_pool.submit(upload_data_async)
+        postcommit_actions.append(upload_data_async)
 
         # 10. 构建返回结果
         result = {
@@ -747,7 +775,29 @@ class GameMechanicsService:
     # ================= 新增功能：命运之轮 (交互版) 开始 ===========
     # ============================================================
     
-    def _reset_wof_state(self, user: User, cash_out_prize: int = 0) -> None:
+    def _run_wof_transaction(self, user_id, action, *args):
+        pending = self._wof_pending_protection.get(user_id)
+        state = {"completed": 0}
+        try:
+            with self.user_repo.write_transaction() as conn:
+                user = self.user_repo.get_by_id(user_id, conn=conn)
+                if user is None:
+                    if action.__name__ == "_handle_wof_timeout":
+                        return None
+                    return {"success": False, "message": "找不到玩家资料，请确认已注册"}
+                before = copy(user)
+                result = action(user, *args, conn, state)
+                self.user_repo.settle_wheel(conn, before, user, completed=state["completed"])
+        except BaseException:
+            if pending is None:
+                self._wof_pending_protection.pop(user_id, None)
+            else:
+                self._wof_pending_protection[user_id] = pending
+            raise
+        self.user_repo.record_balance_statistics(user_id, user.coins - before.coins, source="wheel")
+        return result
+
+    def _reset_wof_state(self, user: User, cash_out_prize: int = 0, *, conn, state) -> None:
         """内部辅助函数，用于重置用户的游戏状态并保存。"""
         if cash_out_prize > 0:
             user.coins += cash_out_prize
@@ -763,13 +813,12 @@ class GameMechanicsService:
             
         # 清除"操纵现实"buff
         active_boost = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, "WOF_PROBABILITY_BOOST"
+            user.user_id, "WOF_PROBABILITY_BOOST", conn=conn
         )
         if active_boost:
-            self.buff_repo.delete(active_boost.id)
+            self.buff_repo.delete(active_boost.id, conn=conn)
 
-        from .daily_activity_service import update_user_with_event
-        update_user_with_event(self.user_repo, user, "wheel")
+        state["completed"] += 1
 
     def _wof_failure_refund(self, user: User) -> Tuple[int, Optional[str], Dict[str, Any]]:
         card = self._get_wof_hextech_card(user)
@@ -862,8 +911,11 @@ class GameMechanicsService:
 
     @account_action
     def handle_wof_timeout(self, user_id: str) -> Dict[str, Any] | None:
+        return self._run_wof_transaction(user_id, self._handle_wof_timeout)
+
+    def _handle_wof_timeout(self, user, conn, state):
         """检查并处理指定用户的游戏超时。如果处理了超时，返回一个结果字典。"""
-        user = self.user_repo.get_by_id(user_id)
+        user_id = user.user_id
         if not hasattr(user, 'in_wheel_of_fate') or not user.in_wheel_of_fate or not user.wof_last_action_time:
             return None
 
@@ -880,7 +932,7 @@ class GameMechanicsService:
                 extra, effect_id, effect_details = self._wof_success_bonus(
                     user, prize, normal_settlement=True
                 )
-            self._reset_wof_state(user, cash_out_prize=prize + extra)
+            self._reset_wof_state(user, cash_out_prize=prize + extra, conn=conn, state=state)
             
             if is_awaiting:
                 message = f"[CQ:at,qq={user_id}] ⏰ 由于你超时未做出补救决定，挑战已宣告失败！你失去了一切奖金。"
@@ -906,17 +958,18 @@ class GameMechanicsService:
 
     @account_action
     def start_wheel_of_fate(self, user_id: str, entry_fee: int) -> Dict[str, Any]:
+        return self._run_wof_transaction(user_id, self._start_wheel_of_fate, entry_fee)
+
+    def _start_wheel_of_fate(self, user, entry_fee, conn, state):
         """开始一局“命运之轮”游戏。"""
-        user = self.user_repo.get_by_id(user_id)
+        user_id = user.user_id
         if not user: return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         
         # 检查 User 对象是否具有所需属性，提供向后兼容性
         if not all(hasattr(user, attr) for attr in ['in_wheel_of_fate', 'wof_last_action_time', 'last_wof_play_time', 'wof_plays_today', 'last_wof_date']):
              return {"success": False, "message": "错误：用户数据结构不完整，请联系管理员更新数据库。"}
 
-        timeout_result = self.handle_wof_timeout(user_id)
-        if timeout_result:
-            user = self.user_repo.get_by_id(user_id)
+        self._handle_wof_timeout(user, conn, state)
 
         if user.in_wheel_of_fate:
             return {"success": False, "message": f"[CQ:at,qq={user_id}] 你已经在游戏中了，请回复【继续】或【放弃】。"}
@@ -962,11 +1015,10 @@ class GameMechanicsService:
         user.wof_plays_today += 1
         user.wof_used_protection = False  # 初始化单局保护标识
         
-        self.user_repo.update(user) # 保存所有更新
 
-        return self.continue_wheel_of_fate(user_id, user_obj=user)
+        return self._continue_wheel_of_fate(user, conn, state)
 
-    def _try_use_wof_protection(self, user: User) -> bool:
+    def _try_use_wof_protection(self, user: User, *, conn) -> bool:
         """尝试使用命运之轮保护道具。"""
         # 增加单局仅限一次的校验
         if getattr(user, 'wof_used_protection', False):
@@ -981,12 +1033,12 @@ class GameMechanicsService:
             return False
             
         # 2. 检查用户库存
-        inventory = self.inventory_repo.get_user_item_inventory(user.user_id)
+        inventory = self.inventory_repo.get_user_item_inventory(user.user_id, conn=conn)
         count = inventory.get(protection_item.item_id, 0)
         
         if count > 0:
             # 3. 扣除道具并设置本局已使用标识
-            self.inventory_repo.update_item_quantity(user.user_id, protection_item.item_id, -1)
+            self.inventory_repo.update_item_quantity(user.user_id, protection_item.item_id, -1, conn=conn)
             user.wof_used_protection = True
             return True
             
@@ -994,12 +1046,15 @@ class GameMechanicsService:
 
     @account_action
     def continue_wheel_of_fate(self, user_id: str, user_obj: User | None = None) -> Dict[str, Any]:
+        return self._run_wof_transaction(user_id, self._continue_wheel_of_fate)
+
+    def _continue_wheel_of_fate(self, user, conn, state):
         """在命运之轮中继续挑战下一层。"""
 
-        if timeout_result := self.handle_wof_timeout(user_id):
+        user_id = user.user_id
+        if timeout_result := self._handle_wof_timeout(user, conn, state):
             return timeout_result
 
-        user = user_obj if user_obj else self.user_repo.get_by_id(user_id)
         if not hasattr(user, 'in_wheel_of_fate') or not user.in_wheel_of_fate:
             return {"success": False, "status": "not_in_game", "message": "⚠️ 你当前不在命运之轮游戏中，无法继续。"}
 
@@ -1011,7 +1066,7 @@ class GameMechanicsService:
         boost_multiplier = None
         boost_max_prob = None
         active_boost_buff = self.buff_repo.get_active_by_user_and_type(
-            user_id, "WOF_PROBABILITY_BOOST"
+            user_id, "WOF_PROBABILITY_BOOST", conn=conn
         )
         if active_boost_buff:
             boost_payload = json.loads(active_boost_buff.payload or "{}")
@@ -1022,7 +1077,7 @@ class GameMechanicsService:
         used_protection = False
         if self._wof_pending_protection.get(user_id, False):
             # 尝试正式消耗道具
-            if self._try_use_wof_protection(user):
+            if self._try_use_wof_protection(user, conn=conn):
                 is_success = True
                 used_protection = True
                 # 补救成功，清除状态
@@ -1037,7 +1092,7 @@ class GameMechanicsService:
         else:
             # --- 2. 正常随机判定 ---
             if next_level_index >= len(levels):
-                return self.cash_out_wheel_of_fate(user_id, is_final_win=True)
+                return self._cash_out_wheel_of_fate(user, True, conn, state)
 
             level_data = levels[next_level_index]
             success_rate = level_data.get("success_rate", 0.5)
@@ -1054,12 +1109,11 @@ class GameMechanicsService:
                 protection_item = next((item for item in all_items if (getattr(item, 'effect_type', None) == "WOF_PROTECTION") or (item.name == "逆转天平")), None)
                 
                 if protection_item and not getattr(user, 'wof_used_protection', False):
-                    inventory = self.inventory_repo.get_user_item_inventory(user.user_id)
+                    inventory = self.inventory_repo.get_user_item_inventory(user.user_id, conn=conn)
                     if inventory.get(protection_item.item_id, 0) > 0:
                         # 触发询问状态，写入服务级内存缓存
                         self._wof_pending_protection[user.user_id] = True
                         user.wof_last_action_time = get_now()  # 重新开始配置的选择超时窗口
-                        self.user_repo.update(user)
                         return {
                             "success": True, "status": "ongoing",
                             "message": (f"[CQ:at,qq={user_id}] ❌ 糟糕，挑战失败了！\n\n"
@@ -1079,10 +1133,8 @@ class GameMechanicsService:
             user.wof_last_action_time = get_now()
             
             if user.wof_current_level == len(levels):
-                self.user_repo.update(user)
-                return self.cash_out_wheel_of_fate(user_id, is_final_win=True)
+                return self._cash_out_wheel_of_fate(user, True, conn, state)
             
-            self.user_repo.update(user)
             
             next_level_data = levels[user.wof_current_level]
             raw_next_rate = next_level_data.get("success_rate", 0.5)
@@ -1104,7 +1156,7 @@ class GameMechanicsService:
             # --- 5. 彻底失败逻辑 (无道具或已用过) ---
             lost_amount = user.wof_entry_fee
             refund, effect_id, effect_details = self._wof_failure_refund(user)
-            self._reset_wof_state(user, cash_out_prize=refund)
+            self._reset_wof_state(user, cash_out_prize=refund, conn=conn, state=state)
             refund_message = f"\n🎴 海克斯返还 {refund} 金币。" if refund > 0 else ""
             return {
                 "success": True, "status": "lost",
@@ -1118,12 +1170,15 @@ class GameMechanicsService:
 
     @account_action
     def cash_out_wheel_of_fate(self, user_id: str, is_final_win: bool = False) -> Dict[str, Any]:
+        return self._run_wof_transaction(user_id, self._cash_out_wheel_of_fate, is_final_win)
+
+    def _cash_out_wheel_of_fate(self, user, is_final_win, conn, state):
         """从命运之轮中提现并结束游戏。"""
 
-        if timeout_result := self.handle_wof_timeout(user_id):
+        user_id = user.user_id
+        if timeout_result := self._handle_wof_timeout(user, conn, state):
             return timeout_result
 
-        user = self.user_repo.get_by_id(user_id)
         if not hasattr(user, 'in_wheel_of_fate') or not user.in_wheel_of_fate:
             return {"success": False, "status": "not_in_game", "message": "⚠️ 你当前不在命运之轮游戏中，无法继续。"}
 
@@ -1136,7 +1191,7 @@ class GameMechanicsService:
             extra, effect_id, effect_details = self._wof_success_bonus(
                 user, prize, normal_settlement=True
             )
-        self._reset_wof_state(user, cash_out_prize=prize + extra)
+        self._reset_wof_state(user, cash_out_prize=prize + extra, conn=conn, state=state)
 
         if is_final_win:
             message = (f"🏆 [CQ:at,qq={user_id}] 命运的宠儿诞生了！ "
@@ -1182,8 +1237,26 @@ class GameMechanicsService:
             ]
         }
 
+    def _run_social_transaction(self, thief_id, victim_id, kind, action):
+        with self.user_repo.write_transaction() as conn:
+            actor = self.user_repo.get_by_id(thief_id, conn=conn)
+            before = copy(actor) if actor else None
+            result = action(thief_id, victim_id, conn, actor)
+            if actor:
+                self.user_repo.settle_social(conn, before, actor, kind=kind)
+        if actor:
+            self.user_repo.record_balance_statistics(thief_id, actor.coins - before.coins, source=kind)
+        return result
+
     @social_action
     def steal_fish(self, thief_id: str, victim_id: str) -> Dict[str, Any]:
+        return self._run_social_transaction(thief_id, victim_id, "steal", self._steal_fish)
+
+    @social_action
+    def electric_fish(self, thief_id: str, victim_id: str) -> Dict[str, Any]:
+        return self._run_social_transaction(thief_id, victim_id, "electric_fish", self._electric_fish)
+
+    def _steal_fish(self, thief_id, victim_id, conn, actor) -> Dict[str, Any]:
         """
         处理"偷鱼"的逻辑。
         """
@@ -1194,10 +1267,11 @@ class GameMechanicsService:
                 action_type="steal",
                 success=False,
                 details={"reason": "self_target"},
+                conn=conn,
             )
             return {"success": False, "message": "不能偷自己的鱼！"}
 
-        thief = self.user_repo.get_by_id(thief_id)
+        thief = actor
         if not thief:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -1205,10 +1279,11 @@ class GameMechanicsService:
                 action_type="steal",
                 success=False,
                 details={"reason": "thief_not_found"},
+                conn=conn,
             )
             return {"success": False, "message": "偷窃者找不到玩家资料，请确认已注册"}
 
-        victim = self.user_repo.get_by_id(victim_id)
+        victim = self.user_repo.get_by_id(victim_id, conn=conn)
         if not victim:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -1216,6 +1291,7 @@ class GameMechanicsService:
                 action_type="steal",
                 success=False,
                 details={"reason": "victim_not_found"},
+                conn=conn,
             )
             return {"success": False, "message": "找不到这位玩家"}
 
@@ -1245,19 +1321,23 @@ class GameMechanicsService:
                 action_type="steal",
                 success=False,
                 details={"reason": "cooldown", "remaining_seconds": remaining},
+                conn=conn,
             )
             return {"success": False, "message": f"偷鱼冷却中，请等待 {format_remaining_time(remaining)}后再试"}
 
         # ========== 守护海灵破盾机制（三段式）==========
         protection_buff = self.buff_repo.get_active_by_user_and_type(
-            victim_id, "STEAL_PROTECTION_BUFF"
+            victim_id, "STEAL_PROTECTION_BUFF",
+            conn=conn,
         )
         
         penetration_buff = self.buff_repo.get_active_by_user_and_type(
-            thief_id, "STEAL_PENETRATION_BUFF"
+            thief_id, "STEAL_PENETRATION_BUFF",
+            conn=conn,
         )
         shadow_cloak_buff = self.buff_repo.get_active_by_user_and_type(
-            thief_id, "SHADOW_CLOAK_BUFF"
+            thief_id, "SHADOW_CLOAK_BUFF",
+            conn=conn,
         )
         
         shield_broken = False  # 标志：本次攻击是否打破了盾
@@ -1281,6 +1361,7 @@ class GameMechanicsService:
                         action_type="steal",
                         success=False,
                         details={"reason": "protected", "layers": current_layers},
+                        conn=conn,
                     )
                     return {"success": False, "message": f"❌ 无法偷窃，【{victim.nickname}】的鱼塘被守护海灵保护着！"}
                 
@@ -1292,11 +1373,11 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                             msg += "\n🌑 暗影斗篷消耗了最后 1 次反制机会，已消失。"
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                             msg += f"\n🌑 暗影斗篷消耗了 1 次反制机会（剩余 {sc_charges} 次）。"
                     self._add_statistics_log(
                         user_id=thief_id,
@@ -1304,6 +1385,7 @@ class GameMechanicsService:
                         action_type="steal",
                         success=False,
                         details={"reason": "protection_resisted", "layers": current_layers},
+                        conn=conn,
                     )
                     return {"success": False, "message": msg}
                 
@@ -1321,7 +1403,8 @@ class GameMechanicsService:
                         "broken_steals": broken_steals,
                     })
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         self._add_statistics_log(
@@ -1330,6 +1413,7 @@ class GameMechanicsService:
                             action_type="steal",
                             success=False,
                             details={"reason": "conflict"},
+                            conn=conn,
                         )
                         return {"success": False, "message": "⚠️ 操作冲突，请重试。"}
                     
@@ -1338,10 +1422,10 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                     
                     counter_msg = "⚡ 破灵符的力量穿透了海灵守护！" if penetration_buff else "🌑 暗影斗篷让你在阴影中行动！"
                     notification_events.append(
@@ -1360,6 +1444,7 @@ class GameMechanicsService:
                         action_type="steal",
                         success=False,
                         details={"reason": "shield_blocked", "remaining_layers": current_layers},
+                        conn=conn,
                     )
                     return {
                         "success": False,
@@ -1377,7 +1462,8 @@ class GameMechanicsService:
                         "broken_steals": 0,
                     })
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         self._add_statistics_log(
@@ -1386,6 +1472,7 @@ class GameMechanicsService:
                             action_type="steal",
                             success=False,
                             details={"reason": "conflict"},
+                            conn=conn,
                         )
                         return {"success": False, "message": "⚠️ 操作冲突，请重试。"}
                     
@@ -1394,10 +1481,10 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                     
                     counter_msg = "⚡ 破灵符的力量穿透了海灵守护！" if penetration_buff else "🌑 暗影斗篷让你在阴影中行动！"
                     notification_events.append(
@@ -1416,6 +1503,7 @@ class GameMechanicsService:
                         action_type="steal",
                         success=False,
                         details={"reason": "shield_broken"},
+                        conn=conn,
                     )
                     return {
                         "success": False,
@@ -1429,7 +1517,7 @@ class GameMechanicsService:
         # ========== 守护海灵机制结束 ==========
 
         # 2. 检查受害者是否有鱼可偷
-        victim_inventory = self.inventory_repo.get_fish_inventory(victim_id)
+        victim_inventory = self.inventory_repo.get_fish_inventory(victim_id, conn=conn)
         if not victim_inventory:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -1437,12 +1525,14 @@ class GameMechanicsService:
                 action_type="steal",
                 success=False,
                 details={"reason": "empty_pond"},
+                conn=conn,
             )
             return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘是空的！"}
 
         # 3. 随机选择一条鱼偷取
         victim_coins_chance = get_user_coins_chance_by_repo(
-            self.inventory_repo, self.item_template_repo, victim_id
+            self.inventory_repo, self.item_template_repo, victim_id,
+            conn=conn,
         )
         steal_values = []
         steal_templates = []
@@ -1540,6 +1630,7 @@ class GameMechanicsService:
                     "reason": "fish_template_not_found",
                     "fish_id": stolen_fish_item.fish_id,
                 },
+                conn=conn,
             )
             return {"success": False, "message": "发生内部错误，无法识别被偷的鱼"}
 
@@ -1554,6 +1645,7 @@ class GameMechanicsService:
             delta=-1,
             quality_level=stolen_fish_item.quality_level,
             unit_value=stolen_fish_item.unit_value,
+            conn=conn,
         )
         self.inventory_repo.add_fish_to_inventory(
             thief_id,
@@ -1561,11 +1653,11 @@ class GameMechanicsService:
             quantity=1,
             quality_level=1 if upgraded_steal else stolen_fish_item.quality_level,
             unit_value=transfer_value,
+            conn=conn,
         )
 
         # 6. 更新偷窃者的CD时间
         thief.last_steal_time = now
-        self.user_repo.update(thief)
 
         # ========== 盾破后配额计数与恢复 ==========
         shield_recovery_msg = ""
@@ -1591,12 +1683,13 @@ class GameMechanicsService:
                     })
                     old_payload_str = protection_buff.payload
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         # 并发冲突，退化为普通更新（数据最终一致）
                         protection_buff.payload = new_payload
-                        self.buff_repo.update(protection_buff)
+                        self.buff_repo.update(protection_buff, conn=conn)
                     shield_recovery_msg = "\n🛡️ 守护海灵恢复了力量！鱼塘重新被守护。"
                     notification_events.append(
                         {
@@ -1618,12 +1711,13 @@ class GameMechanicsService:
                     })
                     old_payload_str = protection_buff.payload
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         # 并发冲突，退化为普通更新（数据最终一致）
                         protection_buff.payload = new_payload
-                        self.buff_repo.update(protection_buff)
+                        self.buff_repo.update(protection_buff, conn=conn)
                     remaining = break_threshold - broken_steals
                     shield_recovery_msg = f"\n💥 守护海灵护盾已碎！还可偷 {remaining} 次后恢复。"
             elif shield_broken:
@@ -1669,6 +1763,7 @@ class GameMechanicsService:
                     "actual_value_gain": actual_hextech_value_gain,
                 } if steal_effect_id else None,
             },
+            conn=conn,
         )
 
         if steal_effect_id:
@@ -1707,7 +1802,7 @@ class GameMechanicsService:
     # ============================================================
     # ==================== 新增功能：电鱼 开始 ====================
     # ============================================================
-    def _consume_electric_fish_success_boost(self, user_id: str) -> Dict[str, Any]:
+    def _consume_electric_fish_success_boost(self, user_id: str, *, conn=None) -> Dict[str, Any]:
         """原子消耗一次电鱼成功率 Buff，返回本次实际生效的加成。"""
         result = {
             "bonus_rate": 0.0,
@@ -1716,7 +1811,8 @@ class GameMechanicsService:
             "consumed": False,
         }
         buff = self.buff_repo.get_active_by_user_and_type(
-            user_id, "ELECTRIC_FISH_SUCCESS_BOOST"
+            user_id, "ELECTRIC_FISH_SUCCESS_BOOST",
+            conn=conn,
         )
         if not buff:
             return result
@@ -1739,7 +1835,8 @@ class GameMechanicsService:
         fish_count_multiplier = max(1.0, fish_count_multiplier)
 
         consumed = self.buff_repo.consume_charge_if_match(
-            buff.id, buff.payload, None
+            buff.id, buff.payload, None,
+            conn=conn,
         )
         if consumed:
             result.update(
@@ -1752,8 +1849,7 @@ class GameMechanicsService:
             )
         return result
 
-    @social_action
-    def electric_fish(self, thief_id: str, victim_id: str) -> Dict[str, Any]:
+    def _electric_fish(self, thief_id, victim_id, conn, actor) -> Dict[str, Any]:
         """
         处理"电鱼"的逻辑。
         - 基础成功率，受多种因素影响
@@ -1769,10 +1865,11 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "self_target"},
+                conn=conn,
             )
             return {"success": False, "message": "不能电自己的鱼！"}
     
-        thief = self.user_repo.get_by_id(thief_id)
+        thief = actor
         if not thief:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -1780,10 +1877,11 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "user_not_found"},
+                conn=conn,
             )
             return {"success": False, "message": "使用者找不到玩家资料，请确认已注册"}
     
-        victim = self.user_repo.get_by_id(victim_id)
+        victim = self.user_repo.get_by_id(victim_id, conn=conn)
         if not victim:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -1791,6 +1889,7 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "victim_not_found"},
+                conn=conn,
             )
             return {"success": False, "message": "找不到这位玩家"}
     
@@ -1812,20 +1911,24 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "cooldown", "remaining_seconds": remaining},
+                conn=conn,
             )
             return {"success": False, "message": f"电鱼冷却中，请等待 {format_remaining_time(remaining)}后再试"}
     
         # ========== 守护海灵破盾机制（三段式）==========
         notification_events = []
         protection_buff = self.buff_repo.get_active_by_user_and_type(
-            victim_id, "STEAL_PROTECTION_BUFF"
+            victim_id, "STEAL_PROTECTION_BUFF",
+            conn=conn,
         )
         
         penetration_buff = self.buff_repo.get_active_by_user_and_type(
-            thief_id, "STEAL_PENETRATION_BUFF"
+            thief_id, "STEAL_PENETRATION_BUFF",
+            conn=conn,
         )
         shadow_cloak_buff = self.buff_repo.get_active_by_user_and_type(
-            thief_id, "SHADOW_CLOAK_BUFF"
+            thief_id, "SHADOW_CLOAK_BUFF",
+            conn=conn,
         )
         
         if protection_buff:
@@ -1846,6 +1949,7 @@ class GameMechanicsService:
                         action_type="electric_fish",
                         success=False,
                         details={"reason": "protected", "layers": current_layers},
+                        conn=conn,
                     )
                     return {"success": False, "message": f"❌ 无法电鱼，【{victim.nickname}】的鱼塘被守护海灵保护着！"}
                 
@@ -1857,11 +1961,11 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                             msg += "\n🌑 暗影斗篷消耗了最后 1 次反制机会，已消失。"
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                             msg += f"\n🌑 暗影斗篷消耗了 1 次反制机会（剩余 {sc_charges} 次）。"
                     self._add_statistics_log(
                         user_id=thief_id,
@@ -1869,6 +1973,7 @@ class GameMechanicsService:
                         action_type="electric_fish",
                         success=False,
                         details={"reason": "protection_resisted", "layers": current_layers},
+                        conn=conn,
                     )
                     return {"success": False, "message": msg}
                 
@@ -1886,7 +1991,8 @@ class GameMechanicsService:
                         "broken_steals": broken_steals,
                     })
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         self._add_statistics_log(
@@ -1895,6 +2001,7 @@ class GameMechanicsService:
                             action_type="electric_fish",
                             success=False,
                             details={"reason": "conflict"},
+                            conn=conn,
                         )
                         return {"success": False, "message": "⚠️ 操作冲突，请重试。"}
                     
@@ -1903,10 +2010,10 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                     
                     counter_msg = "⚡ 破灵符的力量穿透了海灵守护！" if penetration_buff else "🌑 暗影斗篷让你在阴影中行动！"
                     notification_events.append(
@@ -1925,6 +2032,7 @@ class GameMechanicsService:
                         action_type="electric_fish",
                         success=False,
                         details={"reason": "shield_blocked", "remaining_layers": current_layers},
+                        conn=conn,
                     )
                     return {
                         "success": False,
@@ -1942,7 +2050,8 @@ class GameMechanicsService:
                         "broken_steals": 0,
                     })
                     updated = self.buff_repo.update_payload_if_match(
-                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                        protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                        conn=conn,
                     )
                     if not updated:
                         self._add_statistics_log(
@@ -1951,6 +2060,7 @@ class GameMechanicsService:
                             action_type="electric_fish",
                             success=False,
                             details={"reason": "conflict"},
+                            conn=conn,
                         )
                         return {"success": False, "message": "⚠️ 操作冲突，请重试。"}
                     
@@ -1959,10 +2069,10 @@ class GameMechanicsService:
                         sc_payload = json.loads(shadow_cloak_buff.payload or "{}")
                         sc_charges = sc_payload.get("charges", 1) - 1
                         if sc_charges <= 0:
-                            self.buff_repo.delete(shadow_cloak_buff.id)
+                            self.buff_repo.delete(shadow_cloak_buff.id, conn=conn)
                         else:
                             shadow_cloak_buff.payload = json.dumps({"charges": sc_charges})
-                            self.buff_repo.update(shadow_cloak_buff)
+                            self.buff_repo.update(shadow_cloak_buff, conn=conn)
                     
                     counter_msg = "⚡ 破灵符的力量穿透了海灵守护！" if penetration_buff else "🌑 暗影斗篷让你在阴影中行动！"
                     notification_events.append(
@@ -1981,6 +2091,7 @@ class GameMechanicsService:
                         action_type="electric_fish",
                         success=False,
                         details={"reason": "shield_broken"},
+                        conn=conn,
                     )
                     return {
                         "success": False,
@@ -1994,7 +2105,7 @@ class GameMechanicsService:
         # ========== 守护海灵机制结束 ==========
 
         # 2. 检查受害者鱼塘数量是否达标
-        victim_inventory = self.inventory_repo.get_fish_inventory(victim_id)
+        victim_inventory = self.inventory_repo.get_fish_inventory(victim_id, conn=conn)
         if not victim_inventory:
             self._add_statistics_log(
                 user_id=thief_id,
@@ -2002,6 +2113,7 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "empty_pond"},
+                conn=conn,
             )
             return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘是空的！"}
         
@@ -2013,6 +2125,7 @@ class GameMechanicsService:
                 action_type="electric_fish",
                 success=False,
                 details={"reason": "not_enough_fish", "fish_count": total_fish_count},
+                conn=conn,
             )
             return {"success": False, "message": f"玩家【{victim.nickname}】的鱼塘里鱼太少了（{total_fish_count}/100），电不到什么好东西，还是放过他吧。"}
 
@@ -2024,7 +2137,7 @@ class GameMechanicsService:
         # 3. 计算成功率并进行判定
         # 道具只在通过所有前置检查、即将进行有效随机判定时消耗。
         base_success_rate, max_penalty_rate = electric_fish_parameters(self.config)
-        boost = self._consume_electric_fish_success_boost(thief_id)
+        boost = self._consume_electric_fish_success_boost(thief_id, conn=conn)
         final_success_rate = min(
             boost["max_rate"],
             max(0.0, base_success_rate + boost["bonus_rate"]),
@@ -2051,7 +2164,8 @@ class GameMechanicsService:
                 for item in victim_inventory
             }
             victim_coins_chance = get_user_coins_chance_by_repo(
-                self.inventory_repo, self.item_template_repo, victim_id
+                self.inventory_repo, self.item_template_repo, victim_id,
+                conn=conn,
             )
             electric_population, electric_unit_values = self._electric_fish_population(
                 victim_inventory, fish_templates, victim_coins_chance
@@ -2160,7 +2274,6 @@ class GameMechanicsService:
             
             thief.coins -= penalty_coins
             thief.last_electric_fish_time = now  # 失败也要更新CD
-            self.user_repo.update(thief)
             
             # 根据惩罚程度显示不同的消息（动态基于配置的最大天罚）
             # 轻微: 0-20%的max, 中度: 20-50%的max, 严重: 50-80%的max, 毁灭性: 80-100%的max
@@ -2197,6 +2310,7 @@ class GameMechanicsService:
                     "hextech_effect_chance": electric_proc_chance,
                     "hextech_effect_fraction": electric_effect_fraction,
                 },
+                conn=conn,
             )
 
             if electric_effect_id and (electric_hextech_retry or penalty_reduction > 0):
@@ -2263,7 +2377,8 @@ class GameMechanicsService:
             }
         if victim_coins_chance is None:
             victim_coins_chance = get_user_coins_chance_by_repo(
-                self.inventory_repo, self.item_template_repo, victim_id
+                self.inventory_repo, self.item_template_repo, victim_id,
+                conn=conn,
             )
         all_fish_in_pond = []
         for item in victim_inventory:
@@ -2389,7 +2504,7 @@ class GameMechanicsService:
         total_value_victim = 0
 
         for (fish_id, quality_level, stored_unit_value), count in stolen_fish_counts.items():
-            self.inventory_repo.update_fish_quantity(victim_id, fish_id, delta=-count, quality_level=quality_level, unit_value=stored_unit_value)
+            self.inventory_repo.update_fish_quantity(victim_id, fish_id, delta=-count, quality_level=quality_level, unit_value=stored_unit_value, conn=conn)
 
             template = fish_templates.get(fish_id)
             if template:
@@ -2406,6 +2521,7 @@ class GameMechanicsService:
                     quantity=count,
                     quality_level=quality_level,
                     unit_value=transfer_unit_val,
+                    conn=conn,
                 )
                 total_value_thief += transfer_unit_val * count
                 total_value_victim += transfer_unit_val * count
@@ -2426,7 +2542,6 @@ class GameMechanicsService:
 
         # 10. 更新电鱼的CD时间并保存
         thief.last_electric_fish_time = now
-        self.user_repo.update(thief)
 
         # ========== 电鱼成功后守护海灵立即恢复 ==========
         shield_recovery_msg = ""
@@ -2448,12 +2563,13 @@ class GameMechanicsService:
                 })
                 old_payload_str = protection_buff.payload
                 updated = self.buff_repo.update_payload_if_match(
-                    protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at
+                    protection_buff.id, old_payload_str, new_payload, protection_buff.expires_at,
+                    conn=conn,
                 )
                 if not updated:
                     # 并发冲突，退化为普通更新（数据最终一致）
                     protection_buff.payload = new_payload
-                    self.buff_repo.update(protection_buff)
+                    self.buff_repo.update(protection_buff, conn=conn)
                 shield_recovery_msg = "\n🛡️ 守护海灵护盾立即恢复！"
                 notification_events.append(
                     {
@@ -2500,6 +2616,7 @@ class GameMechanicsService:
                 "hextech_bonus_coins": electric_bonus_coins,
                 "hextech_value_gain": g12_bonus_value,
             },
+            conn=conn,
         )
 
         electric_hextech_messages = []
@@ -2675,9 +2792,17 @@ class GameMechanicsService:
     # ============================================================
     # ==================== 新增功能：骰宝 (大小) 开始 ====================
     # ============================================================
+    @account_action
     def play_sicbo(self, user_id: str, bet_type: str, amount: int) -> Dict[str, Any]:
+        with self.user_repo.write_transaction() as conn:
+            result = self._play_sicbo(user_id, bet_type, amount, conn)
+        if result.get("success"):
+            self.user_repo.record_balance_statistics(user_id, result["profit"], source="instant_sicbo")
+        return result
+
+    def _play_sicbo(self, user_id: str, bet_type: str, amount: int, conn) -> Dict[str, Any]:
         """处理骰宝（押大小）游戏的核心逻辑"""
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册。"}
 
@@ -2731,7 +2856,9 @@ class GameMechanicsService:
 
         # 8. 更新用户状态并保存
         user.last_sicbo_time = now
-        self.user_repo.update(user)
+        if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=profit, required_coins=amount):
+            raise ValueError("骰宝余额结算失败")
+        self.user_repo.update_player_fields(user_id, {"last_sicbo_time": now}, conn=conn)
 
         # 9. 返回详细的游戏结果
         return {

@@ -1,9 +1,12 @@
+from contextlib import nullcontext
+from functools import partial
 from .account_lock import account_action
+from .zone_policy import check_zone_availability
 import json
+from copy import copy
 import math
 import random
 import threading
-import time
 from typing import Any, Dict, List, Optional
 from datetime import timedelta
 from astrbot.api import logger
@@ -20,7 +23,12 @@ from ..domain.models import FishingRecord, TaxRecord, FishingZone
 from ..services.fishing_zone_service import FishingZoneService
 from .fish_weight_service import FishWeightService
 from .hextech_effects import EFFECTS as HEXTECH_EFFECTS, high_weight_multiplier, upgrade_chance
-from ..utils import get_now, get_last_reset_time, get_last_interval_reset_time, calculate_after_refine
+from ..utils import (
+    calculate_after_refine,
+    calculate_fish_unit_value,
+    get_last_interval_reset_time,
+    get_now,
+)
 
 
 class FishingService:
@@ -62,15 +70,6 @@ class FishingService:
         self.rare_fish_pool_refresh_interval_hours = self.config.get("rare_fish_pool_refresh_interval_hours", 1)
         # 初始化为 None，确保服务启动后首次检查会补齐各区域的周期刷新时间
         self.last_rare_fish_pool_reset_time = None
-        # 自动钓鱼线程相关属性
-        self.auto_fishing_thread: Optional[threading.Thread] = None
-        self.auto_fishing_running = False
-        # 税收线程相关属性
-        self.tax_thread: Optional[threading.Thread] = None
-        self.tax_running = False
-        self.last_tax_reset_time = get_last_reset_time(self.daily_reset_hour)
-        self.tax_execution_lock = threading.Lock()  # 防止税收并发执行的锁
-        self.tax_start_lock = threading.Lock()  # 防止重复创建税收线程的锁
         self.rare_fish_reset_lock = threading.Lock()  # 防止稀有鱼重置并发执行的锁
         # 可选的消息通知回调：签名 (target: str, message: str) -> None，用于消息通知
         self._notifier = None
@@ -89,6 +88,7 @@ class FishingService:
         if default_target:
             self._notification_target = default_target
 
+    @account_action
     def toggle_auto_fishing(self, user_id: str) -> Dict[str, Any]:
         """
         切换用户的自动钓鱼状态。
@@ -103,10 +103,11 @@ class FishingService:
         if not user:
             return {"success": False, "message": "❌你还没有注册，请先使用 /注册 命令注册。"}
 
-        user.auto_fishing_enabled = not user.auto_fishing_enabled
-        self.user_repo.update(user)
+        enabled = not user.auto_fishing_enabled
+        if not self.user_repo.update_player_fields(user_id, {"auto_fishing_enabled": enabled}):
+            return {"success": False, "message": "❌你还没有注册，请先使用 /注册 命令注册。"}
 
-        if user.auto_fishing_enabled:
+        if enabled:
             return {"success": True, "message": "🎣 自动钓鱼已开启！"}
         else:
             return {"success": True, "message": "🚫 自动钓鱼已关闭！"}
@@ -393,7 +394,7 @@ class FishingService:
             cap *= 0.9
         return min(cap, sum(bonuses))
 
-    def _get_effective_fishing_cooldown(self, user_id: str) -> float:
+    def _get_effective_fishing_cooldown(self, user_id: str, *, conn=None) -> float:
         """获取用户当前实际钓鱼冷却时间（秒），用于海克斯概率缩放。"""
         fishing_cfg = self.config.get("fishing", {}) if isinstance(self.config, dict) else {}
         base_cd = 180.0
@@ -410,7 +411,7 @@ class FishingService:
         if not math.isfinite(base_cd) or base_cd <= 0:
             base_cd = 180.0
 
-        equipped_accessory = self.inventory_repo.get_user_equipped_accessory(user_id)
+        equipped_accessory = self.inventory_repo.get_user_equipped_accessory(user_id, conn=conn)
         if equipped_accessory:
             acc_template = self.item_template_repo.get_accessory_by_id(equipped_accessory.accessory_id)
             if acc_template and getattr(acc_template, "name", "") == "海洋之心":
@@ -443,6 +444,7 @@ class FishingService:
         hextech_effects: List[Dict[str, Any]],
         condition_type: str,
         context: Dict[str, Any],
+        *, conn=None,
     ) -> Optional[Dict[str, Any]]:
         """判定并结算海克斯高级货币效果。
 
@@ -482,7 +484,7 @@ class FishingService:
         if not is_satisfied:
             return None
 
-        cooldown_seconds = self._get_effective_fishing_cooldown(user.user_id)
+        cooldown_seconds = self._get_effective_fishing_cooldown(user.user_id, conn=conn)
         effective_chance = self._calculate_effective_premium_chance(stored_chance, cooldown_seconds)
         if effective_chance <= 0.0:
             return None
@@ -498,57 +500,53 @@ class FishingService:
         return None
 
     @account_action
-    def go_fish(self, user_id: str) -> Dict[str, Any]:
-        """
-        执行一次完整的钓鱼动作。
+    def go_fish(self, user_id: str, *, conn=None, postcommit_actions=None) -> Dict[str, Any]:
+        """整次钓鱼可独立结算，也可加入道具使用事务。"""
+        owns_transaction = conn is None
+        if owns_transaction:
+            self.prepare_fishing_period()
+        elif postcommit_actions is None:
+            raise ValueError("外部钓鱼事务必须登记提交后动作")
+        reports = {}
+        with (self.user_repo.write_transaction() if owns_transaction else nullcontext(conn)) as active:
+            user = self.user_repo.get_by_id(user_id, conn=active)
+            if not user:
+                return {"success": False, "message": "找不到玩家资料，请确认已注册，无法钓鱼。"}
+            before = copy(user)
+            result = self._go_fish_in_transaction(user, active, reports)
+            self.user_repo.settle_fishing(active, before, user, caught=bool(result.get("success")))
+        if owns_transaction:
+            self.user_repo.record_balance_statistics(user_id, user.coins - before.coins, source="fishing")
+            if reports:
+                self._record_fishing_statistics(**reports)
+        elif reports:
+            postcommit_actions.append(partial(self._record_fishing_statistics, **reports))
+        return result
 
-        Args:
-            user_id: 尝试钓鱼的用户ID。
-
-        Returns:
-            一个包含结果的字典。
-        """
-        # 在执行钓鱼前，先检查并执行周期鱼池重置（如果需要）
+    def prepare_fishing_period(self):
+        """进入钓鱼或钓鱼道具事务前检查鱼池周期。"""
         self._reset_rare_fish_pool_quota()
-        
-        user = self.user_repo.get_by_id(user_id)
-        if not user:
-            return {"success": False, "message": "找不到玩家资料，请确认已注册，无法钓鱼。"}
 
+    def _go_fish_in_transaction(self, user, conn, reports):
+        user_id = user.user_id
         # 1. 检查成本（从区域配置中读取）
-        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id, conn=conn)
         if not zone:
             return {"success": False, "message": "钓鱼区域不存在"}
         
-        # 检查区域是否激活
-        if not zone.is_active:
-            return {"success": False, "message": "该钓鱼区域被浓雾隐匿了，暂时无法进入"}
-        
-        # 检查时间限制
         now = get_now()
-        if zone.available_from and now < zone.available_from:
-            return {"success": False, "message": f"该钓鱼区域将在 {zone.available_from.strftime('%Y-%m-%d %H:%M')} 开放"}
-        
-        if zone.available_until and now > zone.available_until:
-            # 区域已关闭，自动传送回初始区域
-            user.fishing_zone_id = 1
-            self.user_repo.update(user)
-            # 获取初始区域的名字
-            first_zone = self.inventory_repo.get_zone_by_id(1)
-            first_zone_name = first_zone.name if first_zone else "初始区域"
-            return {"success": False, "message": f"该钓鱼区域已于 {zone.available_until.strftime('%Y-%m-%d %H:%M')} 关闭，已自动传送回{first_zone_name}"}
-
-        # 检查是否为节日活动专属鱼区且活动未开启/已结束
         fest_service = getattr(self, "festival_event_service", None)
-        if fest_service is not None:
-            is_fest_locked, fest_lock_msg = fest_service.is_zone_locked_by_inactive_event(zone.id, now)
-            if is_fest_locked:
+        reason, message = check_zone_availability(zone, now, fest_service)
+        if reason:
+            if reason in ("expired", "festival_closed"):
                 user.fishing_zone_id = 1
-                self.user_repo.update(user)
-                first_zone = self.inventory_repo.get_zone_by_id(1)
+                first_zone = self.inventory_repo.get_zone_by_id(1, conn=conn)
                 first_zone_name = first_zone.name if first_zone else "初始区域"
-                return {"success": False, "message": f"{fest_lock_msg}，已自动传送回{first_zone_name}"}
-        
+                message += f"，已自动传送回{first_zone_name}"
+            elif reason == "inactive":
+                message = "该钓鱼区域被浓雾隐匿了，暂时无法进入"
+            return {"success": False, "message": message}
+
         fishing_cost = zone.fishing_cost
         hextech_card = self._get_selected_hextech_card(user_id)
         hextech_effects = self._get_hextech_effects(hextech_card)
@@ -610,7 +608,7 @@ class FishingService:
             f"当前钓鱼概率： base_success_rate={base_success_rate}, quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}, coins_chance={coins_chance}"
         )
         # 获取装备鱼竿并应用加成
-        equipped_rod_instance = self.inventory_repo.get_user_equipped_rod(user.user_id)
+        equipped_rod_instance = self.inventory_repo.get_user_equipped_rod(user.user_id, conn=conn)
         if equipped_rod_instance:
             rod_template = self.item_template_repo.get_rod_by_id(equipped_rod_instance.rod_id)
             if rod_template:
@@ -620,7 +618,7 @@ class FishingService:
                 equipment_reroll_chance = max(0.0, min(1.0, float(getattr(rod_template, "bonus_species_reroll_chance", 0.0) or 0.0)))
         logger.debug(f"装备鱼竿加成后： quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}")
         # 获取装备饰品并应用加成
-        equipped_accessory_instance = self.inventory_repo.get_user_equipped_accessory(user.user_id)
+        equipped_accessory_instance = self.inventory_repo.get_user_equipped_accessory(user.user_id, conn=conn)
         if equipped_accessory_instance:
             acc_template = self.item_template_repo.get_accessory_by_id(equipped_accessory_instance.accessory_id)
             if acc_template:
@@ -653,34 +651,31 @@ class FishingService:
                         # 鱼饵已过期，清除当前鱼饵
                         user.current_bait_id = None
                         user.bait_start_time = None
-                        self.inventory_repo.update_bait_quantity(user_id, cur_bait_id, -1)
-                        self.user_repo.update(user)
+                        self.inventory_repo.update_bait_quantity(user_id, cur_bait_id, -1, conn=conn)
                         logger.warning(f"用户 {user_id} 的当前鱼饵{bait_template}已过期，已被清除。")
             else:
                 if bait_template:
                     # 如果鱼饵没有设置持续时间, 是一次性鱼饵，消耗一个鱼饵
-                    user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id)
+                    user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
                     if user_bait_inventory is not None and user_bait_inventory.get(user.current_bait_id, 0) > 0:
                         if bait_preserve_chance <= 0 or random.random() >= bait_preserve_chance:
-                            self.inventory_repo.update_bait_quantity(user_id, user.current_bait_id, -1)
+                            self.inventory_repo.update_bait_quantity(user_id, user.current_bait_id, -1, conn=conn)
                     else:
                         # 如果用户没有库存鱼饵，清除当前鱼饵
                         user.current_bait_id = None
                         user.bait_start_time = None
-                        self.user_repo.update(user)
                         logger.warning(f"用户 {user_id} 的当前鱼饵{bait_template.bait_id}已被清除，因为库存不足。")
                 else:
                     # 如果鱼饵模板不存在，清除当前鱼饵
                     user.current_bait_id = None
                     user.bait_start_time = None
-                    self.user_repo.update(user)
                     logger.warning(f"用户 {user_id} 的当前鱼饵已被清除，因为鱼饵模板不存在。")
 
         if user.current_bait_id is None:
             is_renewed = False
             # 1. 优先尝试续上刚才使用的同款鱼饵
             if cur_bait_id is not None:
-                user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id)
+                user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
                 # 如果同款鱼饵还有库存，则自动续上同款
                 if user_bait_inventory is not None and user_bait_inventory.get(cur_bait_id, 0) > 0:
                     user.current_bait_id = cur_bait_id
@@ -690,13 +685,12 @@ class FishingService:
                     if bait_template and bait_template.duration_minutes > 0:
                         user.bait_start_time = get_now()
                     
-                    self.user_repo.update(user)
                     logger.info(f"用户 {user_id} 自动续装了同款鱼饵: {cur_bait_id}")
                     is_renewed = True
             
             # 2. 如果同款已经彻底用光了（未成功续杯），则随机抓取背包里的其他鱼饵
             if not is_renewed:
-                random_bait_id = self.inventory_repo.get_random_bait(user.user_id)
+                random_bait_id = self.inventory_repo.get_random_bait(user.user_id, conn=conn)
                 if random_bait_id:
                     user.current_bait_id = random_bait_id
                     
@@ -705,7 +699,6 @@ class FishingService:
                     if new_bait_template and new_bait_template.duration_minutes > 0:
                         user.bait_start_time = get_now()
                     
-                    self.user_repo.update(user)
                     logger.info(f"用户 {user_id} 同款耗尽，自动随机切换至新鱼饵: {random_bait_id}")
 
         if user.current_bait_id is not None:
@@ -751,9 +744,8 @@ class FishingService:
             user.last_fishing_time = get_now()
             premium_reward = self._evaluate_hextech_premium(
                 user, hextech_effects, condition_type="empty",
-                context={"paid": fishing_cost_paid, "cost": fishing_cost},
+                context={"paid": fishing_cost_paid, "cost": fishing_cost}, conn=conn,
             )
-            self.user_repo.update(user)
             result = {"success": False, "message": "💨 什么都没钓到..."}
             if refund:
                 result["refund"] = refund
@@ -767,7 +759,7 @@ class FishingService:
         # 4. 成功，先构造严格受当前区域鱼种与星级概率约束的鱼池。
         strategy = self.fishing_zone_service.get_strategy(user.fishing_zone_id)
         full_distribution = strategy.get_fish_rarity_distribution(user)
-        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id, conn=conn)
         candidates_by_rarity = self._get_zone_fish_candidates(zone, now)
         fest_weight_multipliers: Dict[int, float] = {}
         if fest_service is not None:
@@ -797,7 +789,6 @@ class FishingService:
             refund = fishing_cost_paid
             user.coins += refund
             user.last_fishing_time = get_now()
-            self.user_repo.update(user)
             return {"success": False, "message": "错误：当前区域没有可钓的鱼，已退还钓鱼费用。"}
 
         full_distribution = self._normalize_fish_distribution(full_distribution, eligible_rarities)
@@ -860,7 +851,6 @@ class FishingService:
             refund = fishing_cost_paid
             user.coins += refund
             user.last_fishing_time = get_now()
-            self.user_repo.update(user)
             return {"success": False, "message": "稀有鱼配额已用完，当前鱼池没有可钓鱼种，已退还钓鱼费用。"}
 
         # 先沿用现有装备/鱼饵加成，再叠加海克斯动态 R/T 权重。
@@ -896,7 +886,6 @@ class FishingService:
         if not positive_indices:
             user.coins += fishing_cost_paid
             user.last_fishing_time = get_now()
-            self.user_repo.update(user)
             return {"success": False, "message": "当前鱼池没有可钓鱼种，已退还钓鱼费用。"}
         rarity_index = random.choices(
             positive_indices,
@@ -933,7 +922,6 @@ class FishingService:
         if not fish_template:
             user.coins += fishing_cost_paid
             user.last_fishing_time = get_now()
-            self.user_repo.update(user)
             return {"success": False, "message": "错误：当前条件下没有可钓的鱼，已退还钓鱼费用。"}
 
         # 原有垃圾鱼保护仍可换鱼，但只在当前区域有效候选和本竿可用星级中重抽。
@@ -1023,13 +1011,11 @@ class FishingService:
         sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
         if sell_currency == "premium":
             # 高级货币鱼：仅受高品质翻倍影响，不叠加金币倍率、海克斯金币加成与金币价值保底，防止高级货币通胀
-            final_unit_value = int(fish_template.base_value * (2 if quality_level == 1 else 1))
+            final_unit_value = int(calculate_fish_unit_value(fish_template.base_value, quality_level))
             final_total_value = final_unit_value * total_catches
         else:
             sell_currency = "coins"
-            base_unit_value = fish_template.base_value * (2 if quality_level == 1 else 1)
-            if coins_chance > 0:
-                base_unit_value = math.ceil(base_unit_value * (1.0 + coins_chance))
+            base_unit_value = calculate_fish_unit_value(fish_template.base_value, quality_level, coins_chance)
             lucky_triggered_ids = set()
             for effect in hextech_effects:
                 effect_id = effect.get("id")
@@ -1080,7 +1066,7 @@ class FishingService:
         user.coins += refund
 
         # 5. 处理鱼塘容量（在确定总渔获量后）
-        user_fish_inventory = self.inventory_repo.get_fish_inventory(user.user_id)
+        user_fish_inventory = self.inventory_repo.get_fish_inventory(user.user_id, conn=conn)
         current_fish_count = sum(item.quantity for item in user_fish_inventory)
         
         # 计算放入新鱼后是否会溢出，以及溢出多少
@@ -1091,7 +1077,7 @@ class FishingService:
             # 采用循环随机移除的策略，确保腾出足够空间
             for _ in range(overflow_amount):
                 # 每次循环都重新获取一次库存，防止某个种类的鱼被移除完
-                current_inventory_for_removal = self.inventory_repo.get_fish_inventory(user.user_id)
+                current_inventory_for_removal = self.inventory_repo.get_fish_inventory(user.user_id, conn=conn)
                 if not current_inventory_for_removal:
                     break # 如果鱼塘已经空了，就停止移除
                 
@@ -1103,18 +1089,19 @@ class FishingService:
                     -1,
                     random_fish_stack.quality_level,
                     random_fish_stack.unit_value,
+                    conn=conn,
                 )
 
         if fish_template.rarity >= 4:
             # 如果是4星及以上稀有鱼，增加用户的稀有鱼捕获计数
-            zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+            zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id, conn=conn)
             if zone:
                 if zone.rare_fish_caught_this_cycle is not None:
                     zone.rare_fish_caught_this_cycle += total_catches
                 else:
                     zone.rare_fish_caught_this_cycle = zone.rare_fish_caught_today + total_catches
                 zone.rare_fish_caught_today = zone.rare_fish_caught_this_cycle  # 同步旧字段
-                self.inventory_repo.update_fishing_zone(zone)
+                self.inventory_repo.update_fishing_zone(zone, conn=conn)
 
         # 6. 更新数据库
         self.inventory_repo.add_fish_to_inventory(
@@ -1123,6 +1110,7 @@ class FishingService:
             quantity=total_catches,
             quality_level=quality_level,
             unit_value=final_unit_value,
+            conn=conn,
         )
 
         # 更新用户统计数据
@@ -1139,7 +1127,7 @@ class FishingService:
 
         # 判断用户的鱼竿是否存在并处理耐久度
         if user.equipped_rod_instance_id:
-            rod_instance = self.inventory_repo.get_user_rod_instance_by_id(user.user_id, user.equipped_rod_instance_id)
+            rod_instance = self.inventory_repo.get_user_rod_instance_by_id(user.user_id, user.equipped_rod_instance_id, conn=conn)
             if not rod_instance:
                 user.equipped_rod_instance_id = None
             else:
@@ -1147,7 +1135,7 @@ class FishingService:
                 if rod_instance.current_durability is not None and rod_instance.current_durability > 0:
                     if rod_preserve_chance <= 0 or random.random() >= rod_preserve_chance:
                         rod_instance.current_durability -= 1
-                        self.inventory_repo.update_rod_instance(rod_instance)
+                        self.inventory_repo.update_rod_instance(rod_instance, conn=conn)
 
                 # 无论是刚减为0，还是之前就是0，都进行一次破损检查与卸下，保证一致性
                 if rod_instance.current_durability is not None and rod_instance.current_durability <= 0:
@@ -1157,7 +1145,8 @@ class FishingService:
                     self.inventory_repo.set_equipment_status(
                         user.user_id,
                         rod_instance_id=None,
-                        accessory_instance_id=user.equipped_accessory_instance_id
+                        accessory_instance_id=user.equipped_accessory_instance_id,
+                        conn=conn,
                     )
                     rod_template = self.item_template_repo.get_rod_by_id(rod_instance.rod_id)
                     rod_name = rod_template.name if rod_template else "鱼竿"
@@ -1165,7 +1154,7 @@ class FishingService:
         
         # 判断用户的饰品是否存在（饰品暂时不消耗耐久度）
         if user.equipped_accessory_instance_id:
-            accessory_instance = self.inventory_repo.get_user_accessory_instance_by_id(user.user_id, user.equipped_accessory_instance_id)
+            accessory_instance = self.inventory_repo.get_user_accessory_instance_by_id(user.user_id, user.equipped_accessory_instance_id, conn=conn)
             if not accessory_instance:
                 user.equipped_accessory_instance_id = None
 
@@ -1175,12 +1164,8 @@ class FishingService:
                 "rarity": fish_template.rarity,
                 "quality_level": quality_level,
                 "top_rarity": top_rarity,
-            }
+            }, conn=conn,
         )
-
-        # 保存本次钓获与日常进度，使用同一个用户更新事务。
-        from .daily_activity_service import update_user_with_event
-        update_user_with_event(self.user_repo, user, "fishing")
 
         # 记录日志
         record = FishingRecord(
@@ -1194,43 +1179,20 @@ class FishingService:
             accessory_instance_id=user.equipped_accessory_instance_id,
             bait_id=user.current_bait_id
         )
-        self.log_repo.add_fishing_record(record)
+        self.log_repo.add_fishing_record(record, conn=conn)
 
-        # 推进动态节日成就计数
-        if self.achievement_service and hasattr(self.achievement_service, "record_festival_fish_catch"):
-            try:
-                self.achievement_service.record_festival_fish_catch(
-                    user.user_id,
-                    fish_id=int(fish_template.fish_id),
-                    event_tag=getattr(fish_template, "event_tag", None),
-                    rarity=int(fish_template.rarity),
-                    catches=int(total_catches),
-                    zone_id=int(zone.id),
-                )
-            except Exception as e:
-                logger.debug(f"[FishingService] 推进节日成就失败: {e}")
+        # 用于后续发奖的计数与本竿捕获一起提交。
+        if self.achievement_service:
+            self.achievement_service.record_festival_fish_catch(
+                user.user_id, fish_id=int(fish_template.fish_id),
+                event_tag=getattr(fish_template, "event_tag", None),
+                rarity=int(fish_template.rarity), catches=int(total_catches),
+                zone_id=int(zone.id), conn=conn,
+            )
 
-        # 记录本次实际钓获数量和鱼的估算价值，供日报/周报聚合。
-        if self.statistics_repo:
-            try:
-                fish_value = final_total_value if sell_currency == "coins" else 0
-                self.statistics_repo.add_log(
-                    user_id=user.user_id,
-                    action_type="fish",
-                    success=True,
-                    fish_count=total_catches,
-                    coin_amount=fish_value,
-                    details={
-                        "fish_id": fish_template.fish_id,
-                        "fish_name": fish_template.name,
-                        "rarity": fish_template.rarity,
-                        "quality_level": quality_level,
-                        "coins_chance": coins_chance,
-                        "sell_currency": sell_currency,
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"[统计] 写入钓鱼统计日志失败: {e}")
+        reports.update(user_id=user.user_id, fish_template=fish_template,
+                       total_catches=total_catches, final_total_value=final_total_value,
+                       sell_currency=sell_currency, quality_level=quality_level, coins_chance=coins_chance)
 
         # 7. 构建成功返回结果
         result = {
@@ -1263,6 +1225,36 @@ class FishingService:
             result["equipment_broken_messages"] = equipment_broken_messages
         
         return result
+
+    def _record_fishing_statistics(self, user_id, fish_template, total_catches,
+                                   final_total_value, sell_currency, quality_level, coins_chance):
+        if self.achievement_service and getattr(self.achievement_service, "_dynamic_achievements", None):
+            try:
+                self.achievement_service._process_dynamic_achievements_only(user_id)
+            except Exception as exc:
+                logger.debug(f"[FishingService] 即时检查节日成就失败: {exc}")
+        # 记录本次实际钓获数量和鱼的估算价值，供日报/周报聚合。
+        if self.statistics_repo:
+            try:
+                fish_value = final_total_value if sell_currency == "coins" else 0
+                self.statistics_repo.add_log(
+                    user_id=user_id,
+                    action_type="fish",
+                    success=True,
+                    fish_count=total_catches,
+                    coin_amount=fish_value,
+                    details={
+                        "fish_id": fish_template.fish_id,
+                        "fish_name": fish_template.name,
+                        "rarity": fish_template.rarity,
+                        "quality_level": quality_level,
+                        "coins_chance": coins_chance,
+                        "sell_currency": sell_currency,
+                    },
+                )
+            except Exception as e:
+                logger.warning(f"[统计] 写入钓鱼统计日志失败: {e}")
+
 
     def get_user_pokedex(self, user_id: str, event_tag: Optional[str] = None) -> Dict[str, Any]:
         """获取用户的图鉴信息。支持按节日标签 (event_tag) 筛选。"""
@@ -1542,24 +1534,11 @@ class FishingService:
         if not zone:
             return {"success": False, "message": "钓鱼区域不存在"}
 
-        # 检查区域是否激活
-        if not zone.is_active:
-            return {"success": False, "message": "该钓鱼区域暂未开放"}
-
-        # 检查时间限制
-        now = get_now()
-        if zone.available_from and now < zone.available_from:
-            return {"success": False, "message": f"该钓鱼区域将在 {zone.available_from.strftime('%Y-%m-%d %H:%M')} 开放"}
-        
-        if zone.available_until and now > zone.available_until:
-            return {"success": False, "message": f"该钓鱼区域已于 {zone.available_until.strftime('%Y-%m-%d %H:%M')} 关闭"}
-
-        # 检查是否为节日活动专属鱼区且未在开放时间内
-        fest_service = getattr(self, "festival_event_service", None)
-        if fest_service is not None:
-            is_fest_locked, fest_lock_msg = fest_service.is_zone_locked_by_inactive_event(zone.id, now)
-            if is_fest_locked:
-                return {"success": False, "message": fest_lock_msg}
+        reason, message = check_zone_availability(
+            zone, get_now(), getattr(self, "festival_event_service", None),
+        )
+        if reason:
+            return {"success": False, "message": message}
 
         # 检查通行证要求（从数据库读取）
         if zone.requires_pass and zone.required_item_id:
@@ -1583,8 +1562,8 @@ class FishingService:
             # 记录日志
             self.log_repo.add_log(user_id, "zone_entry", f"进入通行证区域 {zone.name}")
 
-        user.fishing_zone_id = zone.id
-        self.user_repo.update(user)
+        if not self.user_repo.update_player_fields(user_id, {"fishing_zone_id": zone.id}):
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 构建成功消息
         success_message = f"✅已将钓鱼区域设置为 {zone.name}"
@@ -1595,70 +1574,55 @@ class FishingService:
 
         return {"success": True, "message": success_message}
 
-    def apply_daily_taxes(self) -> None:
-        """对所有高价值用户征收每日税收。逐用户检查，确保不遗漏也不重复征收。"""
-        import uuid
-        
-        execution_id = uuid.uuid4().hex[:8]
-        
-        tax_config = self.config.get("tax", {})
-        if tax_config.get("is_tax", False) is False:
-            logger.info(f"[税收-{execution_id}] 税收功能未启用，跳过")
+    def run_daily_tax_period(self, period_start, should_stop):
+        tax = self.config.get("tax", {})
+        if not tax.get("is_tax", False):
             return
-        
-        logger.info(f"[税收-{execution_id}] 开始检查每日资产税（执行ID: {execution_id}）")
-        
-        threshold = tax_config.get("threshold", 1000000)
-        step_coins = tax_config.get("step_coins", 1000000)
-        step_rate = tax_config.get("step_rate", 0.01)
-        min_rate = tax_config.get("min_rate", 0.001)
-        max_rate = tax_config.get("max_rate", 0.2)
-        
-        logger.info(f"[税收-{execution_id}] 税收配置：起征点={threshold}, 步长={step_coins}, 步长税率={step_rate*100}%, 最小税率={min_rate*100}%, 最大税率={max_rate*100}%")
 
-        high_value_users = self.user_repo.get_high_value_users(threshold)
-        logger.info(f"[税收-{execution_id}] 检测到 {len(high_value_users)} 个达到税收阈值的用户，开始逐个检查")
-        
-        total_tax_collected = 0
-        taxed_user_count = 0
-        skipped_user_count = 0
+        period_end = period_start + timedelta(days=1)
+        threshold = tax.get("threshold", 1000000)
+        collected = 0
+        failed = 0
+        for candidate in self.user_repo.get_high_value_users(threshold):
+            if should_stop() or not period_start <= get_now() < period_end:
+                return
+            try:
+                collected += self._collect_daily_tax(candidate.user_id, tax, threshold, period_start, period_end)
+            except Exception:
+                failed += 1
+                logger.error(f"每日资产税结算失败 ({candidate.user_id})", exc_info=True)
+        logger.info(f"每日资产税结算完成，税期 {period_start}，共计 {collected} 金币")
+        if failed:
+            raise RuntimeError(f"{failed} 个玩家的每日资产税等待重试")
 
-        for user in high_value_users:
-            if self.log_repo.has_user_daily_tax_today(user.user_id, self.daily_reset_hour):
-                logger.debug(f"[税收-{execution_id}] 用户 {user.user_id} 今日已缴税，跳过")
-                skipped_user_count += 1
-                continue
-            
-            tax_rate = 0.0
-            if user.coins >= threshold:
-                steps = (user.coins - threshold) // step_coins
-                tax_rate = min_rate + steps * step_rate
-                if tax_rate > max_rate:
-                    tax_rate = max_rate
-            min_tax_amount = 1
-            if tax_rate > 0:
-                tax_amount = max(int(user.coins * tax_rate), min_tax_amount)
-                original_coins = user.coins
-                user.coins -= tax_amount
+    @account_action
+    def _collect_daily_tax(self, user_id, tax, threshold, period_start, period_end):
+        with self.user_repo.write_transaction() as conn:
+            now = get_now()
+            if not period_start <= now < period_end:
+                return 0
+            user = self.user_repo.get_by_id(user_id, conn=conn)
+            if user is None or user.coins < threshold:
+                return 0
+            if self.log_repo.has_daily_asset_tax(conn, user_id, period_start, period_end):
+                return 0
 
-                self.user_repo.update(user)
+            steps = (user.coins - threshold) // tax.get("step_coins", 1000000)
+            rate = min(tax.get("min_rate", 0.001) + steps * tax.get("step_rate", 0.01),
+                       tax.get("max_rate", 0.2))
+            if rate <= 0:
+                return 0
+            amount = max(int(user.coins * rate), 1)
+            if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=-amount, required_coins=amount):
+                raise RuntimeError(f"每日资产税扣款失败 ({user_id})")
+            self.log_repo.add_tax_record_in_transaction(conn, TaxRecord(
+                tax_id=0, user_id=user_id, tax_amount=amount, tax_rate=rate,
+                original_amount=user.coins, balance_after=user.coins - amount,
+                timestamp=now, tax_type="每日资产税",
+            ))
 
-                tax_log = TaxRecord(
-                    tax_id=0,
-                    user_id=user.user_id,
-                    tax_amount=tax_amount,
-                    tax_rate=tax_rate,
-                    original_amount=original_coins,
-                    balance_after=user.coins,
-                    timestamp=get_now(),
-                    tax_type="每日资产税"
-                )
-                self.log_repo.add_tax_record(tax_log)
-                
-                total_tax_collected += tax_amount
-                taxed_user_count += 1
-        
-        logger.info(f"[税收-{execution_id}] 每日资产税执行完成，征税 {taxed_user_count} 人，跳过 {skipped_user_count} 人（已缴税），总计 {total_tax_collected} 金币")
+        self.user_repo.record_balance_statistics(user_id, -amount, source="user_balance_update")
+        return amount
 
     def enforce_zone_pass_requirements_for_all_users(self) -> None:
         """
@@ -1677,49 +1641,55 @@ class FishingService:
 
         for user_id in all_user_ids:
             try:
-                user = self.user_repo.get_by_id(user_id)
-                if not user:
-                    continue
-
-                zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
-                if not zone or not getattr(zone, "requires_pass", False) or not getattr(zone, "required_item_id", None):
-                    continue
-
-                user_items = self.inventory_repo.get_user_item_inventory(user_id)
-                current_quantity = user_items.get(zone.required_item_id, 0) if user_items else 0
-
-                if current_quantity < 1:
-                    user.fishing_zone_id = 1
-                    self.user_repo.update(user)
-                    
-                    try:
-                        item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                        item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
-                    except Exception:
-                        item_name = f"道具编号{zone.required_item_id}"
-                    self.log_repo.add_log(user_id, "zone_relocation", f"缺少 {item_name}，已被传送至 1 号钓鱼地")
-                    
-                    relocated_users.append({
-                        "user_id": user_id,
-                        "nickname": user.nickname,
-                        "zone_name": zone.name,
-                        "item_name": item_name
-                    })
-                else:
-                    try:
-                        item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
-                        item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
-                    except Exception:
-                        item_name = f"道具编号{zone.required_item_id}"
-                    
-                    self.inventory_repo.decrease_item_quantity(user_id, zone.required_item_id, 1)
-                    self.log_repo.add_log(user_id, "zone_access_check", f"消耗1张{item_name}，剩余{current_quantity - 1}，继续留在{zone.name}")
+                relocated = self._check_zone_pass(user_id)
+                if relocated is not None:
+                    relocated_users.append(relocated)
             except Exception:
                 continue
 
         logger.info(f"每日检查完成：{len(relocated_users)} 个用户被传送（缺少通行证）")
         if relocated_users:
             logger.info(f"被传送用户详情：{relocated_users}")
+
+    @account_action
+    def _check_zone_pass(self, user_id):
+        user = self.user_repo.get_by_id(user_id)
+        if not user:
+            return None
+
+        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+        if not zone or not getattr(zone, "requires_pass", False) or not getattr(zone, "required_item_id", None):
+            return None
+
+        user_items = self.inventory_repo.get_user_item_inventory(user_id)
+        current_quantity = user_items.get(zone.required_item_id, 0) if user_items else 0
+
+        if current_quantity < 1:
+            if not self.user_repo.update_player_fields(user_id, {"fishing_zone_id": 1}):
+                return None
+
+            try:
+                item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
+                item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
+            except Exception:
+                item_name = f"道具编号{zone.required_item_id}"
+            self.log_repo.add_log(user_id, "zone_relocation", f"缺少 {item_name}，已被传送至 1 号钓鱼地")
+
+            return {
+                "user_id": user_id,
+                "nickname": user.nickname,
+                "zone_name": zone.name,
+                "item_name": item_name
+            }
+        else:
+            try:
+                item_template = self.item_template_repo.get_item_by_id(zone.required_item_id)
+                item_name = item_template.name if item_template else f"道具编号{zone.required_item_id}"
+            except Exception:
+                item_name = f"道具编号{zone.required_item_id}"
+
+            self.inventory_repo.decrease_item_quantity(user_id, zone.required_item_id, 1)
+            self.log_repo.add_log(user_id, "zone_access_check", f"消耗1张{item_name}，剩余{current_quantity - 1}，继续留在{zone.name}")
 
     def _reset_rare_fish_pool_quota(self) -> bool:
         """
@@ -1734,184 +1704,83 @@ class FishingService:
             if current_reset_time != self.last_rare_fish_pool_reset_time:
                 interval = self.rare_fish_pool_refresh_interval_hours
                 logger.info(f"检测到周期刷新时间点变更（每{interval}小时刷新），从 {self.last_rare_fish_pool_reset_time} 到 {current_reset_time}，开始执行稀有鱼配额重置...")
+                reset_count, updated_reset_time_count = self.inventory_repo.reset_fishing_zone_quotas(current_reset_time)
                 self.last_rare_fish_pool_reset_time = current_reset_time
-                
-                all_zones = self.inventory_repo.get_all_zones()
-                reset_count = 0
-                updated_reset_time_count = 0
-                for zone in all_zones:
-                    quota = zone.rare_fish_quota_per_cycle if zone.rare_fish_quota_per_cycle is not None else zone.daily_rare_fish_quota
-                    if zone.rare_fish_quota_last_reset_at != current_reset_time:
-                        zone.rare_fish_quota_last_reset_at = current_reset_time
-                        if quota > 0:
-                            zone.rare_fish_caught_this_cycle = 0
-                            zone.rare_fish_caught_today = 0
-                            reset_count += 1
-                        self.inventory_repo.update_fishing_zone(zone)
-                        updated_reset_time_count += 1
-                
+
                 logger.info(f"稀有鱼周期配额重置完成，共重置 {reset_count} 个区域的计数，更新 {updated_reset_time_count} 个区域的周期时间")
                 return True
         
         return False
 
-    def start_auto_fishing_task(self):
-        """启动自动钓鱼的后台线程。"""
-        if self.auto_fishing_thread and self.auto_fishing_thread.is_alive():
-            logger.info("自动钓鱼线程已在运行中")
+    def run_auto_fishing_round(self, should_stop):
+        """Run one pass over the eligible automatic fishing accounts."""
+        cooldown = self.config.get("fishing", {}).get("cooldown_seconds", 180)
+
+        if self._reset_rare_fish_pool_quota():
+            logger.info("自动钓鱼检测到新周期，开始执行周期任务...")
+            self.enforce_zone_pass_requirements_for_all_users()
+
+        auto_users_ids = self.user_repo.get_all_user_ids(auto_fishing_only=True)
+
+        for user_id in auto_users_ids:
+            if should_stop():
+                return
+            self._run_auto_fishing_account(user_id, cooldown)
+
+    @account_action
+    def _run_auto_fishing_account(self, user_id, cooldown):
+        user = self.user_repo.get_by_id(user_id)
+        if not user or not user.auto_fishing_enabled:
             return
 
-        self.auto_fishing_running = True
-        self.auto_fishing_thread = threading.Thread(target=self._auto_fishing_loop, daemon=True)
-        self.auto_fishing_thread.start()
-        logger.info("自动钓鱼线程已启动")
+        now_ts = get_now().timestamp()
+        last_ts = 0
+        if user.last_fishing_time and user.last_fishing_time.year > 1:
+            last_ts = user.last_fishing_time.timestamp()
+        elif user.last_fishing_time and user.last_fishing_time.year <= 1:
+            user.last_fishing_time = get_now() - timedelta(seconds=cooldown)
+            self.user_repo.update_player_fields(user_id, {"last_fishing_time": user.last_fishing_time})
+            last_ts = user.last_fishing_time.timestamp()
+        _cooldown = cooldown
+        equipped_accessory = self.inventory_repo.get_user_equipped_accessory(user_id)
+        if equipped_accessory:
+            accessory_template = self.item_template_repo.get_accessory_by_id(equipped_accessory.accessory_id)
+            if accessory_template and accessory_template.name == "海洋之心":
+                _cooldown /= 2
+        if now_ts - last_ts < _cooldown:
+            return
 
-    def stop_auto_fishing_task(self):
-        """停止自动钓鱼的后台线程。"""
-        self.auto_fishing_running = False
-        if self.auto_fishing_thread:
-            self.auto_fishing_thread.join(timeout=1.0)
-            logger.info("自动钓鱼线程已停止")
+        zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+        if not zone:
+            return
+        fishing_cost = zone.fishing_cost
+        actual_cost = self.get_hextech_discounted_cost(user_id, fishing_cost)
+        if not user.can_afford(actual_cost):
+            self.user_repo.update_player_fields(user_id, {"auto_fishing_enabled": False})
+            logger.warning(f"用户 {user_id} 金币不足（需要 {actual_cost} 金币），已关闭自动钓鱼")
+            return
 
-    def start_daily_tax_task(self):
-        """启动每日税收的独立后台线程。"""
-        with self.tax_start_lock:
-            if self.tax_thread and self.tax_thread.is_alive():
-                logger.info("税收线程已在运行中")
-                return
+        result = self.go_fish(user_id)
 
-            logger.info("正在启动每日税收线程...")
-            self.tax_running = True
-            self.tax_thread = threading.Thread(target=self._daily_tax_loop, daemon=True)
-            self.tax_thread.start()
-            logger.info(f"税收线程已启动，每日重置时间点：{self.daily_reset_hour}点")
-
-    def stop_daily_tax_task(self):
-        """停止每日税收的后台线程。"""
-        self.tax_running = False
-        if self.tax_thread:
-            self.tax_thread.join(timeout=1.0)
-            logger.info("税收线程已停止")
-
-    def _daily_tax_loop(self):
-        """每日税收独立循环任务，由后台线程执行。"""
-        try:
-            logger.info(f"[税收线程] 线程已进入运行循环，每日重置时间点：{self.daily_reset_hour}点")
-            logger.info(f"[税收线程] 上次税收重置时间：{self.last_tax_reset_time}")
-        except Exception as e:
-            logger.error(f"[税收线程] 初始化日志输出失败: {e}")
-        
-        first_check = True
-        
-        while self.tax_running:
+        if result and not result.get("success") and "已自动传送回" in result.get("message", ""):
             try:
-                if not first_check:
-                    time.sleep(3600)
-                
-                current_reset_time = get_last_reset_time(self.daily_reset_hour)
-                should_execute = False
-                
-                if current_reset_time != self.last_tax_reset_time:
-                    logger.info(f"[税收线程] 检测到刷新时间点变更（每日{self.daily_reset_hour}点刷新），从 {self.last_tax_reset_time} 到 {current_reset_time}")
-                    should_execute = True
-                    self.last_tax_reset_time = current_reset_time
-                elif first_check:
-                    logger.info(f"[税收线程] 首次检查，将检查所有高资产用户的缴税情况（已缴税用户会自动跳过）")
-                    should_execute = True
-                
-                first_check = False
-                
-                if should_execute:
-                    with self.tax_execution_lock:
-                        logger.info("[税收线程] 已获取税收执行锁，开始执行税收")
-                        self.apply_daily_taxes()
-                        logger.info("[税收线程] 每日税收执行完成，释放锁")
-                
-            except Exception as e:
-                logger.error(f"[税收线程] 出错: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-                time.sleep(600)
-        
-        logger.info("[税收线程] 线程循环已退出")
+                if self._notifier:
+                    self._notifier(user_id, f"🌅 {result['message']}")
+            except Exception:
+                pass
 
-    def _auto_fishing_loop(self):
-        """自动钓鱼循环任务，由后台线程执行。"""
-        fishing_config = self.config.get("fishing", {})
-        cooldown = fishing_config.get("cooldown_seconds", 180)
-        cost = fishing_config.get("cost", 10)
+        if result and result.get("equipment_broken_messages"):
+            for msg in result["equipment_broken_messages"]:
+                try:
+                    if self._notifier:
+                        self._notifier(user_id, msg)
+                except Exception:
+                    pass
 
-        while self.auto_fishing_running:
+        if result and result.get("hextech_premium_reward"):
+            premium_msg = result.get("hextech_premium_message") or "💎 海克斯惊喜：获得1点高级货币！"
             try:
-                if self._reset_rare_fish_pool_quota():
-                    logger.info("自动钓鱼线程检测到新周期，开始执行周期任务...")
-                    self.enforce_zone_pass_requirements_for_all_users()
-                
-                auto_users_ids = self.user_repo.get_all_user_ids(auto_fishing_only=True)
-
-                for user_id in auto_users_ids:
-                    user = self.user_repo.get_by_id(user_id)
-                    if not user:
-                        continue
-
-                    now_ts = get_now().timestamp()
-                    last_ts = 0
-                    if user.last_fishing_time and user.last_fishing_time.year > 1:
-                        last_ts = user.last_fishing_time.timestamp()
-                    elif user.last_fishing_time and user.last_fishing_time.year <= 1:
-                        cooldown = fishing_config.get("cooldown_seconds", 180)
-                        user.last_fishing_time = get_now() - timedelta(seconds=cooldown)
-                        self.user_repo.update(user)
-                        last_ts = user.last_fishing_time.timestamp()
-                    _cooldown = cooldown
-                    equipped_accessory = self.inventory_repo.get_user_equipped_accessory(user_id)
-                    if equipped_accessory:
-                        accessory_template = self.item_template_repo.get_accessory_by_id(equipped_accessory.accessory_id)
-                        if accessory_template and accessory_template.name == "海洋之心":
-                            _cooldown /= 2
-                    if now_ts - last_ts < _cooldown:
-                        continue
-
-                    zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id)
-                    if not zone:
-                        continue
-                    fishing_cost = zone.fishing_cost
-                    actual_cost = self.get_hextech_discounted_cost(user_id, fishing_cost)
-                    if not user.can_afford(actual_cost):
-                        user.auto_fishing_enabled = False
-                        self.user_repo.update(user)
-                        logger.warning(f"用户 {user_id} 金币不足（需要 {actual_cost} 金币），已关闭自动钓鱼")
-                        continue
-
-                    result = self.go_fish(user_id)
-
-                    if result and not result.get("success") and "已自动传送回" in result.get("message", ""):
-                        try:
-                            if self._notifier:
-                                self._notifier(user_id, f"🌅 {result['message']}")
-                        except Exception:
-                            pass
-                    
-                    if result and result.get("equipment_broken_messages"):
-                        for msg in result["equipment_broken_messages"]:
-                            try:
-                                if self._notifier:
-                                    self._notifier(user_id, msg)
-                            except Exception:
-                                pass
-
-                    if result and result.get("hextech_premium_reward"):
-                        premium_msg = result.get("hextech_premium_message") or "💎 海克斯惊喜：获得1点高级货币！"
-                        try:
-                            if self._notifier:
-                                self._notifier(user_id, premium_msg)
-                        except Exception:
-                            pass
-
-                time.sleep(40)
-
-            except Exception as e:
-                logger.error(f"自动钓鱼任务出错: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-                time.sleep(60)
+                if self._notifier:
+                    self._notifier(user_id, premium_msg)
+            except Exception:
+                pass

@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import os
 import sys
 import tempfile
@@ -32,6 +33,31 @@ from draw.statistics import draw_period_report_image, draw_period_report_image_a
 
 
 class PeriodStatisticsTests(unittest.TestCase):
+    def test_scheduled_report_delivery_survives_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "reports.db")
+            first = SqliteStatisticsRepository(path)
+            second = SqliteStatisticsRepository(path)
+            migration = importlib.import_module(
+                "core.database.migrations.078_add_scheduled_report_deliveries"
+            )
+            with first._get_connection() as conn:
+                migration.up(conn.cursor())
+            slot = datetime(2026, 11, 8, 22)
+            try:
+                self.assertTrue(first.claim_report_delivery("today", slot))
+                self.assertFalse(second.claim_report_delivery("today", slot))
+                first.finish_report_delivery("today", slot, "sent")
+                self.assertFalse(second.claim_report_delivery("today", slot))
+                self.assertTrue(second.claim_report_delivery("week", slot))
+                status = second._get_connection().execute(
+                    "SELECT status FROM scheduled_report_deliveries WHERE report_kind = 'today'"
+                ).fetchone()[0]
+                self.assertEqual(status, "sent")
+            finally:
+                first._get_connection().close()
+                second._get_connection().close()
+
     def setUp(self):
         self.repo = SqliteStatisticsRepository(":memory:")
         conn = self.repo._get_connection()
@@ -213,8 +239,7 @@ class PeriodStatisticsTests(unittest.TestCase):
         repo._get_connection().execute(f"CREATE TABLE users ({definition})")
         user = User(user_id="u1", created_at=datetime.now(), nickname="甲", coins=10)
         repo.add(user)
-        user.coins = 42
-        repo.update(user)
+        self.assertTrue(repo.adjust_balance(user.user_id, coins_delta=32))
 
         self.assertEqual(len(stats.logs), 1)
         self.assertEqual(stats.logs[0]["action_type"], "coin_earn")

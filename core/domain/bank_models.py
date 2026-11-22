@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
+from ..utils import get_server_now, as_server_time
 from enum import Enum
 
 
@@ -45,9 +46,5 @@ class DepositRecord:
     def is_matured(self) -> bool:
         """是否到期（仅定期存款）"""
         if self.deposit_type == DepositType.FIXED and self.end_date:
-            # 确保两个 datetime 都是 naive 再比较
-            end_date = self.end_date
-            if end_date.tzinfo is not None:
-                end_date = end_date.replace(tzinfo=None)
-            return datetime.now() >= end_date
+            return get_server_now() >= as_server_time(self.end_date, naive=True)
         return False

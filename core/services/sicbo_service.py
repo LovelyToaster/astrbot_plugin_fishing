@@ -3,14 +3,18 @@
 支持多种下注类型和定时开庄系统
 """
 
-import asyncio
 import random
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from ..utils import get_now
+from ..scheduling import OneShotTimers
 from ..repositories.abstract_repository import AbstractUserRepository, AbstractLogRepository
+from .account_lock import locked_accounts
 from astrbot.api import logger
 
 
@@ -48,7 +52,7 @@ class SicboGame:
 class SicboService:
     """骰宝游戏服务"""
     
-    def __init__(self, user_repo: AbstractUserRepository, log_repo: AbstractLogRepository, config: Dict[str, Any]):
+    def __init__(self, user_repo: AbstractUserRepository, log_repo: AbstractLogRepository, config: Dict[str, Any], *, timers=None):
         self.user_repo = user_repo
         self.log_repo = log_repo
         self.config = config
@@ -63,7 +67,8 @@ class SicboService:
         
         # 多会话游戏支持
         self.games: Dict[str, SicboGame] = {}  # session_id -> SicboGame
-        self.countdown_tasks: Dict[str, asyncio.Task] = {}  # session_id -> countdown_task
+        self.timers = timers if timers is not None else OneShotTimers()
+        self.accepting_actions = True
         
         # 消息发送回调函数
         self.message_callback = None
@@ -170,16 +175,16 @@ class SicboService:
             session_info: 会话信息
             banker_user_id: 庄家用户ID，None表示系统开庄
         """
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
+
         # 检查当前会话是否已有游戏
         current_game = self.games.get(session_id)
-        if current_game and current_game.is_active:
-            remaining_time = (current_game.end_time - get_now()).total_seconds()
-            if remaining_time > 0:
-                return {
-                    "success": False,
-                    "message": f"❌ 当前会话已有游戏进行中，剩余时间 {int(remaining_time)} 秒"
-                }
-        
+        if current_game and not current_game.is_settled:
+            remaining = int((current_game.end_time - get_now()).total_seconds())
+            message = f"❌ 当前会话已有游戏进行中，剩余时间 {remaining} 秒" if remaining > 0 else "❌ 当前会话正在开奖，请稍后再试"
+            return {"success": False, "message": message}
+
         # 玩家开庄检查
         banker_nickname = None
         if banker_user_id:
@@ -196,7 +201,7 @@ class SicboService:
         
         # 创建新游戏
         now = get_now()
-        game_id = f"sicbo_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}"
+        game_id = f"sicbo_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
         
         new_game = SicboGame(
             game_id=game_id,
@@ -215,14 +220,8 @@ class SicboService:
         # 保存游戏到会话字典
         self.games[session_id] = new_game
         
-        # 取消旧的倒计时任务（如果存在）
-        old_task = self.countdown_tasks.get(session_id)
-        if old_task:
-            old_task.cancel()
-        
-        # 启动新的倒计时任务
-        self.countdown_tasks[session_id] = asyncio.create_task(self._countdown_task(session_id))
-        
+        self.timers.replace(("sicbo", session_id), self.countdown_seconds, self._finish_round, session_id, new_game)
+
         banker_info = f"🏦 庄家：{banker_nickname}" if banker_user_id else "🏦 庄家：系统"
         logger.info(f"开启骰宝游戏: {game_id}, 会话: {session_id}, 庄家: {banker_nickname or '系统'}, 倒计时 {self.countdown_seconds} 秒")
         
@@ -246,6 +245,9 @@ class SicboService:
     
     def place_bet(self, user_id: str, bet_type: str, amount: int, session_id: str) -> Dict[str, Any]:
         """下注"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
+
         # 获取当前会话的游戏
         current_game = self.games.get(session_id)
         if not current_game or not current_game.is_active:
@@ -288,8 +290,9 @@ class SicboService:
                 break
         
         # 扣除金币
-        user.coins -= amount
-        self.user_repo.update(user)
+        with locked_accounts(user_id):
+            if not self.user_repo.adjust_balance(user_id, coins_delta=-amount, required_coins=amount):
+                return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
         
         if existing_bet:
             # 合并下注：更新金额，保持最新的下注时间
@@ -397,57 +400,30 @@ class SicboService:
             }
         }
     
-    async def _countdown_task(self, session_id: str):
-        """倒计时任务"""
-        try:
-            await asyncio.sleep(self.countdown_seconds)
-            
-            # 获取对应会话的游戏
-            game = self.games.get(session_id)
-            if game and game.is_active:
-                # 结算游戏
-                result = await self._settle_game(session_id)
-                
-                # 使用游戏中保存的会话信息发送结果公告
-                if self.message_callback and result.get("success") and game.session_info:
-                    try:
-                        await self.message_callback(game.session_info, result)
-                    except Exception as e:
-                        logger.error(f"发送骰宝结果公告失败: {e}")
-                
-        except asyncio.CancelledError:
-            logger.info(f"骰宝倒计时任务被取消 (会话: {session_id})")
-        except Exception as e:
-            logger.error(f"骰宝倒计时任务错误 (会话: {session_id}): {e}")
-        finally:
-            # 清理任务引用
-            if session_id in self.countdown_tasks:
-                del self.countdown_tasks[session_id]
-    
-    async def force_settle_game(self, session_id: str) -> Dict[str, Any]:
-        """管理员强制结算游戏（跳过倒计时）"""
-        game = self.games.get(session_id)
-        if not game or not game.is_active:
+    async def _finish_round(self, session_id: str, game: SicboGame) -> Dict[str, Any]:
+        if self.games.get(session_id) is not game or game.is_settled:
             return {"success": False, "message": "❌ 当前会话没有进行中的游戏"}
-        
-        # 取消倒计时任务
-        task = self.countdown_tasks.get(session_id)
-        if task:
-            task.cancel()
-            del self.countdown_tasks[session_id]
-        
-        # 直接结算游戏
-        result = await self._settle_game(session_id)
-        
-        # 使用游戏中保存的会话信息发送结果公告
+        self.timers.cancel(("sicbo", session_id))
+        try:
+            result = await self._settle_game(session_id)
+        except sqlite3.Error:
+            logger.error(f"骰宝结算失败 ({game.game_id})", exc_info=True)
+            if self.accepting_actions:
+                self.timers.replace(("sicbo", session_id), 5, self._finish_round, session_id, game)
+            return {"success": False, "message": "❌ 本局结算失败，请稍后重试"}
         if self.message_callback and result.get("success") and game.session_info:
             try:
                 await self.message_callback(game.session_info, result)
-            except Exception as e:
-                logger.error(f"发送骰宝结果公告失败: {e}")
-        
+            except Exception:
+                logger.error("发送骰宝结果公告失败", exc_info=True)
         return result
-    
+
+    async def force_settle_game(self, session_id: str) -> Dict[str, Any]:
+        game = self.games.get(session_id)
+        if game is None:
+            return {"success": False, "message": "❌ 当前会话没有进行中的游戏"}
+        return await self._finish_round(session_id, game)
+
     async def _settle_game(self, session_id: str) -> Dict[str, Any]:
         """结算游戏，支持系统庄家和玩家庄家两种模式"""
         game = self.games.get(session_id)
@@ -457,7 +433,7 @@ class SicboService:
         game.is_active = False
         
         # 投掷三个骰子
-        dice = [random.randint(1, 6) for _ in range(3)]
+        dice = game.dice_result or [random.randint(1, 6) for _ in range(3)]
         game.dice_result = dice
         total = sum(dice)
         
@@ -499,55 +475,48 @@ class SicboService:
                 "profit": payout - bet.amount if win else -bet.amount
             })
         
-        # 玩家庄家模式：检查庄家是否能支付所有派彩
+        account_ids = {info["user_id"] for info in settlement_info}
+        is_player_banker = game.banker_user_id is not None
+        if is_player_banker:
+            account_ids.add(game.banker_user_id)
+
+        balance_changes = defaultdict(int)
+        applied_changes = {}
         payout_ratio = 1.0
         banker_net_change = 0
-        is_player_banker = game.banker_user_id is not None
-        
-        if is_player_banker:
-            banker = self.user_repo.get_by_id(game.banker_user_id)
+        with locked_accounts(*account_ids), self.user_repo.write_transaction() as conn:
+            banker = self.user_repo.get_by_id(game.banker_user_id, conn=conn) if is_player_banker else None
             if banker:
-                # 庄家的可用资金池 = 庄家现有金币 + 所有下注金额（这些钱理论上归庄家）
-                banker_pool = banker.coins + total_bets
-                
+                banker_pool = max(0, banker.coins + total_bets)
                 if total_payout > banker_pool:
-                    # 总派彩超过庄家资金池，按比例缩减
-                    payout_ratio = banker_pool / total_payout if total_payout > 0 else 0
-                    logger.warning(
-                        f"庄家资金不足！庄家余额: {banker.coins:,}, 总下注: {total_bets:,}, "
-                        f"理论派彩: {total_payout:,}, 缩减比例: {payout_ratio:.4f}"
-                    )
-        
-        # 第二遍：按实际比例结算
-        actual_total_payout = 0
-        for info in settlement_info:
-            if info["win"] and info["payout"] > 0:
-                actual_payout = int(info["payout"] * payout_ratio)
-                info["payout"] = actual_payout
-                info["profit"] = actual_payout - info["amount"]
-                actual_total_payout += actual_payout
-                
-                # 给获胜用户加钱
-                user = self.user_repo.get_by_id(info["user_id"])
-                if user:
-                    user.coins += actual_payout
-                    self.user_repo.update(user)
-            elif not info["win"]:
-                info["payout"] = 0
-                info["profit"] = -info["amount"]
-        
-        # 玩家庄家模式：结算庄家金币
-        if is_player_banker and banker:
-            # 庄家获得所有下注金额，支付所有派彩
-            # 庄家净变化 = 总下注 - 总实际派彩
-            banker_net_change = total_bets - actual_total_payout
-            banker.coins += banker_net_change
-            self.user_repo.update(banker)
-            logger.info(f"庄家 {game.banker_nickname} 结算: 收入下注 {total_bets:,}, "
-                       f"支出派彩 {actual_total_payout:,}, 净变化 {banker_net_change:,}")
-        
+                    payout_ratio = banker_pool / total_payout
+
+            actual_total_payout = 0
+            for info in settlement_info:
+                payout = int(info["payout"] * payout_ratio)
+                info["payout"] = payout
+                info["profit"] = payout - info["amount"]
+                actual_total_payout += payout
+                if payout:
+                    balance_changes[info["user_id"]] += payout
+
+            if banker:
+                banker_net_change = total_bets - actual_total_payout
+                balance_changes[banker.user_id] += banker_net_change
+
+            for user_id, delta in balance_changes.items():
+                if not self.user_repo.get_by_id(user_id, conn=conn):
+                    continue
+                if not self.user_repo.apply_balance_delta(
+                    conn, user_id, coins_delta=delta, required_coins=max(0, -delta),
+                ):
+                    raise sqlite3.IntegrityError(f"骰宝派彩无法入账 ({user_id})")
+                applied_changes[user_id] = delta
+
         game.is_settled = True
-        
+        for user_id, delta in applied_changes.items():
+            self.user_repo.record_balance_statistics(user_id, delta, source="user_balance_update")
+
         # 生成结算消息
         dice_emojis = {1: '⚀', 2: '⚁', 3: '⚂', 4: '⚃', 5: '⚄', 6: '⚅'}
         dice_str = " ".join([dice_emojis.get(d, str(d)) for d in dice])

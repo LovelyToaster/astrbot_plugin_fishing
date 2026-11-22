@@ -11,7 +11,8 @@ class StealProtectionEffect(AbstractItemEffect):
     effect_type = "STEAL_PROTECTION_BUFF"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         layers_per_use = payload.get("layers_per_use", 1)
         max_layers = payload.get("max_layers", 2)
@@ -21,7 +22,8 @@ class StealProtectionEffect(AbstractItemEffect):
         base_duration_hours = duration_hours  # quantity 已在 inventory_service 中循环处理
         
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, self.effect_type
+            user.user_id, self.effect_type,
+            conn=conn,
         )
         
         now = get_now().replace(tzinfo=None)
@@ -61,7 +63,7 @@ class StealProtectionEffect(AbstractItemEffect):
                 "broken_steals": 0,
             })
             existing_buff.expires_at = new_expires_at
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
             
             total_remaining_seconds = (new_expires_at - now).total_seconds()
             total_remaining_hours = total_remaining_seconds / 3600
@@ -87,7 +89,7 @@ class StealProtectionEffect(AbstractItemEffect):
                 started_at=now,
                 expires_at=new_expires_at,
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
             message = (
                 f"🌊 一个温和的海灵出现了，获得 {layers_per_use} 层守护"
                 f"（上限 {max_layers} 层），"

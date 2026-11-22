@@ -33,10 +33,10 @@ class MemoryBuffRepository:
         self.buff = None
         self.next_id = 1
 
-    def get_active_by_user_and_type(self, user_id, buff_type):
+    def get_active_by_user_and_type(self, user_id, buff_type, *, conn=None):
         return self.buff
 
-    def add(self, buff):
+    def add(self, buff, *, conn=None):
         buff.id = self.next_id
         self.next_id += 1
         self.buff = buff

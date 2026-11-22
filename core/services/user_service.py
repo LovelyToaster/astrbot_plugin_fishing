@@ -1,8 +1,11 @@
 import random
 import json
 import calendar
+import sqlite3
 from typing import Dict, Any, Optional
 from datetime import timedelta, datetime, timezone, date
+
+from astrbot.api import logger
 
 # 导入仓储接口和领域模型
 from ..repositories.abstract_repository import (
@@ -15,7 +18,7 @@ from ..repositories.abstract_repository import (
 from .gacha_service import GachaService
 from ..domain.models import User, TaxRecord
 from ..utils import get_now, get_today, calculate_fish_unit_value, get_user_coins_chance_by_repo
-from .account_lock import account_action
+from .account_lock import account_action, locked_accounts
 
 
 
@@ -171,16 +174,45 @@ class UserService:
 
     @account_action
     def daily_sign_in(self, user_id: str) -> Dict[str, Any]:
-        user = self.user_repo.get_by_id(user_id)
+        today = get_today()
+        with self.user_repo.write_transaction() as conn:
+            result = self._daily_sign_in_in_transaction(user_id, today, conn)
+        if not result.get("success"):
+            return result
+        self.user_repo.record_balance_statistics(user_id, result["total_coins"], source="signin")
+        # --- 每日免费抽卡（保留） ---
+        free_gacha_reward_msg = ""
+        free_pool = self.gacha_service.get_daily_free_pool()
+        if free_pool:
+            gacha_result = self.gacha_service.perform_draw(
+                user_id,
+                free_pool.gacha_pool_id,
+                1,
+                is_daily_free=True,
+            )
+            if gacha_result.get("success"):
+                reward = gacha_result.get("results", [])[0]
+                reward_name = reward.get("name", "神秘奖励")
+                if reward.get("type") == "coins":
+                    reward_name = f"{reward.get('quantity', 0)} 金币"
+                free_gacha_reward_msg = f"\n🎁 每日补给: 你获得了 {reward_name}！"
+            else:
+                fail_reason = gacha_result.get("message", "未能领取每日补给")
+                free_gacha_reward_msg = f"\nℹ️ {fail_reason}"
+
+        result["message"] += free_gacha_reward_msg
+        return result
+
+    def _daily_sign_in_in_transaction(self, user_id, today, conn) -> Dict[str, Any]:
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "请先注册才能签到"}
 
-        today = get_today()
-        if self.log_repo.has_checked_in(user_id, today):
+        if self.log_repo.has_checked_in(user_id, today, conn=conn):
             return {"success": False, "message": "你今天已经签到过了，明天再来吧！"}
 
         # 以数据库签到记录为准重算连续天数（不受 last_login_time 跨月影响）
-        user.consecutive_login_days = self._recalculate_consecutive_days(user_id)
+        user.consecutive_login_days = self._recalculate_consecutive_days(user_id, today=today, conn=conn)
 
         consecutive_before = user.consecutive_login_days
         user.consecutive_login_days += 1
@@ -214,35 +246,13 @@ class UserService:
         user.coins += total_coins
         user.premium_currency += total_premium
         user.last_login_time = get_now()
-        if callable(getattr(type(self.user_repo), "update_with_checkin", None)):
-            self.user_repo.update_with_checkin(user, today)
-        else:
-            self.user_repo.update(user)
-            self.log_repo.add_check_in(user_id, today)
-
-        # --- 每日免费抽卡（保留） ---
-        free_gacha_reward_msg = ""
-        free_pool = self.gacha_service.get_daily_free_pool()
-        if free_pool:
-            gacha_result = self.gacha_service.perform_draw(
-                user.user_id,
-                free_pool.gacha_pool_id,
-                1,
-                is_daily_free=True,
-            )
-            if gacha_result.get("success"):
-                reward = gacha_result.get("results", [])[0]
-                reward_name = reward.get("name", "神秘奖励")
-                if reward.get("type") == "coins":
-                    reward_name = f"{reward.get('quantity', 0)} 金币"
-                free_gacha_reward_msg = f"\n🎁 每日补给: 你获得了 {reward_name}！"
-            else:
-                fail_reason = gacha_result.get("message", "未能领取每日补给")
-                free_gacha_reward_msg = f"\nℹ️ {fail_reason}"
+        self.log_repo.add_check_in(user_id, today, conn=conn)
+        self.user_repo.settle_checkin(conn, user, coins_delta=total_coins,
+                                     premium_delta=total_premium, checkin_date=today)
 
         return {
             "success": True,
-            "message": f"签到成功！获得 {total_coins} 金币和 {total_premium} 高级货币。{free_gacha_reward_msg}",
+            "message": f"签到成功！获得 {total_coins} 金币和 {total_premium} 高级货币。",
             "coins_base": coins_base,
             "coins_linear": coins_linear,
             "coins_milestone": coins_milestone,
@@ -255,11 +265,11 @@ class UserService:
             "consecutive_before": consecutive_before
         }
 
-    def _recalculate_consecutive_days(self, user_id: str) -> int:
+    def _recalculate_consecutive_days(self, user_id: str, *, today=None, conn=None) -> int:
         """从今天往前遍历签到记录，计算当月连续签到天数（跨月重置）"""
-        today = get_today()
+        today = today or get_today()
         # 一次性获取当月所有签到日期集合，消除逐日循环查库
-        monthly_days = set(self.log_repo.get_monthly_checkin_dates(user_id, today.year, today.month))
+        monthly_days = set(self.log_repo.get_monthly_checkin_dates(user_id, today.year, today.month, conn=conn))
         days = 0
         current_day = today.day if today.day in monthly_days else today.day - 1
         while current_day in monthly_days and current_day > 0:
@@ -269,12 +279,16 @@ class UserService:
 
     @account_action
     def makeup_sign_in(self, user_id: str) -> Dict[str, Any]:
+        today = get_today()
+        with self.user_repo.write_transaction() as conn:
+            return self._makeup_sign_in_in_transaction(user_id, today, conn)
+
+    def _makeup_sign_in_in_transaction(self, user_id, today, conn) -> Dict[str, Any]:
         """补签：自动找到最近未签到的一天进行补签"""
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "请先注册才能补签"}
 
-        today = get_today()
         signin_config = self.config.get("signin", {})
         max_days_ago = signin_config.get("makeup_max_days_ago", 7)
         max_per_month = signin_config.get("makeup_max_per_month", 3)
@@ -285,7 +299,7 @@ class UserService:
         target_date = None
         for i in range(1, max_days_ago + 1):
             d = today - timedelta(days=i)
-            if not self.log_repo.has_checked_in(user_id, d):
+            if not self.log_repo.has_checked_in(user_id, d, conn=conn):
                 target_date = d
                 break
 
@@ -313,11 +327,11 @@ class UserService:
         user.makeup_count += 1
 
         # 先写入签到记录，再重算连续天数
-        self.log_repo.add_check_in(user_id, target_date)
-        new_consecutive = self._recalculate_consecutive_days(user_id)
+        self.log_repo.add_check_in(user_id, target_date, conn=conn)
+        new_consecutive = self._recalculate_consecutive_days(user_id, today=today, conn=conn)
         user.consecutive_login_days = new_consecutive
 
-        self.user_repo.update(user)
+        self.user_repo.settle_checkin(conn, user, premium_delta=-cost)
 
         remaining = max_per_month - user.makeup_count
 
@@ -403,8 +417,7 @@ class UserService:
         owned_titles = self.inventory_repo.get_user_titles(user_id)
         if title_id not in owned_titles:
             return {"success": False, "message": "你没有这个称号，无法使用"}
-        user.current_title_id = title_id
-        self.user_repo.update(user)
+        self.user_repo.update_player_fields(user_id, {"current_title_id": title_id})
         title_template = self.item_template_repo.get_title_by_id(title_id)
         return {"success": True, "message": f"✅ 成功装备 {title_template.name}！"}
 
@@ -453,8 +466,7 @@ class UserService:
         
         # 如果用户正在使用该称号，则清空当前称号
         if user.current_title_id == title.title_id:
-            user.current_title_id = None
-            self.user_repo.update(user)
+            self.user_repo.update_player_fields(user_id, {"current_title_id": None})
         
         self.achievement_repo.revoke_title_from_user(user_id, title.title_id)
         return {"success": True, "message": f"✅ 成功移除用户称号 '{title_name}'"}
@@ -513,6 +525,7 @@ class UserService:
             "premium_currency": user.premium_currency
         }
 
+    @account_action
     def modify_user_coins(self, user_id: str, amount: int) -> Dict[str, Any]:
         """
         修改用户的金币数量。
@@ -522,14 +535,11 @@ class UserService:
         Returns:
             包含成功状态和消息的字典。
         """
-        user = self.user_repo.get_by_id(user_id)
-        if not user:
+        if not self.user_repo.update_player_fields(user_id, {"coins": amount}):
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
-        user.coins = amount
-        self.user_repo.update(user)
         return {
             "success": True,
-            "message": f"金币数量已更新，当前金币：{user.coins}"
+            "message": f"金币数量已更新，当前金币：{amount}"
         }
 
     def transfer_coins(self, from_user_id: str, to_user_id: str, amount: int) -> Dict[str, Any]:
@@ -550,58 +560,55 @@ class UserService:
         if from_user_id == to_user_id:
             return {"success": False, "message": "不能转账给自己"}
         
-        # 获取转账方用户
-        from_user = self.user_repo.get_by_id(from_user_id)
-        if not from_user:
-            return {"success": False, "message": "找不到转账方的玩家资料"}
-        
-        # 获取接收方用户
-        to_user = self.user_repo.get_by_id(to_user_id)
-        if not to_user:
-            return {"success": False, "message": "找不到收款方的玩家资料"}
-        
-        # 计算转账手续费
-        tax_config = self.config.get("tax", {})
-        transfer_tax_rate = tax_config.get("transfer_tax_rate", 0.05)  # 默认5%
-        tax_amount = int(amount * transfer_tax_rate)
-        total_cost = amount + tax_amount  # 转账方需支付的总金额
-        
-        # 检查余额是否足够（包含手续费）
-        if from_user.coins < total_cost:
-            return {
-                "success": False,
-                "message": f"❌ 余额不足！\n"
-                          f"💰 到账金额：{amount} 金币\n"
-                          f"💸 转账手续费（{int(transfer_tax_rate*100)}%）：{tax_amount} 金币\n"
-                          f"📊 需要总计：{total_cost} 金币\n"
-                          f"💳 当前余额：{from_user.coins} 金币"
-            }
-        
-        # 记录转账前的金额
-        original_coins = from_user.coins
-        
-        # 执行转账
-        from_user.coins -= total_cost  # 扣除转账金额 + 手续费
-        to_user.coins += amount  # 接收方只收到实际转账金额
-        
-        # 更新数据库
-        self.user_repo.update(from_user)
-        self.user_repo.update(to_user)
-        
-        # 记录转账税收
-        if tax_amount > 0:
-            tax_log = TaxRecord(
-                tax_id=0,  # DB会自增
-                user_id=from_user_id,
-                tax_amount=tax_amount,
-                tax_rate=transfer_tax_rate,
-                original_amount=original_coins,
-                balance_after=from_user.coins,
-                timestamp=get_now(),
-                tax_type="转账手续费"
-            )
-            self.log_repo.add_tax_record(tax_log)
-        
+        try:
+            with locked_accounts(from_user_id, to_user_id), self.user_repo.write_transaction() as conn:
+                from_user = self.user_repo.get_by_id(from_user_id, conn=conn)
+                if not from_user:
+                    return {"success": False, "message": "找不到转账方的玩家资料"}
+                to_user = self.user_repo.get_by_id(to_user_id, conn=conn)
+                if not to_user:
+                    return {"success": False, "message": "找不到收款方的玩家资料"}
+
+                tax_config = self.config.get("tax", {})
+                transfer_tax_rate = tax_config.get("transfer_tax_rate", 0.05)
+                tax_amount = int(amount * transfer_tax_rate)
+                total_cost = amount + tax_amount
+                if from_user.coins < total_cost:
+                    return {
+                        "success": False,
+                        "message": f"❌ 余额不足！\n"
+                        f"💰 到账金额：{amount} 金币\n"
+                        f"💸 转账手续费（{int(transfer_tax_rate*100)}%）：{tax_amount} 金币\n"
+                        f"📊 需要总计：{total_cost} 金币\n"
+                        f"💳 当前余额：{from_user.coins} 金币",
+                    }
+
+                if not self.user_repo.apply_balance_delta(
+                    conn, from_user_id, coins_delta=-total_cost, required_coins=total_cost
+                ):
+                    return {"success": False, "message": "付款方余额无法结算"}
+                if not self.user_repo.apply_balance_delta(conn, to_user_id, coins_delta=amount):
+                    raise sqlite3.IntegrityError("收款方余额无法结算")
+
+                balance_after = from_user.coins - total_cost
+                if tax_amount > 0:
+                    self.log_repo.add_tax_record_in_transaction(conn, TaxRecord(
+                        tax_id=0,
+                        user_id=from_user_id,
+                        tax_amount=tax_amount,
+                        tax_rate=transfer_tax_rate,
+                        original_amount=from_user.coins,
+                        balance_after=balance_after,
+                        timestamp=get_now(),
+                        tax_type="转账手续费",
+                    ))
+        except sqlite3.Error as exc:
+            logger.error(f"转账结算失败 ({from_user_id} → {to_user_id}): {exc}")
+            return {"success": False, "message": "转账未完成，请稍后重试"}
+
+        self.user_repo.record_balance_statistics(from_user_id, -total_cost, source="transfer")
+        self.user_repo.record_balance_statistics(to_user_id, amount, source="transfer")
+
         # 构建返回消息
         message = f"✅ 转账成功！\n"
         message += f"👤 接收方：{to_user.nickname}\n"
@@ -609,7 +616,7 @@ class UserService:
         if tax_amount > 0:
             message += f"💸 转账手续费（{int(transfer_tax_rate*100)}%）：{tax_amount} 金币\n"
             message += f"📊 扣除总计：{total_cost} 金币\n"
-        message += f"💳 你的余额：{from_user.coins} 金币"
+        message += f"💳 你的余额：{balance_after} 金币"
         
         return {
             "success": True,
@@ -731,6 +738,7 @@ class UserService:
             "titles": titles_list
         }
 
+    @account_action
     def update_user_for_admin(self, user_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
         """
         更新用户信息（管理员操作）
@@ -768,15 +776,18 @@ class UserService:
                 return (isinstance(value, str) and 0 < len(value) <= 32)
             return True
         
+        valid_updates = {}
         for field, value in updates.items():
             if field in allowed_fields and hasattr(user, field):
                 if not is_valid(field, value):
                     return {"success": False, "message": f"字段 {field} 的值无效: {value}"}
-                setattr(user, field, value)
+                valid_updates[field] = value
         
-        self.user_repo.update(user)
+        if not self.user_repo.update_player_fields(user_id, valid_updates):
+            return {"success": False, "message": "找不到玩家资料，请确认已注册"}
         return {"success": True, "message": "用户信息更新成功"}
 
+    @account_action
     def update_nickname(self, user_id: str, new_nickname: str) -> Dict[str, Any]:
         """
         允许用户更新自己的昵称
@@ -806,10 +817,9 @@ class UserService:
             return {"success": False, "message": f"❌ 你的昵称已经是 {new_nickname}，无需更改"}
         
         old_nickname = user.nickname or user_id
-        user.nickname = new_nickname
-        
         try:
-            self.user_repo.update(user)
+            if not self.user_repo.update_nickname(user_id, new_nickname):
+                return {"success": False, "message": "❌ 还没有玩家资料，请先发送 /注册"}
             return {
                 "success": True, 
                 "message": f"✅ 昵称更新成功！\n📝 旧昵称：{old_nickname}\n🆕 新昵称：{new_nickname}"
@@ -1100,7 +1110,7 @@ class UserService:
                     if removed_count >= quantity: break
                     if instance.rod_instance_id == user.equipped_rod_instance_id:
                         user.equipped_rod_instance_id = None
-                        self.user_repo.update(user)
+                        self.user_repo.update_player_fields(user_id, {"equipped_rod_instance_id": None})
                     self.inventory_repo.delete_rod_instance(instance.rod_instance_id)
                     removed_count += 1
                 
@@ -1125,7 +1135,7 @@ class UserService:
                     if removed_count >= quantity: break
                     if instance.accessory_instance_id == user.equipped_accessory_instance_id:
                         user.equipped_accessory_instance_id = None
-                        self.user_repo.update(user)
+                        self.user_repo.update_player_fields(user_id, {"equipped_accessory_instance_id": None})
                     self.inventory_repo.delete_accessory_instance(instance.accessory_instance_id)
                     removed_count += 1
                 

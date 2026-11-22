@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import random
 import sys
 import types
@@ -41,34 +42,34 @@ class FakeInventoryRepository:
         self.zone_updates = []
         self.bait_stock = {}
 
-    def get_zone_by_id(self, zone_id):
+    def get_zone_by_id(self, zone_id, *, conn=None):
         return self.zone if zone_id == self.zone.id else None
 
-    def get_user_equipped_rod(self, user_id):
+    def get_user_equipped_rod(self, user_id, *, conn=None):
         return None
 
-    def get_user_equipped_accessory(self, user_id):
+    def get_user_equipped_accessory(self, user_id, *, conn=None):
         return None
 
     def get_specific_fish_ids_for_zone(self, zone_id):
         return self.zone.specific_fish_ids
 
-    def get_fish_inventory(self, user_id):
+    def get_fish_inventory(self, user_id, *, conn=None):
         return []
 
-    def add_fish_to_inventory(self, user_id, fish_id, quantity=1, quality_level=0, unit_value=None):
+    def add_fish_to_inventory(self, user_id, fish_id, quantity=1, quality_level=0, unit_value=None, *, conn=None):
         self.added_fish.append((fish_id, quantity, quality_level, unit_value))
 
-    def update_fishing_zone(self, zone):
+    def update_fishing_zone(self, zone, *, conn=None):
         self.zone_updates.append(zone)
 
-    def get_user_bait_inventory(self, user_id):
+    def get_user_bait_inventory(self, user_id, *, conn=None):
         return dict(self.bait_stock)
 
-    def update_bait_quantity(self, user_id, bait_id, amount):
+    def update_bait_quantity(self, user_id, bait_id, amount, *, conn=None):
         self.bait_updates.append((user_id, bait_id, amount))
 
-    def get_random_bait(self, user_id):
+    def get_random_bait(self, user_id, *, conn=None):
         return None
 
 
@@ -98,11 +99,21 @@ class FakeUserRepository:
     def __init__(self, user):
         self.user = user
 
-    def get_by_id(self, user_id):
+    def get_by_id(self, user_id, *, conn=None):
         return self.user if user_id == self.user.user_id else None
 
     def update(self, user):
         self.user = user
+
+    @contextmanager
+    def write_transaction(self):
+        yield None
+
+    def settle_fishing(self, conn, before, after, *, caught):
+        self.user = after
+
+    def record_balance_statistics(self, *args, **kwargs):
+        pass
 
 
 class FakeBuffRepository:
@@ -114,7 +125,7 @@ class FakeLogRepository:
     def __init__(self):
         self.records = []
 
-    def add_fishing_record(self, record):
+    def add_fishing_record(self, record, *, conn=None):
         self.records.append(record)
 
 

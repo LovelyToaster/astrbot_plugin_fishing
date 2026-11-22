@@ -1,9 +1,10 @@
+from .account_lock import account_action
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
 from ..repositories.abstract_repository import AbstractInventoryRepository, AbstractUserRepository, AbstractItemTemplateRepository
 from ..domain.models import User, UserAquariumItem, AquariumUpgrade, Fish
-from ...core.utils import calculate_fish_unit_value
+from ..utils import calculate_fish_unit_value
 
 
 
@@ -61,10 +62,25 @@ class AquariumService:
             }
         }
 
+    def _run_transaction(self, user_id, action, *args):
+        with self.user_repo.write_transaction() as conn:
+            before = self.user_repo.get_by_id(user_id, conn=conn)
+            result = action(user_id, *args, conn=conn)
+            after = self.user_repo.get_by_id(user_id, conn=conn)
+        if before and after:
+            self.user_repo.record_balance_statistics(user_id, after.coins - before.coins, source="aquarium")
+        return result
+
+    @account_action
     def add_fish_to_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0) -> Dict[str, Any]:
+        return self._run_transaction(user_id, self._add_fish_to_aquarium, fish_id, quantity, quality_level)
+
+    def _add_fish_to_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, *, conn) -> Dict[str, Any]:
         """将鱼添加到水族箱"""
+        if quantity <= 0:
+            return {"success": False, "message": "数量必须大于0"}
         # 检查用户是否存在
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -74,7 +90,7 @@ class AquariumService:
             return {"success": False, "message": "鱼类不存在"}
 
         # 检查水族箱容量
-        current_count = self.inventory_repo.get_aquarium_total_count(user_id)
+        current_count = self.inventory_repo.get_aquarium_total_count(user_id, conn=conn)
         if current_count + quantity > user.aquarium_capacity:
             return {
                 "success": False, 
@@ -82,7 +98,7 @@ class AquariumService:
             }
 
         # 检查鱼塘中是否有足够的鱼（指定品质）
-        fish_inventory = self.inventory_repo.get_fish_inventory(user_id)
+        fish_inventory = self.inventory_repo.get_fish_inventory(user_id, conn=conn)
         matching_items = [
             item for item in fish_inventory
             if item.fish_id == fish_id and item.quality_level == quality_level and item.quantity > 0
@@ -98,10 +114,10 @@ class AquariumService:
                 break
             transfer_quantity = min(remaining, fish_item.quantity)
             self.inventory_repo.update_fish_quantity(
-                user_id, fish_id, -transfer_quantity, quality_level, fish_item.unit_value
+                user_id, fish_id, -transfer_quantity, quality_level, fish_item.unit_value, conn=conn
             )
             self.inventory_repo.add_fish_to_aquarium(
-                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value
+                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value, conn=conn
             )
             remaining -= transfer_quantity
 
@@ -111,10 +127,16 @@ class AquariumService:
             "message": f"已将 {quality_label}{fish_template.name} x{quantity} 放入水族箱！"
         }
 
+    @account_action
     def remove_fish_from_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0) -> Dict[str, Any]:
+        return self._run_transaction(user_id, self._remove_fish_from_aquarium, fish_id, quantity, quality_level)
+
+    def _remove_fish_from_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, *, conn) -> Dict[str, Any]:
         """从水族箱移除鱼到鱼塘"""
+        if quantity <= 0:
+            return {"success": False, "message": "数量必须大于0"}
         # 检查用户是否存在
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
@@ -124,7 +146,7 @@ class AquariumService:
             return {"success": False, "message": "鱼类不存在"}
 
         # 检查水族箱中是否有足够的鱼（指定品质）
-        aquarium_items = self.inventory_repo.get_aquarium_inventory(user_id)
+        aquarium_items = self.inventory_repo.get_aquarium_inventory(user_id, conn=conn)
         matching_items = [
             item for item in aquarium_items
             if item.fish_id == fish_id and item.quality_level == quality_level and item.quantity > 0
@@ -140,10 +162,10 @@ class AquariumService:
                 break
             transfer_quantity = min(remaining, fish_item.quantity)
             self.inventory_repo.remove_fish_from_aquarium(
-                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value
+                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value, conn=conn
             )
             self.inventory_repo.add_fish_to_inventory(
-                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value
+                user_id, fish_id, transfer_quantity, quality_level, fish_item.unit_value, conn=conn
             )
             remaining -= transfer_quantity
 
@@ -153,20 +175,24 @@ class AquariumService:
             "message": f"已将 {quality_label}{fish_template.name} x{quantity} 从水族箱移回鱼塘！"
         }
 
-    def get_aquarium_upgrades(self) -> List[AquariumUpgrade]:
+    def get_aquarium_upgrades(self, *, conn=None) -> List[AquariumUpgrade]:
         """获取所有水族箱升级配置"""
-        return self.inventory_repo.get_aquarium_upgrades()
+        return self.inventory_repo.get_aquarium_upgrades(conn=conn)
 
+    @account_action
     def upgrade_aquarium(self, user_id: str) -> Dict[str, Any]:
+        return self._run_transaction(user_id, self._upgrade_aquarium)
+
+    def _upgrade_aquarium(self, user_id: str, *, conn) -> Dict[str, Any]:
         """升级水族箱容量"""
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
         # 获取当前等级的下一个升级配置
-        current_level = self._get_current_aquarium_level(user.aquarium_capacity)
+        current_level = self._get_current_aquarium_level(user.aquarium_capacity, conn=conn)
         next_level = current_level + 1
-        upgrade_config = self.inventory_repo.get_aquarium_upgrade_by_level(next_level)
+        upgrade_config = self.inventory_repo.get_aquarium_upgrade_by_level(next_level, conn=conn)
 
         if not upgrade_config:
             return {"success": False, "message": "已达到最高等级"}
@@ -190,30 +216,30 @@ class AquariumService:
         user.premium_currency -= upgrade_config.cost_premium
         user.aquarium_capacity = upgrade_config.capacity
 
-        try:
-            self.user_repo.update(user)
-            
-            # 验证更新是否生效
-            updated_user = self.user_repo.get_by_id(user_id)
-            if updated_user and updated_user.aquarium_capacity != upgrade_config.capacity:
-                return {
-                    "success": False,
-                    "message": f"升级失败：数据库更新异常（当前容量：{updated_user.aquarium_capacity}，期望容量：{upgrade_config.capacity}）"
-                }
-            
-            return {
-                "success": True,
-                "message": f"水族箱升级成功！新容量：{upgrade_config.capacity}，花费：{upgrade_config.cost_coins} 金币"
-            }
-        except Exception as e:
+        if not self.user_repo.apply_balance_delta(
+            conn, user_id, coins_delta=-upgrade_config.cost_coins,
+            premium_currency_delta=-upgrade_config.cost_premium,
+            required_coins=upgrade_config.cost_coins, required_premium_currency=upgrade_config.cost_premium,
+        ):
+            raise ValueError("水族箱升级扣款失败")
+        self.user_repo.update_player_fields(user_id, {"aquarium_capacity": user.aquarium_capacity}, conn=conn)
+
+        # 验证更新是否生效
+        updated_user = self.user_repo.get_by_id(user_id, conn=conn)
+        if updated_user and updated_user.aquarium_capacity != upgrade_config.capacity:
             return {
                 "success": False,
-                "message": f"升级失败：{str(e)}"
+                "message": f"升级失败：数据库更新异常（当前容量：{updated_user.aquarium_capacity}，期望容量：{upgrade_config.capacity}）"
             }
 
-    def _get_current_aquarium_level(self, capacity: int) -> int:
+        return {
+            "success": True,
+            "message": f"水族箱升级成功！新容量：{upgrade_config.capacity}，花费：{upgrade_config.cost_coins} 金币"
+        }
+
+    def _get_current_aquarium_level(self, capacity: int, *, conn=None) -> int:
         """根据容量获取当前等级"""
-        upgrades = self.get_aquarium_upgrades()
+        upgrades = self.get_aquarium_upgrades(conn=conn)
         return next(
             (
                 upgrade.level
@@ -233,7 +259,7 @@ class AquariumService:
         next_level = current_level + 1
         next_upgrade = self.inventory_repo.get_aquarium_upgrade_by_level(next_level)
 
-        upgrades = self.get_aquarium_upgrades()
+        upgrades = self.get_aquarium_upgrades(conn=conn)
         current_upgrade = self.inventory_repo.get_aquarium_upgrade_by_level(current_level)
 
         return {

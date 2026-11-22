@@ -1,3 +1,5 @@
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 import sqlite3
 import threading
 import json
@@ -19,10 +21,8 @@ class SqliteNotificationRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 
@@ -46,7 +46,7 @@ class SqliteNotificationRepository:
         with self._write_lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                now = datetime.now()
+                now = get_server_now()
                 now_text = now.strftime(DATETIME_FORMAT)
 
                 if aggregate_key and aggregate_window_seconds > 0:

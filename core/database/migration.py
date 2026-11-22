@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import os
 import re
@@ -26,7 +27,7 @@ def run_migrations(db_path: str, migrations_dir: str):
     """
 
     # 确保版本表存在
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cursor = conn.cursor()
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL PRIMARY KEY)")
@@ -36,7 +37,7 @@ def run_migrations(db_path: str, migrations_dir: str):
             logger.info("schema_version 表已初始化。")
         conn.commit()
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cursor = conn.cursor()
         current_version = get_current_version(cursor)
         logger.info(f"当前数据库版本: {current_version}")
@@ -58,7 +59,7 @@ def run_migrations(db_path: str, migrations_dir: str):
                 module_name = f"data.plugins.astrbot_plugin_fishing.core.database.migrations.{filename[:-3]}"
                 migration_module = importlib.import_module(module_name)
 
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn:
                     conn.row_factory = sqlite3.Row
                     cursor = conn.cursor()
 

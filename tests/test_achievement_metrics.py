@@ -18,14 +18,16 @@ class AchievementMetricsTests(unittest.TestCase):
         self.path = os.path.join(self.temp.name, "fish.db")
         conn = sqlite3.connect(self.path)
         conn.executescript("""
-            CREATE TABLE users(user_id TEXT PRIMARY KEY, is_ai INTEGER DEFAULT 0, coins INTEGER DEFAULT 0, premium_currency INTEGER DEFAULT 0);
+            CREATE TABLE users(user_id TEXT PRIMARY KEY, is_ai INTEGER DEFAULT 0, coins INTEGER DEFAULT 0, premium_currency INTEGER DEFAULT 0, max_coins INTEGER DEFAULT 0);
             CREATE TABLE check_ins(user_id TEXT, check_in_date TEXT, PRIMARY KEY(user_id,check_in_date));
             CREATE TABLE rods(rod_id INTEGER PRIMARY KEY, rarity INTEGER);
             CREATE TABLE accessories(accessory_id INTEGER PRIMARY KEY, rarity INTEGER);
             CREATE TABLE user_rods(rod_instance_id INTEGER PRIMARY KEY, user_id TEXT, rod_id INTEGER,
-                refine_level INTEGER DEFAULT 1, current_durability INTEGER);
+                refine_level INTEGER DEFAULT 1, current_durability INTEGER,
+                is_equipped INTEGER DEFAULT 0, is_locked INTEGER DEFAULT 0, is_in_showcase INTEGER DEFAULT 0);
             CREATE TABLE user_accessories(accessory_instance_id INTEGER PRIMARY KEY, user_id TEXT, accessory_id INTEGER,
-                refine_level INTEGER DEFAULT 1);
+                refine_level INTEGER DEFAULT 1, is_equipped INTEGER DEFAULT 0,
+                is_locked INTEGER DEFAULT 0, is_in_showcase INTEGER DEFAULT 0);
             CREATE TABLE user_showcase(item_type TEXT, instance_id INTEGER);
             CREATE TABLE user_fish_stats(user_id TEXT, fish_id INTEGER, max_weight INTEGER);
             CREATE TABLE fish(fish_id INTEGER PRIMARY KEY, rarity INTEGER, base_value INTEGER);

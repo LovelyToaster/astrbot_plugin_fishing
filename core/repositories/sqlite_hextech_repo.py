@@ -1,4 +1,5 @@
 """SQLite persistence for daily Hextech card selections."""
+from ..database.connections import open_database_connection
 
 import json
 import sqlite3
@@ -14,10 +15,8 @@ class SqliteHextechRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 30000")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, foreign_keys=False)
             self._local.connection = conn
         return conn
 

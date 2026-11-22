@@ -11,10 +11,12 @@ class WofProbabilityBoostEffect(AbstractItemEffect):
     effect_type = "WOF_PROBABILITY_BOOST"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, "WOF_PROBABILITY_BOOST"
+            user.user_id, "WOF_PROBABILITY_BOOST",
+            conn=conn,
         )
         if existing_buff:
             return {
@@ -40,7 +42,7 @@ class WofProbabilityBoostEffect(AbstractItemEffect):
             started_at=now,
             expires_at=expires_at,
         )
-        self.buff_repo.add(new_buff)
+        self.buff_repo.add(new_buff, conn=conn)
 
         return {
             "success": True,

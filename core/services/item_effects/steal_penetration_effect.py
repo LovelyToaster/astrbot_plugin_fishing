@@ -9,7 +9,8 @@ class StealPenetrationEffect(AbstractItemEffect):
     effect_type = "STEAL_PENETRATION_BUFF"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         """
         破灵符效果：获得穿透海灵守护的能力
@@ -18,7 +19,8 @@ class StealPenetrationEffect(AbstractItemEffect):
         total_duration_hours = duration_hours * quantity
         
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, self.effect_type
+            user.user_id, self.effect_type,
+            conn=conn,
         )
         
         now = get_now().replace(tzinfo=None)
@@ -28,7 +30,7 @@ class StealPenetrationEffect(AbstractItemEffect):
             start_time = max(now, existing_buff.expires_at)
             new_expires_at = start_time + timedelta(hours=total_duration_hours)
             existing_buff.expires_at = new_expires_at
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
             
             total_remaining_seconds = (new_expires_at - now).total_seconds()
             total_remaining_hours = total_remaining_seconds / 3600
@@ -44,7 +46,7 @@ class StealPenetrationEffect(AbstractItemEffect):
                 started_at=now,
                 expires_at=new_expires_at,
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
             message = f"⚡ 破灵符激活！你将在未来 {total_duration_hours} 小时内获得穿透海灵守护的能力！"
             
         return {"success": True, "message": message}

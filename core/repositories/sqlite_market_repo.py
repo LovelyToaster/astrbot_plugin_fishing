@@ -1,4 +1,7 @@
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 import sqlite3
+from contextlib import nullcontext
 import threading
 from typing import Optional, List, Tuple, Any
 from datetime import datetime
@@ -8,7 +11,7 @@ from astrbot.api import logger
 # 导入抽象基类和领域模型
 from .abstract_repository import AbstractMarketRepository
 from ..domain.models import MarketListing
-from ..database.connection_manager import DatabaseConnectionManager
+from ..database.connection_manager import DatabaseConnectionManager, write_connection
 
 
 class SqliteMarketRepository(AbstractMarketRepository):
@@ -20,15 +23,9 @@ class SqliteMarketRepository(AbstractMarketRepository):
         self._local = threading.local()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """获取一个线程安全的数据库连接。"""
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                self.db_path, 
-                detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 
@@ -47,7 +44,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
             except (ValueError, AttributeError):
                 # 如果解析失败，记录警告并使用当前时间
                 logger.warning(f"Failed to parse listed_at: {data['listed_at']}. Falling back to current time.")
-                data['listed_at'] = datetime.now()
+                data['listed_at'] = get_server_now()
         
         # 确保 expires_at 是 datetime 对象或 None
         if 'expires_at' in data and isinstance(data['expires_at'], str):
@@ -84,9 +81,9 @@ class SqliteMarketRepository(AbstractMarketRepository):
         )
 
 
-    def get_listing_by_id(self, market_id: int) -> Optional[MarketListing]:
+    def get_listing_by_id(self, market_id: int, *, conn=None) -> Optional[MarketListing]:
         """获取单个市场商品"""
-        with self.db_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self.db_manager.get_connection()) as conn:
             cursor = conn.cursor()
 
             # 检查表结构
@@ -132,7 +129,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     END AS item_description,
                     m.expires_at
                 FROM market m
-                JOIN users u ON m.user_id = u.user_id
+                LEFT JOIN users u ON m.user_id = u.user_id
                 LEFT JOIN rods r ON m.item_type = 'rod' AND m.item_id = r.rod_id
                 LEFT JOIN accessories a ON m.item_type = 'accessory' AND m.item_id = a.accessory_id
                 LEFT JOIN items i ON m.item_type = 'item' AND m.item_id = i.item_id
@@ -268,9 +265,9 @@ class SqliteMarketRepository(AbstractMarketRepository):
             
             return listings, total_count
 
-    def add_listing(self, listing: MarketListing) -> None:
+    def add_listing(self, listing: MarketListing, *, conn=None) -> None:
         """添加一个市场商品"""
-        with self.db_manager.get_connection() as conn:
+        with write_connection(self.db_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             
             # 检查表结构，确定哪些字段存在
@@ -291,7 +288,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.item_description,
                     listing.quantity,
                     listing.price,
-                    listing.listed_at or datetime.now(),
+                    listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.is_anonymous,
                     listing.item_instance_id,
@@ -312,7 +309,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.item_description,
                     listing.quantity,
                     listing.price,
-                    listing.listed_at or datetime.now(),
+                    listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.is_anonymous,
                     listing.item_instance_id,
@@ -331,7 +328,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.item_description,
                     listing.quantity,
                     listing.price,
-                    listing.listed_at or datetime.now(),
+                    listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.is_anonymous,
                     listing.expires_at
@@ -349,7 +346,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.item_description,
                     listing.quantity,
                     listing.price,
-                    listing.listed_at or datetime.now(),
+                    listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.item_instance_id,
                     listing.expires_at
@@ -367,22 +364,20 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.item_description,
                     listing.quantity,
                     listing.price,
-                    listing.listed_at or datetime.now(),
+                    listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.expires_at
                 ))
-            conn.commit()
 
-    def remove_listing(self, market_id: int) -> None:
+    def remove_listing(self, market_id: int, *, conn=None) -> None:
         """移除一个市场商品（通常在购买成功或下架后调用）"""
-        with self.db_manager.get_connection() as conn:
+        with write_connection(self.db_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM market WHERE market_id = ?", (market_id,))
-            conn.commit()
 
-    def update_listing(self, listing: MarketListing) -> None:
+    def update_listing(self, listing: MarketListing, *, conn=None) -> None:
         """更新市场商品信息"""
-        with self.db_manager.get_connection() as conn:
+        with write_connection(self.db_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE market 
@@ -393,4 +388,3 @@ class SqliteMarketRepository(AbstractMarketRepository):
                 listing.refine_level,
                 listing.market_id
             ))
-            conn.commit()

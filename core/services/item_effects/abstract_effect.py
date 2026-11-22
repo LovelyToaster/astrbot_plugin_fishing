@@ -28,9 +28,14 @@ class AbstractItemEffect(ABC):
         self.user_repo = user_repo
         self.buff_repo = buff_repo
 
+    def prepare(self):
+        """在资产事务开始前处理必要的周期维护。"""
+        return None
+
     @abstractmethod
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         """
         应用道具效果。

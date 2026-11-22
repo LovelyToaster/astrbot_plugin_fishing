@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import random
 import sys
 import types
@@ -48,10 +49,10 @@ class FakeGachaRepository:
     def get_free_pools(self):
         return [self.pool] if self.free else []
 
-    def get_user_pity(self, user_id, pool_id):
+    def get_user_pity(self, user_id, pool_id, *, conn=None):
         return SimpleNamespace(current_pity=self.pity)
 
-    def set_user_pity(self, user_id, pool_id, value):
+    def set_user_pity(self, user_id, pool_id, value, *, conn=None):
         self.pity = value
         self.pity_writes.append(value)
 
@@ -76,6 +77,25 @@ class FakeUserRepository:
     def update(self, user):
         self.updates += 1
 
+    def apply_balance_delta(
+        self, conn, user_id, *, coins_delta=0, premium_currency_delta=0,
+        required_coins=0, required_premium_currency=0,
+    ):
+        user = self.get_by_id(user_id)
+        if not user or user.coins < required_coins or user.premium_currency < required_premium_currency:
+            return False
+        if user.coins + coins_delta < 0 or user.premium_currency + premium_currency_delta < 0:
+            return False
+        user.coins += coins_delta
+        user.premium_currency += premium_currency_delta
+        return True
+
+    def write_transaction(self):
+        return nullcontext(object())
+
+    def record_balance_statistics(self, user_id, coins_delta, *, source):
+        pass
+
 
 class FakeInventoryRepository:
     def __init__(self):
@@ -83,16 +103,16 @@ class FakeInventoryRepository:
         self.bait_awards = []
         self.item_awards = []
 
-    def add_rod_instance(self, user_id, rod_id, durability):
+    def add_rod_instance(self, user_id, rod_id, durability, *, conn=None):
         self.rod_awards.append((rod_id, durability))
 
-    def add_accessory_instance(self, user_id, accessory_id):
+    def add_accessory_instance(self, user_id, accessory_id, *, conn=None):
         pass
 
-    def update_bait_quantity(self, user_id, bait_id, quantity):
+    def update_bait_quantity(self, user_id, bait_id, quantity, *, conn=None):
         self.bait_awards.append((bait_id, quantity))
 
-    def update_item_quantity(self, user_id, item_id, quantity):
+    def update_item_quantity(self, user_id, item_id, quantity, *, conn=None):
         self.item_awards.append((item_id, quantity))
 
 
@@ -126,10 +146,10 @@ class FakeLogRepository:
     def __init__(self):
         self.records = []
 
-    def get_gacha_records_count_today(self, user_id, pool_id):
+    def get_gacha_records_count_today(self, user_id, pool_id, *, conn=None, now=None):
         return 0
 
-    def add_gacha_records_batch(self, records):
+    def add_gacha_records_batch(self, records, *, conn=None):
         self.records.extend(records)
 
 
@@ -137,7 +157,7 @@ class FakeAchievementRepository:
     def __init__(self):
         self.titles = []
 
-    def grant_title_to_user(self, user_id, title_id):
+    def grant_title_to_user(self, user_id, title_id, *, conn=None):
         self.titles.append((user_id, title_id))
 
 

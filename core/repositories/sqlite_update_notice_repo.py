@@ -1,4 +1,5 @@
 """Durable release notification state, independent of upstream metadata."""
+from ..database.connections import open_database_connection
 
 import sqlite3
 from contextlib import closing
@@ -11,7 +12,7 @@ class SqliteUpdateNoticeRepository:
     def initialize_existing_users(self, version):
         # First installation leaves existing players unread. Upgrade the old
         # silent baseline once; never reset acknowledgements on later reloads.
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with closing(open_database_connection(self.db_path, foreign_keys=False, row_factory=None)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT value FROM update_notice_state WHERE key = 'initialized'"
@@ -41,7 +42,7 @@ class SqliteUpdateNoticeRepository:
                 )
 
     def get_version(self, user_id):
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with closing(open_database_connection(self.db_path, foreign_keys=False, row_factory=None)) as conn, conn:
             row = conn.execute(
                 "SELECT last_notified_version FROM user_update_notice WHERE user_id = ?",
                 (user_id,),
@@ -49,7 +50,7 @@ class SqliteUpdateNoticeRepository:
             return row[0] if row else None
 
     def initialize_user(self, user_id, version):
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with closing(open_database_connection(self.db_path, foreign_keys=False, row_factory=None)) as conn, conn:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute(
                 "INSERT OR IGNORE INTO user_update_notice VALUES (?, ?)",
@@ -57,7 +58,7 @@ class SqliteUpdateNoticeRepository:
             )
 
     def mark_notified(self, user_id, version):
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+        with closing(open_database_connection(self.db_path, foreign_keys=False, row_factory=None)) as conn, conn:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute(
                 "UPDATE user_update_notice SET last_notified_version = ? WHERE user_id = ?",

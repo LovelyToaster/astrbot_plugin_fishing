@@ -35,8 +35,14 @@ class BroadcastHelper:
         self.ai_nickname = ai_nickname
         self._callback = callback
         self._aggregate_window_seconds = max(0, int(aggregate_window_seconds))
-        self._pending: Dict[str, Tuple[BroadcastEvent, int, threading.Timer]] = {}
+        self._pending: Dict[str, Tuple[BroadcastEvent, int, object]] = {}
         self._lock = threading.RLock()
+        self._loop = None
+        self._timers = None
+
+    def attach_timers(self, timers, loop) -> None:
+        self._timers = timers
+        self._loop = loop
 
     # ---------- 底层 ----------
 
@@ -55,64 +61,54 @@ class BroadcastHelper:
                 text=message,
                 mention_ids=tuple(str(value) for value in (mention_ids or []) if value),
             )
-            if not aggregate_key or self._aggregate_window_seconds <= 0:
+            if not aggregate_key or self._aggregate_window_seconds <= 0 or self._loop is None:
                 self._callback(event)
                 return
             with self._lock:
                 previous = self._pending.get(aggregate_key)
-                if previous:
-                    _, count, timer = previous
-                    timer.cancel()
-                    count += 1
-                else:
-                    count = 1
-
-                timer = threading.Timer(
-                    self._aggregate_window_seconds,
-                    self._flush_aggregate,
-                    args=(aggregate_key,),
-                )
-                timer.daemon = True
-                self._pending[aggregate_key] = (event, count, timer)
-                timer.start()
+                count = previous[1] + 1 if previous else 1
+                token = object()
+                self._pending[aggregate_key] = (event, count, token)
+                self._loop.call_soon_threadsafe(self._schedule_aggregate, aggregate_key, token)
         except Exception:
             logger.debug("[AI] 广播消息失败", exc_info=True)
 
-    def _flush_aggregate(self, aggregate_key: str) -> None:
+    def _schedule_aggregate(self, aggregate_key: str, token) -> None:
         with self._lock:
-            pending = self._pending.pop(aggregate_key, None)
-        if not pending or self._callback is None:
-            return
-        event, count, _ = pending
+            pending = self._pending.get(aggregate_key)
+            if pending is not None and pending[2] is token:
+                self._timers.replace(
+                    ("ai_broadcast", aggregate_key), self._aggregate_window_seconds,
+                    self._flush_aggregate, aggregate_key, token,
+                )
+
+    async def _flush_aggregate(self, aggregate_key: str, token) -> None:
+        with self._lock:
+            pending = self._pending.get(aggregate_key)
+            if pending is None or pending[2] is not token:
+                return
+            event, count, _ = self._pending.pop(aggregate_key)
+        self._send_aggregate(event, count)
+
+    def _send_aggregate(self, event: BroadcastEvent, count: int) -> None:
         if count > 1:
             event = BroadcastEvent(
                 text=f"{event.text}（本窗口累计 {count} 次）",
                 mention_ids=event.mention_ids,
             )
         try:
-            self._callback(event)
+            if self._callback:
+                self._callback(event)
         except Exception:
             logger.debug("[AI] 聚合广播消息失败", exc_info=True)
 
     def flush(self) -> None:
         """立即发送全部待发送广播，供停机和测试使用。"""
         with self._lock:
-            keys = list(self._pending)
-            for key in keys:
-                pending = self._pending.pop(key, None)
-                if pending:
-                    pending[2].cancel()
-                    event, count, _ = pending
-                    if count > 1:
-                        event = BroadcastEvent(
-                            text=f"{event.text}（本窗口累计 {count} 次）",
-                            mention_ids=event.mention_ids,
-                        )
-                    try:
-                        if self._callback:
-                            self._callback(event)
-                    except Exception:
-                        logger.debug("[AI] 刷新聚合广播失败", exc_info=True)
+            pending = tuple(self._pending.values())
+            self._pending.clear()
+        for event, count, _ in pending:
+            self._send_aggregate(event, count)
 
     # ---------- 生命周期 ----------
 

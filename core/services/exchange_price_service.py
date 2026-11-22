@@ -1,6 +1,5 @@
+from ..utils import get_server_now, as_server_time
 import random
-import threading
-import time
 from datetime import datetime, timedelta, time as dt_time
 from typing import Dict, List, Any, Optional
 
@@ -25,19 +24,15 @@ class ExchangePriceService:
             "fish_oil": {"name": "鱼油", "description": "从鱼类中提取的油脂，用途广泛"}
         }
         
-        # 价格更新任务
-        self._price_update_thread: Optional[threading.Thread] = None
-        self._price_update_running = False
-
     def get_market_status(self) -> Dict[str, Any]:
         """获取市场状态"""
         try:
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = get_server_now().strftime("%Y-%m-%d")
             prices = self.exchange_repo.get_prices_for_date(today_str)
             
             if not prices:
                 # 如果没有今日价格，尝试获取昨日价格
-                yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+                yesterday_str = (get_server_now() - timedelta(days=1)).strftime("%Y-%m-%d")
                 y_prices = self.exchange_repo.get_prices_for_date(yesterday_str)
                 if y_prices:
                     price_data = {p.commodity_id: p.price for p in y_prices}
@@ -83,7 +78,7 @@ class ExchangePriceService:
     def get_price_history(self, days: int = 7) -> Dict[str, Any]:
         """获取价格历史"""
         try:
-            end_date = datetime.now()
+            end_date = get_server_now()
             start_date = end_date - timedelta(days=days-1)  # 包含今天
             
             history = {}
@@ -171,64 +166,65 @@ class ExchangePriceService:
     def manual_update_prices(self) -> Dict[str, Any]:
         """手动更新价格（管理员）"""
         try:
-            logger.info("管理员手动触发价格更新...")
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            # 为本次批量更新生成统一的批次时间，确保多商品在同一时间点对齐
-            batch_now = datetime.now()
-            batch_time_str = batch_now.strftime("%H:%M:%S")
-            batch_created_at = batch_now.isoformat()
-            
-            # 先获取“上一次价格”作为基准（优先今日最新，其次昨日，最后初始）
-            base_prices: Dict[str, int] = {}
-            today_prices = self.exchange_repo.get_prices_for_date(today_str)
-            if today_prices:
-                # 取今日各商品的最新一条（按时间升序覆盖即可）
-                for p in sorted(today_prices, key=lambda x: x.time):
-                    base_prices[p.commodity_id] = p.price
+            with self.exchange_repo.write_transaction() as conn:
+                logger.info("管理员手动触发价格更新...")
+                # 为本次批量更新生成统一的批次时间，确保多商品在同一时间点对齐
+                batch_now = get_server_now()
+                today_str = batch_now.strftime("%Y-%m-%d")
+                batch_time_str = batch_now.strftime("%H:%M:%S")
+                batch_created_at = batch_now.isoformat()
 
-            # 对缺失的商品，回退到昨日
-            if len(base_prices) < len(self.commodities):
-                yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-                y_prices = self.exchange_repo.get_prices_for_date(yesterday_str)
-                for p in sorted(y_prices, key=lambda x: x.time):
-                    if p.commodity_id not in base_prices:
+                # 先获取“上一次价格”作为基准（优先今日最新，其次昨日，最后初始）
+                base_prices: Dict[str, int] = {}
+                today_prices = self.exchange_repo.get_prices_for_date(today_str, conn=conn)
+                if today_prices:
+                    # 取今日各商品的最新一条（按时间升序覆盖即可）
+                    for p in sorted(today_prices, key=lambda x: x.time):
                         base_prices[p.commodity_id] = p.price
 
-            # 仍缺失则使用初始价格
-            if len(base_prices) < len(self.commodities):
+                # 对缺失的商品，回退到昨日
+                if len(base_prices) < len(self.commodities):
+                    yesterday_str = (batch_now - timedelta(days=1)).strftime("%Y-%m-%d")
+                    y_prices = self.exchange_repo.get_prices_for_date(yesterday_str, conn=conn)
+                    for p in sorted(y_prices, key=lambda x: x.time):
+                        if p.commodity_id not in base_prices:
+                            base_prices[p.commodity_id] = p.price
+
+                # 仍缺失则使用初始价格
+                if len(base_prices) < len(self.commodities):
+                    for commodity_id in self.commodities.keys():
+                        if commodity_id not in base_prices:
+                            base_prices[commodity_id] = self.config.get("initial_prices", {}).get(commodity_id, 1000)
+
+                logger.info(f"基于当前价格更新：{base_prices}")
+
+                # 计算新价格
+                new_prices = {}
                 for commodity_id in self.commodities.keys():
-                    if commodity_id not in base_prices:
-                        base_prices[commodity_id] = self.config.get("initial_prices", {}).get(commodity_id, 1000)
-            
-            logger.info(f"基于当前价格更新：{base_prices}")
-            
-            # 计算新价格
-            new_prices = {}
-            for commodity_id in self.commodities.keys():
-                last_price = base_prices.get(commodity_id, 100)
-                new_price = self._calculate_new_price(commodity_id, last_price)
-                new_prices[commodity_id] = new_price
-                
-                # 记录价格变化
-                change_percent = ((new_price - last_price) / last_price) * 100
-                logger.info(f"价格变化 {commodity_id}: {last_price} -> {new_price} ({change_percent:+.2f}%)")
-                # 使用统一的批次时间写入，避免同一批次内不同商品 time 不一致
-                self.exchange_repo.add_exchange_price(Exchange(
-                    date=today_str,
-                    time=batch_time_str,
-                    commodity_id=commodity_id,
-                    price=new_price,
-                    update_type="manual",
-                    created_at=batch_created_at
-                ))
-            
-            logger.info(f"强制价格更新完成，新价格：{new_prices}")
-            
-            return {
-                "success": True,
-                "message": "价格更新成功",
-                "prices": new_prices
-            }
+                    last_price = base_prices.get(commodity_id, 100)
+                    new_price = self._calculate_new_price(commodity_id, last_price)
+                    new_prices[commodity_id] = new_price
+
+                    # 记录价格变化
+                    change_percent = ((new_price - last_price) / last_price) * 100
+                    logger.info(f"价格变化 {commodity_id}: {last_price} -> {new_price} ({change_percent:+.2f}%)")
+                    # 使用统一的批次时间写入，避免同一批次内不同商品 time 不一致
+                    self.exchange_repo.add_exchange_price(Exchange(
+                        date=today_str,
+                        time=batch_time_str,
+                        commodity_id=commodity_id,
+                        price=new_price,
+                        update_type="manual",
+                        created_at=batch_created_at
+                    ), conn=conn)
+
+                logger.info(f"强制价格更新完成，新价格：{new_prices}")
+
+                return {
+                    "success": True,
+                    "message": "价格更新成功",
+                    "prices": new_prices
+                }
         except Exception as e:
             logger.error(f"手动更新价格失败: {e}")
             return {"success": False, "message": f"更新失败: {str(e)}"}
@@ -236,37 +232,38 @@ class ExchangePriceService:
     def reset_prices_to_initial(self) -> Dict[str, Any]:
         """重置价格到初始值（管理员）"""
         try:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            # 统一批次时间，确保写入的 time 一致
-            batch_now = datetime.now()
-            batch_time_str = batch_now.strftime("%H:%M:%S")
-            batch_created_at = batch_now.isoformat()
-            
-            # 删除今日现有价格
-            self.exchange_repo.delete_prices_for_date(today_str)
-            
-            # 设置初始价格
-            initial_prices = self.config.get("initial_prices", {
-                "dried_fish": 6000,
-                "fish_roe": 12000,
-                "fish_oil": 10000
-            })
-            
-            for commodity_id, price in initial_prices.items():
-                self.exchange_repo.add_exchange_price(Exchange(
-                    date=today_str,
-                    time=batch_time_str,
-                    commodity_id=commodity_id,
-                    price=price,
-                    update_type="manual",
-                    created_at=batch_created_at
-                ))
-            
-            return {
-                "success": True,
-                "message": "价格已重置到初始值",
-                "prices": initial_prices
-            }
+            with self.exchange_repo.write_transaction() as conn:
+                # 统一批次时间，确保写入的 time 一致
+                batch_now = get_server_now()
+                today_str = batch_now.strftime("%Y-%m-%d")
+                batch_time_str = batch_now.strftime("%H:%M:%S")
+                batch_created_at = batch_now.isoformat()
+
+                # 删除今日现有价格
+                self.exchange_repo.delete_prices_for_date(today_str, conn=conn)
+
+                # 设置初始价格
+                initial_prices = self.config.get("initial_prices", {
+                    "dried_fish": 6000,
+                    "fish_roe": 12000,
+                    "fish_oil": 10000
+                })
+
+                for commodity_id, price in initial_prices.items():
+                    self.exchange_repo.add_exchange_price(Exchange(
+                        date=today_str,
+                        time=batch_time_str,
+                        commodity_id=commodity_id,
+                        price=price,
+                        update_type="manual",
+                        created_at=batch_created_at
+                    ), conn=conn)
+
+                return {
+                    "success": True,
+                    "message": "价格已重置到初始值",
+                    "prices": initial_prices
+                }
         except Exception as e:
             logger.error(f"重置价格失败: {e}")
             return {"success": False, "message": f"重置失败: {str(e)}"}
@@ -293,62 +290,6 @@ class ExchangePriceService:
         new_price = max(min_price, new_price)
         
         return new_price
-
-    def start_daily_price_update_task(self):
-        """启动每日价格更新任务"""
-        if self._price_update_thread and self._price_update_thread.is_alive():
-            logger.info("价格更新线程已在运行中")
-            return
-
-        self._price_update_running = True
-        self._price_update_thread = threading.Thread(target=self._daily_price_update_loop, daemon=True)
-        self._price_update_thread.start()
-        logger.info("价格更新线程已启动")
-
-    def stop_daily_price_update_task(self):
-        """停止每日价格更新任务"""
-        self._price_update_running = False
-        if self._price_update_thread:
-            self._price_update_thread.join(timeout=1.0)
-            logger.info("价格更新线程已停止")
-
-    def _daily_price_update_loop(self):
-        """每日价格更新循环"""
-        # 启动时立即检查是否需要更新价格
-        logger.info("价格更新线程启动，检查当前价格状态...")
-        try:
-            self.update_daily_prices()
-        except Exception as e:
-            logger.error(f"启动时价格检查失败: {e}")
-        
-        while self._price_update_running:
-            try:
-                # 等待到下一个更新时间
-                now = datetime.now()
-                next_update = self._get_next_update_time(now)
-                wait_seconds = (next_update - now).total_seconds()
-                
-                if wait_seconds > 0:
-                    logger.info(f"等待 {wait_seconds/3600:.1f} 小时后进行下次价格更新")
-                    # 分段等待，以便能够及时响应停止信号
-                    while wait_seconds > 0 and self._price_update_running:
-                        sleep_time = min(60, wait_seconds)  # 最多等待60秒
-                        time.sleep(sleep_time)
-                        wait_seconds -= sleep_time
-                
-                if not self._price_update_running:
-                    break
-                
-                # 更新价格（内部已有重复检查机制）
-                logger.info("开始执行价格更新...")
-                self.update_daily_prices()
-                logger.info("价格更新完成")
-                
-            except Exception as e:
-                # 记录错误但继续运行
-                logger.error(f"交易所价格更新任务出错: {e}")
-                logger.error("堆栈信息:", exc_info=True)
-                time.sleep(3600)  # 出错后等待1小时再重试
 
     def _parse_update_schedule(self, value: Any) -> List[dt_time]:
         """Parse update_timing config into a sorted list of time objects."""
@@ -393,137 +334,49 @@ class ExchangePriceService:
             self._update_schedule = [dt_time(hour=9), dt_time(hour=15), dt_time(hour=21)]
         return self._update_schedule
 
-    def _get_next_update_time(self, now: datetime) -> datetime:
-        """获取下一个更新时间"""
-        update_times = self._get_update_times()
-
-        for scheduled_time in update_times:
-            next_update = now.replace(
-                hour=scheduled_time.hour,
-                minute=scheduled_time.minute,
-                second=0,
-                microsecond=0,
-            )
-            if next_update > now:
-                return next_update
-        
-        # 如果今天的所有更新时间都过了，返回明天的第一个更新时间
-        tomorrow = now + timedelta(days=1)
-        first_time = update_times[0]
-        return tomorrow.replace(
-            hour=first_time.hour,
-            minute=first_time.minute,
-            second=0,
-            microsecond=0,
-        )
-
-    def _get_current_update_window(self, now: datetime) -> Optional[tuple[str, Optional[str]]]:
-        """
-        返回当前更新时间窗口 (start_time_str, end_time_str)
-        - 区间为左闭右开 [start, end)
-        - 最后一个窗口 end 为 None，表示到当天结束
-        - 若当前不在任何窗口（如 09:00 前），返回 None
-        """
-        update_times = self._get_update_times()
-        if not update_times:
-            return None
-
-        starts = [t for t in sorted(update_times)]
-        now_time = now.time()
-
-        # 若当前早于第一个窗口，返回 None（不更新）
-        if now_time < starts[0]:
-            return None
-
-        for i, start in enumerate(starts):
-            # 计算下一个窗口的开始
-            end = starts[i + 1] if i + 1 < len(starts) else None
-            # 判断是否落在 [start, end)
-            if end is None:
-                if now_time >= start:
-                    return (start.strftime("%H:%M:%S"), None)
-            elif start <= now_time < end:
-                return (start.strftime("%H:%M:%S"), end.strftime("%H:%M:%S"))
+    def current_price_slot(self, now: datetime) -> Optional[datetime]:
+        for at in reversed(self._get_update_times()):
+            if now.time() >= at:
+                return now.replace(hour=at.hour, minute=at.minute, second=0, microsecond=0)
         return None
 
-    def update_daily_prices(self):
-        """更新每日价格"""
-        try:
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            now = datetime.now()
-
-            # 确定当前是否处于允许的更新时间窗口
-            window = self._get_current_update_window(now)
-            if window is None:
-                logger.info("当前不在自动更新时间窗口内，跳过自动更新")
-                return
-            window_start, window_end = window
-            # 使用窗口开始时间作为本批次的统一时间戳，确保对齐
-            batch_time_str = window_start
-            batch_created_at = now.isoformat()
-
-            # 检查今日是否已有当前窗口的自动更新
-            existing_prices = self.exchange_repo.get_prices_for_date(today_str)
-            if existing_prices:
-                auto_updates_in_window = [
-                    p for p in existing_prices
-                    if p.update_type == "auto"
-                    and p.time >= window_start
-                    and (window_end is None or p.time < window_end)
-                ]
-                if auto_updates_in_window:
-                    logger.info(f"今日在窗口 {window_start} - {window_end or '24:00:00'} 已更新，跳过自动更新")
-                    return
-            
-            # 以“上一次价格”为基准：优先取今日最新记录；若无则回退到昨日；再无则初始
-            last_prices: Dict[str, int] = {}
-            # 今日最新
-            if existing_prices:
-                for p in sorted(existing_prices, key=lambda x: x.time):
-                    last_prices[p.commodity_id] = p.price
-
-            # 回退到昨日（仅填补缺失的商品）
-            if len(last_prices) < len(self.commodities):
-                yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-                y_prices = self.exchange_repo.get_prices_for_date(yesterday_str)
-                for p in sorted(y_prices, key=lambda x: x.time):
-                    if p.commodity_id not in last_prices:
-                        last_prices[p.commodity_id] = p.price
-
-            # 最后使用初始价格补齐
-            if len(last_prices) < len(self.commodities):
-                init_prices = self.config.get("initial_prices", {
-                    "dried_fish": 6000,
-                    "fish_roe": 12000,
-                    "fish_oil": 10000
-                })
-                for commodity_id in self.commodities.keys():
-                    if commodity_id not in last_prices:
-                        last_prices[commodity_id] = init_prices.get(commodity_id, 1000)
-
-            logger.info(f"基于上一次价格更新：{last_prices}")
-
-            # 如果没有商品数据，跳过价格更新
-            if not self.commodities:
+    def run_price_window(self, slot: datetime, should_stop):
+        repo = self.exchange_repo
+        with repo.write_transaction() as conn:
+            now = get_server_now()
+            if should_stop() or self.current_price_slot(now) != slot:
                 return
 
-            # 计算新价格
-            new_prices = {}
-            for commodity_id in self.commodities.keys():
-                last_price = last_prices.get(commodity_id, self.config.get("initial_prices", {}).get(commodity_id, 100))
-                new_price = self._calculate_new_price(commodity_id, last_price)
-                new_prices[commodity_id] = new_price
-                
-                self.exchange_repo.add_exchange_price(Exchange(
-                    date=today_str,
-                    time=batch_time_str,
-                    commodity_id=commodity_id,
-                    price=new_price,
-                    update_type="auto",
-                    created_at=batch_created_at
-                ))
-            
-            logger.info(f"价格更新完成，新价格：{new_prices}")
+            today = slot.strftime("%Y-%m-%d")
+            window_start = slot.strftime("%H:%M:%S")
+            window_end = next(
+                (at.strftime("%H:%M:%S") for at in self._get_update_times() if at > slot.time()),
+                None,
+            )
+            prices = repo.get_prices_for_date(today, conn=conn)
+            updated = {
+                p.commodity_id for p in prices
+                if p.update_type == "auto" and p.time >= window_start
+                and (window_end is None or p.time < window_end)
+            }
+            missing = [commodity_id for commodity_id in self.commodities if commodity_id not in updated]
+            if not missing:
+                return
 
-        except Exception as e:
-            logger.error(f"更新每日价格失败: {e}")
+            last_prices = {p.commodity_id: p.price for p in prices}
+            if any(commodity_id not in last_prices for commodity_id in missing):
+                yesterday = (slot - timedelta(days=1)).strftime("%Y-%m-%d")
+                for price in repo.get_prices_for_date(yesterday, conn=conn):
+                    last_prices.setdefault(price.commodity_id, price.price)
+            defaults = self.config.get("initial_prices", {
+                "dried_fish": 6000, "fish_roe": 12000, "fish_oil": 10000,
+            })
+
+            for commodity_id in missing:
+                base = last_prices.get(commodity_id, defaults.get(commodity_id, 1000))
+                repo.add_exchange_price(Exchange(
+                    date=today, time=window_start, commodity_id=commodity_id,
+                    price=self._calculate_new_price(commodity_id, base),
+                    update_type="auto", created_at=now.isoformat(),
+                ), conn=conn)
+        logger.info(f"交易所价格已更新，窗口 {slot}，共 {len(missing)} 种商品")

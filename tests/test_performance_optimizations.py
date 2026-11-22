@@ -45,7 +45,11 @@ class PerformanceOptimizationTests(unittest.TestCase):
                     base_value INTEGER NOT NULL,
                     min_weight REAL NOT NULL,
                     max_weight REAL NOT NULL,
-                    icon_url TEXT
+                    icon_url TEXT,
+                    is_event_only INTEGER DEFAULT 0,
+                    event_tag TEXT,
+                    sell_currency TEXT DEFAULT 'coins',
+                    event_id INTEGER
                 );
                 CREATE TABLE rods (
                     rod_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -201,26 +205,18 @@ class PerformanceOptimizationTests(unittest.TestCase):
         expected_days = min(5, today.day - 1)
         self.assertEqual(consecutive, expected_days)
 
-    def test_achievement_service_startup_delay_and_stop(self):
-        """测试成就系统后台线程的延时与优雅停止"""
+    def test_achievement_scan_checks_stop_between_players(self):
+        processed = []
         ach_service = AchievementService(
             achievement_repo=None,
-            user_repo=None,
+            user_repo=SimpleNamespace(get_all_user_ids=lambda: ["first", "second"]),
             inventory_repo=None,
             item_template_repo=None,
             log_repo=None
         )
-
-        ach_service.start_achievement_check_task()
-        self.assertTrue(ach_service.achievement_check_running)
-        self.assertTrue(ach_service.achievement_check_thread.is_alive())
-
-        # 测试毫秒级优雅退出（不阻塞120秒延时或600秒轮询）
-        t0 = time.perf_counter()
-        ach_service.stop_achievement_check_task()
-        t_stop = time.perf_counter() - t0
-        self.assertFalse(ach_service.achievement_check_running)
-        self.assertLess(t_stop, 0.5, f"线程停止耗时过长: {t_stop:.4f}s")
+        ach_service._process_user_achievements = processed.append
+        ach_service.run_achievement_scan(lambda: bool(processed))
+        self.assertEqual(processed, ["first"])
 
     def test_async_save_image_non_blocking(self):
         """测试异步图片保存 helper"""

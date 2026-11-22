@@ -7,7 +7,8 @@ class StealProtectionRemovalEffect(AbstractItemEffect):
     effect_type = "STEAL_PROTECTION_REMOVAL"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         """
         驱灵香效果：用于驱散目标玩家的海灵守护效果。

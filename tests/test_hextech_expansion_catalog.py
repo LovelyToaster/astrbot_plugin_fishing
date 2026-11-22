@@ -1,3 +1,4 @@
+from copy import copy
 import dataclasses
 import importlib
 import json
@@ -58,8 +59,10 @@ class ExpansionCatalogTests(unittest.TestCase):
             repo.add(user)
             loaded = repo.get_by_id(user.user_id)
             self.assertEqual(loaded.wof_hextech_snapshot, user.wof_hextech_snapshot)
+            before = copy(loaded)
             loaded.wof_hextech_snapshot = None
-            repo.update(loaded)
+            with repo.write_transaction() as conn:
+                repo.settle_wheel(conn, before, loaded, completed=0)
             self.assertIsNone(repo.get_by_id(user.user_id).wof_hextech_snapshot)
         finally:
             if repo is not None:

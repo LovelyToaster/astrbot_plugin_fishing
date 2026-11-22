@@ -1,3 +1,5 @@
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 import sqlite3
 import threading
 import json
@@ -5,6 +7,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 # 导入抽象基类和领域模型
+from ..database.connection_manager import write_connection
 from .abstract_repository import AbstractAchievementRepository, UserAchievementProgress
 from ..domain.models import Achievement
 
@@ -17,10 +20,8 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES)
             self._local.connection = conn
         return conn
 
@@ -87,11 +88,10 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
 
             conn.commit()
 
-    def grant_title_to_user(self, user_id: str, title_id: int) -> None:
-        with self._get_connection() as conn:
+    def grant_title_to_user(self, user_id: str, title_id: int, *, conn=None) -> None:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
-            cursor.execute("INSERT OR IGNORE INTO user_titles (user_id, title_id, unlocked_at) VALUES (?, ?, ?)", (user_id, title_id, datetime.now()))
-            conn.commit()
+            cursor.execute("INSERT OR IGNORE INTO user_titles (user_id, title_id, unlocked_at) VALUES (?, ?, ?)", (user_id, title_id, get_server_now()))
 
     def revoke_title_from_user(self, user_id: str, title_id: int) -> None:
         with self._get_connection() as conn:
@@ -112,13 +112,12 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
                 (user_id, str(metric), int(delta)),
             )
 
-    def increment_counters_batch(self, user_id: str, deltas: Dict[str, int]) -> None:
+    def increment_counters_batch(self, user_id: str, deltas: Dict[str, int], *, conn=None) -> None:
         """批量原子累加多个成就统计计数器"""
         valid = [(user_id, str(k), int(v)) for k, v in (deltas or {}).items() if k and int(v or 0) > 0]
         if not valid:
             return
-        conn = self._get_connection()
-        with conn:
+        with write_connection(self._get_connection, conn) as conn:
             conn.executemany(
                 """INSERT INTO achievement_counters (user_id, metric, value)
                 VALUES (?, ?, ?)
@@ -238,9 +237,17 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
                     if reward_type in ("coins", "premium_currency"):
                         if int(value or 0) * int(quantity or 0) > 0:
                             column = "coins" if reward_type == "coins" else "premium_currency"
-                            conn.execute("UPDATE users SET " + column + " = " + column + " + ? WHERE user_id = ?", (value * quantity, user_id))
+                            amount = int(value) * int(quantity)
+                            if column == "coins":
+                                updated = conn.execute("""UPDATE users SET coins=COALESCE(coins,0)+?,
+                                    max_coins=MAX(COALESCE(max_coins,0),COALESCE(coins,0)+?)
+                                    WHERE user_id=?""", (amount, amount, user_id)).rowcount
+                            else:
+                                updated = conn.execute("UPDATE users SET premium_currency=COALESCE(premium_currency,0)+? WHERE user_id=?", (amount, user_id)).rowcount
+                            if updated != 1:
+                                raise ValueError("Achievement user not found")
                     elif reward_type == "title":
-                        conn.execute("INSERT OR IGNORE INTO user_titles(user_id, title_id, unlocked_at) VALUES (?, ?, ?)", (user_id, value, datetime.now()))
+                        conn.execute("INSERT OR IGNORE INTO user_titles(user_id, title_id, unlocked_at) VALUES (?, ?, ?)", (user_id, value, get_server_now()))
                     elif reward_type == "bait":
                         conn.execute("""INSERT INTO user_bait_inventory(user_id, bait_id, quantity)
                             VALUES (?, ?, ?) ON CONFLICT(user_id, bait_id)
@@ -261,13 +268,13 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
                         t_id = int(cur.lastrowid)
                     conn.execute(
                         "INSERT OR IGNORE INTO user_titles(user_id, title_id, unlocked_at) VALUES (?, ?, ?)",
-                        (user_id, t_id, datetime.now()),
+                        (user_id, t_id, get_server_now()),
                     )
 
                 conn.execute("""INSERT INTO user_achievement_progress(user_id, achievement_id, current_progress, completed_at)
                     VALUES (?, ?, ?, ?) ON CONFLICT(user_id, achievement_id) DO UPDATE SET
                     current_progress=excluded.current_progress, completed_at=excluded.completed_at""",
-                    (user_id, achievement_id, progress, datetime.now()))
+                    (user_id, achievement_id, progress, get_server_now()))
 
             inserted = 0
             prem_val = int(premium_amount or 0)
@@ -287,7 +294,7 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
                             WHERE recipient_id=? AND type='achievement' AND is_read=0
                             ORDER BY id DESC LIMIT 1""", (user_id,)).fetchone()
                         detail = {"name": name, "amount": prem_val}
-                        now = datetime.now().isoformat(sep=" ", timespec="seconds")
+                        now = get_server_now().isoformat(sep=" ", timespec="seconds")
                         if pending:
                             payload = json.loads(pending["details"])
                             payload.setdefault("items", []).append(detail)

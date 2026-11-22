@@ -4,6 +4,10 @@
 """
 
 import json
+from copy import deepcopy
+from threading import RLock
+from .account_lock import account_action
+from ..repositories.sqlite_slot_repo import SqliteSlotRepository
 import os
 import random
 import secrets
@@ -18,12 +22,7 @@ from astrbot.api import logger
 # ---------------------------------------------------------------------------
 # 工具函数
 # ---------------------------------------------------------------------------
-try:
-    from ..utils import get_now
-except ImportError:
-    def get_now() -> datetime:
-        from datetime import timezone, timedelta as td
-        return datetime.now(timezone(td(hours=8))).replace(tzinfo=None)
+from ..utils import get_now
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +129,8 @@ class SlotService:
 
     def __init__(self, user_repo, log_repo, config: Dict[str, Any],
                  data_dir: Optional[str] = None):
+        self._state_lock = RLock()
+        self.slot_repo = SqliteSlotRepository()
         self.user_repo = user_repo
         self.log_repo = log_repo
         self.config = config
@@ -196,46 +197,39 @@ class SlotService:
             return None
         return os.path.join(self._data_dir, "slot_state.json")
 
-    def _load_state(self):
-        """从文件恢复 daily_usage / jackpot_pool / lose_streak"""
-        path = self._state_file_path
-        if not path or not os.path.exists(path):
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if "daily_usage" in data and isinstance(data["daily_usage"], dict):
-                self._daily_usage = data["daily_usage"]
-            if "jackpot_pool" in data and isinstance(data["jackpot_pool"], (int, float)):
-                self.jackpot_pool = int(data["jackpot_pool"])
-            if "lose_streak" in data and isinstance(data["lose_streak"], dict):
-                self._lose_streak = data["lose_streak"]
-            logger.info(f"🎰 拉杆机状态已恢复：奖池 {self.jackpot_pool:,}，{len(self._daily_usage)} 位用户的每日记录")
-        except Exception as e:
-            logger.warning(f"🎰 拉杆机状态恢复失败: {e}")
+    def _state_snapshot(self):
+        return deepcopy({"daily_usage": self._daily_usage, "jackpot_pool": self.jackpot_pool,
+                         "lose_streak": self._lose_streak})
 
-    def _save_state(self):
-        """将 daily_usage / jackpot_pool / lose_streak 持久化到文件"""
+    def _apply_state(self, data):
+        if "daily_usage" in data and isinstance(data["daily_usage"], dict):
+            self._daily_usage = deepcopy(data["daily_usage"])
+        if "jackpot_pool" in data and isinstance(data["jackpot_pool"], (int, float)):
+            self.jackpot_pool = int(data["jackpot_pool"])
+        if "lose_streak" in data and isinstance(data["lose_streak"], dict):
+            self._lose_streak = deepcopy(data["lose_streak"])
+
+    def _load_state(self):
+        """数据库为准；只有首次初始化时导入旧 slot_state.json。"""
+        legacy = None
         path = self._state_file_path
-        if not path:
-            return
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            data = {
-                "daily_usage": self._daily_usage,
-                "jackpot_pool": self.jackpot_pool,
-                "lose_streak": self._lose_streak,
-            }
-            tmp_path = path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            # 原子替换，防止写入中途崩溃导致数据损坏
-            if os.path.exists(path):
-                os.replace(tmp_path, path)
-            else:
-                os.rename(tmp_path, path)
-        except Exception as e:
-            logger.warning(f"🎰 拉杆机状态保存失败: {e}")
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as source:
+                    legacy = json.load(source)
+            except (OSError, ValueError) as exc:
+                logger.warning(f"拉杆机旧状态文件读取失败: {exc}")
+        with self.user_repo.write_transaction() as conn:
+            state = self.slot_repo.get_state(conn)
+            if state is None:
+                if isinstance(legacy, dict):
+                    self._apply_state(legacy)
+                state = self._state_snapshot()
+                self.slot_repo.save_state(conn, state)
+            self._apply_state(state)
+
+    def _save_state(self, conn):
+        self.slot_repo.save_state(conn, self._state_snapshot())
 
     # ----- 幸运时段 -----
 
@@ -409,7 +403,37 @@ class SlotService:
 
     # ----- 公开 API -----
 
+    @account_action
     def spin(self, user_id: str, tier_name: str = "铜") -> Dict[str, Any]:
+        postcommit_records = []
+        with self._state_lock:
+            history = deepcopy(self._history.get(user_id))
+            state = self._state_snapshot()
+            try:
+                with self.user_repo.write_transaction() as conn:
+                    persisted = self.slot_repo.get_state(conn)
+                    if persisted is not None:
+                        self._apply_state(persisted)
+                        state = self._state_snapshot()
+                    result = self._spin_in_transaction(user_id, tier_name, conn, postcommit_records)
+            except BaseException:
+                self._apply_state(state)
+                if history is None:
+                    self._history.pop(user_id, None)
+                else:
+                    self._history[user_id] = history
+                raise
+        if result.get("success"):
+            self.user_repo.record_balance_statistics(user_id, result["net"], source="slot")
+        if self._gambling_record_callback:
+            for record in postcommit_records:
+                try:
+                    self._gambling_record_callback(*record)
+                except Exception as exc:
+                    logger.error(f"拉杆机结算完成，但记录读博失败: {exc}")
+        return result
+
+    def _spin_in_transaction(self, user_id, tier_name, conn, postcommit_records) -> Dict[str, Any]:
         """
         执行一次拉杆。
 
@@ -433,7 +457,7 @@ class SlotService:
                     "message": f"❌ 今日拉杆次数已用完（{self.daily_limit}/{self.daily_limit}），明天再来吧！"}
 
         # 3) 检查余额
-        user = self.user_repo.get_by_id(user_id)
+        user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "❌ 请先注册（/注册）"}
         if user.coins < cost:
@@ -442,7 +466,6 @@ class SlotService:
 
         # 4) 扣费
         user.coins -= cost
-        self.user_repo.update(user)
 
         # 5) 累积奖池
         contribution = int(cost * tier.jackpot_contribution)
@@ -474,36 +497,27 @@ class SlotService:
             result.payout += mini_win
             result.net = result.payout - cost
 
-        # 9) 发放奖金
-        if result.payout > 0:
-            payout_user = self.user_repo.get_by_id(user_id)
-            if payout_user:
-                payout_user.coins += result.payout
-                self.user_repo.update(payout_user)
+        # 扣费与奖金只按净额落账，但付款门槛仍按完整费用校验。
+        if not self.user_repo.apply_balance_delta(
+            conn, user_id, coins_delta=result.payout - cost, required_coins=cost,
+        ):
+            raise ValueError("拉杆机余额结算失败")
 
         # 10) 更新使用次数
         self._increment_usage(user_id)
 
         # 10.5) 持久化状态
-        self._save_state()
+        self._save_state(conn)
 
         # 11) 记录历史
         self._add_history(user_id, result, tier.name)
 
-        # 12) 写入统一读博记录
-        if self._gambling_record_callback:
-            try:
-                nickname = user.nickname if user.nickname else "未知"
-                self._gambling_record_callback(
-                    "拉杆机", f"slot_{int(time.time()*1000)}",
-                    user_id, nickname, cost, result.net, 
-                    f"{tier.name} | {result.match_desc}"
-                )
-            except Exception as e:
-                logger.error(f"拉杆机写入读博记录失败: {e}")
+        postcommit_records.append(("拉杆机", f"slot_{time.time_ns()}", user_id,
+                                   user.nickname or "未知", cost, result.net,
+                                   f"{tier.name} | {result.match_desc}"))
 
         # 13) 构建返回
-        updated_user = self.user_repo.get_by_id(user_id)
+        updated_user = self.user_repo.get_by_id(user_id, conn=conn)
         return {
             "success": True,
             "result": self._result_to_dict(result),

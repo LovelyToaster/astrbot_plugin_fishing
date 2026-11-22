@@ -23,16 +23,40 @@ class AbstractUserRepository(ABC):
     """用户数据仓储接口"""
     # 根据ID获取用户
     @abstractmethod
-    def get_by_id(self, user_id: str) -> Optional[User]: pass
+    def get_by_id(self, user_id: str, *, conn=None) -> Optional[User]: pass
     # 检查用户是否存在
     @abstractmethod
     def check_exists(self, user_id: str) -> bool: pass
     # 新增一个用户
     @abstractmethod
     def add(self, user: User) -> None: pass
-    # 更新用户信息
     @abstractmethod
-    def update(self, user: User) -> None: pass
+    def write_transaction(self): pass
+    @abstractmethod
+    def settle_social(self, conn, before: User, after: User, *, kind: str): pass
+    @abstractmethod
+    def settle_wheel(self, conn, before: User, after: User, *, completed: int): pass
+    @abstractmethod
+    def settle_wipe_bomb(self, conn, before: User, after: User, *, completed: bool): pass
+    @abstractmethod
+    def settle_checkin(self, conn, user: User, *, coins_delta: int = 0,
+                       premium_delta: int = 0, checkin_date=None) -> None: pass
+    @abstractmethod
+    def settle_fishing(self, conn, before: User, after: User, *, caught: bool) -> None: pass
+    @abstractmethod
+    def update_nickname(self, user_id: str, nickname: str) -> bool: pass
+    @abstractmethod
+    def update_player_fields(self, user_id: str, fields: Dict[str, Any], *, conn=None) -> bool: pass
+    @abstractmethod
+    def apply_balance_delta(
+        self, conn, user_id: str, *, coins_delta: int = 0,
+        premium_currency_delta: int = 0, required_coins: int = 0,
+        required_premium_currency: int = 0,
+    ) -> bool: pass
+    @abstractmethod
+    def record_balance_statistics(self, user_id: str, coins_delta: int, *, source: str) -> None: pass
+    @abstractmethod
+    def deduct_balance_up_to(self, user_id: str, amount: int, *, currency="coins") -> int: pass
     @abstractmethod
     def adjust_balance(
         self,
@@ -198,19 +222,19 @@ class AbstractInventoryRepository(ABC):
     """用户库存仓储接口"""
     # 获取用户的鱼类库存
     @abstractmethod
-    def get_fish_inventory(self, user_id: str) -> List[UserFishInventoryItem]: pass
+    def get_fish_inventory(self, user_id: str, *, conn=None) -> List[UserFishInventoryItem]: pass
     # 获取用户鱼类库存的总价值
     @abstractmethod
     def get_fish_inventory_value(self, user_id: str, rarity: Optional[int] = None) -> int: pass
     # 向用户鱼类库存添加鱼
     @abstractmethod
-    def add_fish_to_inventory(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def add_fish_to_inventory(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     # 清空用户鱼类库存
     @abstractmethod
     def clear_fish_inventory(self, user_id: str, rarity: Optional[int] = None) -> None: pass
     # 更新用户鱼类库存数量
     @abstractmethod
-    def update_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def update_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     
     # --- 展示柜相关方法 ---
     @abstractmethod
@@ -227,70 +251,70 @@ class AbstractInventoryRepository(ABC):
     # --- 水族箱相关方法 ---
     # 获取用户水族箱中的鱼
     @abstractmethod
-    def get_aquarium_inventory(self, user_id: str) -> List[UserAquariumItem]: pass
+    def get_aquarium_inventory(self, user_id: str, *, conn=None) -> List[UserAquariumItem]: pass
     # 获取用户水族箱中鱼的总价值
     @abstractmethod
     def get_aquarium_inventory_value(self, user_id: str, rarity: Optional[int] = None) -> int: pass
     # 向用户水族箱添加鱼
     @abstractmethod
-    def add_fish_to_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def add_fish_to_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     # 从用户水族箱移除鱼
     @abstractmethod
-    def remove_fish_from_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def remove_fish_from_aquarium(self, user_id: str, fish_id: int, quantity: int = 1, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     # 更新用户水族箱中鱼的数量
     @abstractmethod
-    def update_aquarium_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def update_aquarium_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     # 清空用户水族箱
     @abstractmethod
     def clear_aquarium_inventory(self, user_id: str, rarity: Optional[int] = None) -> None: pass
     # 获取用户水族箱中鱼的总数量
     @abstractmethod
-    def get_aquarium_total_count(self, user_id: str) -> int: pass
+    def get_aquarium_total_count(self, user_id: str, *, conn=None) -> int: pass
     # 获取用户指定鱼类的总数量（包括鱼塘和水族箱）
     @abstractmethod
     def get_user_total_fish_count(self, user_id: str, fish_id: int) -> int: pass
     # 智能扣除鱼类：优先从鱼塘扣除，不足时从水族箱扣除
     @abstractmethod
-    def deduct_fish_smart(self, user_id: str, fish_id: int, quantity: int, quality_level: int = 0) -> None: pass
+    def deduct_fish_smart(self, user_id: str, fish_id: int, quantity: int, quality_level: int = 0, *, conn=None) -> None: pass
     # 获取所有水族箱升级配置
     @abstractmethod
-    def get_aquarium_upgrades(self) -> List[AquariumUpgrade]: pass
+    def get_aquarium_upgrades(self, *, conn=None) -> List[AquariumUpgrade]: pass
     # 根据等级获取水族箱升级配置
     @abstractmethod
-    def get_aquarium_upgrade_by_level(self, level: int) -> Optional[AquariumUpgrade]: pass
+    def get_aquarium_upgrade_by_level(self, level: int, *, conn=None) -> Optional[AquariumUpgrade]: pass
     # 卖出所有鱼，每种保留一条
     @abstractmethod
     def sell_fish_keep_one(self, user_id: str) -> int: pass
     # 获取用户的鱼饵库存
     @abstractmethod
-    def get_user_bait_inventory(self, user_id: str) -> Dict[int, int]: pass
+    def get_user_bait_inventory(self, user_id: str, *, conn=None) -> Dict[int, int]: pass
     # 随机获取一个用户的鱼饵
     @abstractmethod
-    def get_random_bait(self, user_id: str) -> Optional[int]: pass
+    def get_random_bait(self, user_id: str, *, conn=None) -> Optional[int]: pass
     # 更新用户的鱼饵数量
     @abstractmethod
-    def update_bait_quantity(self, user_id: str, bait_id: int, delta: int) -> None: pass
+    def update_bait_quantity(self, user_id: str, bait_id: int, delta: int, *, conn=None) -> None: pass
     # 获取用户的道具库存
     @abstractmethod
-    def get_user_item_inventory(self, user_id: str) -> Dict[int, int]: pass
+    def get_user_item_inventory(self, user_id: str, *, conn=None) -> Dict[int, int]: pass
     # 更新用户的道具数量
     @abstractmethod
-    def update_item_quantity(self, user_id: str, item_id: int, delta: int) -> None: pass
+    def update_item_quantity(self, user_id: str, item_id: int, delta: int, *, conn=None) -> None: pass
     # 获取用户的所有鱼竿实例
     @abstractmethod
-    def get_user_rod_instances(self, user_id: str) -> List[UserRodInstance]: pass
+    def get_user_rod_instances(self, user_id: str, *, conn=None) -> List[UserRodInstance]: pass
     # 为用户添加一个鱼竿实例
     @abstractmethod
-    def add_rod_instance(self, user_id: str, rod_id: int, durability: Optional[int], refine_level: int = 1) -> UserRodInstance: pass
+    def add_rod_instance(self, user_id: str, rod_id: int, durability: Optional[int], refine_level: int = 1, *, conn=None) -> UserRodInstance: pass
     # 删除一个鱼竿实例
     @abstractmethod
-    def delete_rod_instance(self, rod_instance_id: int) -> None: pass
+    def delete_rod_instance(self, rod_instance_id: int, *, conn=None) -> None: pass
     # 获取用户当前装备的鱼竿
     @abstractmethod
-    def get_user_equipped_rod(self, user_id: str) -> Optional[UserRodInstance]: pass
+    def get_user_equipped_rod(self, user_id: str, *, conn=None) -> Optional[UserRodInstance]: pass
     # 根据user_id 和 rod_instance_id 获取用户的鱼竿实例
     @abstractmethod
-    def get_user_rod_instance_by_id(self, user_id: str, rod_instance_id: int) -> Optional[UserRodInstance]: pass
+    def get_user_rod_instance_by_id(self, user_id: str, rod_instance_id: int, *, conn=None) -> Optional[UserRodInstance]: pass
     # 清除用户的所有鱼竿实例（未装备和五星）
     @abstractmethod
     def clear_user_rod_instances(self, user_id: str) -> None: pass
@@ -299,13 +323,13 @@ class AbstractInventoryRepository(ABC):
     def clear_user_accessory_instances(self, user_id: str) -> None: pass
     # 根据 user_id 和 accessory_instance_id 获取用户的饰品实例
     @abstractmethod
-    def get_user_accessory_instance_by_id(self, user_id: str, accessory_instance_id: int) -> Optional[UserAccessoryInstance]: pass
+    def get_user_accessory_instance_by_id(self, user_id: str, accessory_instance_id: int, *, conn=None) -> Optional[UserAccessoryInstance]: pass
     # 获取用户当前装备的饰品
     @abstractmethod
-    def get_user_equipped_accessory(self, user_id: str) -> Optional[UserAccessoryInstance]: pass
+    def get_user_equipped_accessory(self, user_id: str, *, conn=None) -> Optional[UserAccessoryInstance]: pass
     # 统一设置用户的装备状态
     @abstractmethod
-    def set_equipment_status(self, user_id: str, rod_instance_id: Optional[int] = None, accessory_instance_id: Optional[int] = None) -> None: pass
+    def set_equipment_status(self, user_id: str, rod_instance_id: Optional[int] = None, accessory_instance_id: Optional[int] = None, *, conn=None) -> None: pass
     # 获取用户所有一次性鱼饵
     @abstractmethod
     def get_user_disposable_baits(self, user_id: str) -> Dict[int, int]: pass
@@ -314,25 +338,28 @@ class AbstractInventoryRepository(ABC):
     def get_user_titles(self, user_id: str) -> List[int]: pass
     # 获取用户的所有鱼竿实例
     @abstractmethod
-    def get_user_accessory_instances(self, user_id: str) -> List[UserAccessoryInstance]: pass
+    def get_user_accessory_instances(self, user_id: str, *, conn=None) -> List[UserAccessoryInstance]: pass
     # 新增一个饰品实例
     @abstractmethod
-    def add_accessory_instance(self, user_id: str, accessory_id: int, refine_level: int = 1) -> UserAccessoryInstance: pass
+    def add_accessory_instance(self, user_id: str, accessory_id: int, refine_level: int = 1, *, conn=None) -> UserAccessoryInstance: pass
     # 删除一个饰品实例
     @abstractmethod
-    def delete_accessory_instance(self, accessory_instance_id: int) -> None: pass
+    def delete_accessory_instance(self, accessory_instance_id: int, *, conn=None) -> None: pass
     # 更新用户鱼类数量(增减)
     @abstractmethod
-    def update_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None) -> None: pass
+    def update_fish_quantity(self, user_id: str, fish_id: int, delta: int, quality_level: int = 0, unit_value: Optional[int] = None, *, conn=None) -> None: pass
     # 获取钓鱼区域信息
     @abstractmethod
-    def get_zone_by_id(self, zone_id: int) -> FishingZone: pass
+    def get_zone_by_id(self, zone_id: int, *, conn=None) -> FishingZone: pass
     # 更新钓鱼区域信息
     @abstractmethod
-    def update_fishing_zone(self, zone: FishingZone) -> None: pass
+    def update_fishing_zone(self, zone: FishingZone, *, conn=None) -> None: pass
     # 获取所有钓鱼区域
     @abstractmethod
-    def get_all_zones(self) -> List[FishingZone]: pass
+    def get_all_zones(self, *, conn=None) -> List[FishingZone]: pass
+
+    @abstractmethod
+    def reset_fishing_zone_quotas(self, period_start): pass
 
     @abstractmethod
     def update_zone_configs(self, zone_id: int, configs: str) -> None: pass
@@ -347,36 +374,36 @@ class AbstractInventoryRepository(ABC):
     def delete_zone(self, zone_id: int) -> None: pass
 
     @abstractmethod
-    def get_specific_fish_ids_for_zone(self, zone_id: int) -> List[int]: pass
+    def get_specific_fish_ids_for_zone(self, zone_id: int, *, conn=None) -> List[int]: pass
 
     @abstractmethod
     def update_specific_fish_for_zone(self, zone_id: int, fish_ids: List[int]) -> None: pass
 
     # 获取用户的鱼竿实例
     @abstractmethod
-    def update_rod_instance(self, instance): pass
+    def update_rod_instance(self, instance, *, conn=None): pass
     # 转移鱼竿实例所有权
     @abstractmethod
-    def transfer_rod_instance_ownership(self, rod_instance_id: int, new_user_id: str) -> None: pass
+    def transfer_rod_instance_ownership(self, rod_instance_id: int, new_user_id: str, *, expected_owner=None, conn=None) -> None: pass
     # 获取用户的饰品实例
     @abstractmethod
     def update_accessory_instance(self, instance): pass
     # 转移饰品实例所有权
     @abstractmethod
-    def transfer_accessory_instance_ownership(self, accessory_instance_id: int, new_user_id: str) -> None: pass
+    def transfer_accessory_instance_ownership(self, accessory_instance_id: int, new_user_id: str, *, expected_owner=None, conn=None) -> None: pass
     # 获取用户的同一鱼竿实例
     @abstractmethod
-    def get_same_rod_instances(self, user_id, rod_id) -> List[UserRodInstance]: pass
+    def get_same_rod_instances(self, user_id, rod_id, *, conn=None) -> List[UserRodInstance]: pass
     # 获取用户的同一饰品实例
     @abstractmethod
-    def get_same_accessory_instances(self, user_id, accessory_id) -> List[UserAccessoryInstance]: pass
+    def get_same_accessory_instances(self, user_id, accessory_id, *, conn=None) -> List[UserAccessoryInstance]: pass
 
     @abstractmethod
     def add_item_to_user(self, user_id: str, item_id: int, quantity: int):
         pass
 
     @abstractmethod
-    def decrease_item_quantity(self, user_id: str, item_id: int, quantity: int):
+    def decrease_item_quantity(self, user_id: str, item_id: int, quantity: int, *, conn=None):
         pass
 
 
@@ -384,7 +411,7 @@ class AbstractCatRepository(ABC):
     """猫咪相关的数据仓库接口"""
 
     @abstractmethod
-    def get_all_cats(self) -> List[CatTemplate]:
+    def get_all_cats(self, *, conn=None) -> List[CatTemplate]:
         """获取所有猫咪模板"""
         pass
 
@@ -399,12 +426,12 @@ class AbstractCatRepository(ABC):
         pass
 
     @abstractmethod
-    def get_cat_instance(self, cat_instance_id: int) -> Optional[UserCatInstance]:
+    def get_cat_instance(self, cat_instance_id: int, *, conn=None) -> Optional[UserCatInstance]:
         """获取猫咪实例"""
         pass
 
     @abstractmethod
-    def add_cat_instance(self, cat: UserCatInstance) -> int:
+    def add_cat_instance(self, cat: UserCatInstance, *, conn=None) -> int:
         """添加猫咪实例，返回实例ID"""
         pass
 
@@ -419,7 +446,7 @@ class AbstractCatRepository(ABC):
         pass
 
     @abstractmethod
-    def get_user_cat_count(self, user_id: str) -> int:
+    def get_user_cat_count(self, user_id: str, *, conn=None) -> int:
         """获取用户猫咪数量"""
         pass
 
@@ -429,7 +456,7 @@ class AbstractCatRepository(ABC):
         pass
 
     @abstractmethod
-    def get_all_diseases(self) -> List[CatDisease]:
+    def get_all_diseases(self, *, conn=None) -> List[CatDisease]:
         """获取所有疾病模板"""
         pass
 
@@ -439,7 +466,7 @@ class AbstractCatRepository(ABC):
         pass
 
     @abstractmethod
-    def get_active_disease(self, cat_instance_id: int) -> Optional[UserCatDisease]:
+    def get_active_disease(self, cat_instance_id: int, *, conn=None) -> Optional[UserCatDisease]:
         """获取猫咪当前疾病"""
         pass
 
@@ -473,52 +500,55 @@ class AbstractExchangeRepository(ABC):
         pass
 
     @abstractmethod
-    def get_commodity_by_id(self, commodity_id: str) -> Optional[Commodity]:
+    def get_commodity_by_id(self, commodity_id: str, *, conn=None) -> Optional[Commodity]:
         """通过ID获取单个大宗商品信息"""
         pass
 
     @abstractmethod
-    def get_prices_for_date(self, date: str) -> List[Exchange]:
+    def get_prices_for_date(self, date: str, *, conn=None) -> List[Exchange]:
         """获取指定日期的所有商品价格"""
         pass
 
     @abstractmethod
-    def add_exchange_price(self, price: Exchange) -> None:
+    def add_exchange_price(self, price: Exchange, *, conn=None) -> None:
         """新增一条交易所价格记录"""
         pass
 
     @abstractmethod
-    def delete_prices_for_date(self, date: str) -> None:
+    def write_transaction(self): pass
+
+    @abstractmethod
+    def delete_prices_for_date(self, date: str, *, conn=None) -> None:
         """删除指定日期的所有价格"""
         pass
 
     @abstractmethod
-    def get_user_commodities(self, user_id: str) -> List[UserCommodity]:
+    def get_user_commodities(self, user_id: str, *, conn=None) -> List[UserCommodity]:
         """获取用户持有的所有大宗商品"""
         pass
 
     @abstractmethod
-    def add_user_commodity(self, user_commodity: UserCommodity) -> UserCommodity:
+    def add_user_commodity(self, user_commodity: UserCommodity, *, conn=None) -> UserCommodity:
         """为用户新增大宗商品库存"""
         pass
 
     @abstractmethod
-    def update_user_commodity_quantity(self, instance_id: int, new_quantity: int) -> None:
+    def update_user_commodity_quantity(self, instance_id: int, new_quantity: int, *, conn=None) -> None:
         """更新用户大宗商品的数量"""
         pass
 
     @abstractmethod
-    def delete_user_commodity(self, instance_id: int) -> None:
+    def delete_user_commodity(self, instance_id: int, *, conn=None) -> None:
         """删除用户的大宗商品库存"""
         pass
 
     @abstractmethod
-    def get_user_commodity_by_instance_id(self, instance_id: int) -> Optional[UserCommodity]:
+    def get_user_commodity_by_instance_id(self, instance_id: int, *, conn=None) -> Optional[UserCommodity]:
         """通过实例ID获取用户商品"""
         pass
 
     @abstractmethod
-    def clear_expired_commodities(self, user_id: str) -> int:
+    def clear_expired_commodities(self, user_id: str, *, conn=None) -> int:
         """清理用户库存中的腐败商品，返回清理的数量"""
         pass
 
@@ -562,10 +592,10 @@ class AbstractGachaRepository(ABC):
 
     # 保底计数
     @abstractmethod
-    def get_user_pity(self, user_id: str, pool_id: int) -> Optional[UserGachaPity]: pass
+    def get_user_pity(self, user_id: str, pool_id: int, *, conn=None) -> Optional[UserGachaPity]: pass
 
     @abstractmethod
-    def set_user_pity(self, user_id: str, pool_id: int, current_pity: int) -> None: pass
+    def set_user_pity(self, user_id: str, pool_id: int, current_pity: int, *, conn=None) -> None: pass
 
     @abstractmethod
     def get_user_up(self, user_id: str, pool_id: int) -> Optional["UserGachaUp"]: pass
@@ -599,7 +629,7 @@ class AbstractMarketRepository(ABC):
     """市场仓储接口"""
     # 获取单个市场商品
     @abstractmethod
-    def get_listing_by_id(self, market_id: int) -> Optional[MarketListing]: pass
+    def get_listing_by_id(self, market_id: int, *, conn=None) -> Optional[MarketListing]: pass
     # 获取所有市场商品
     @abstractmethod
     def get_all_listings(self, page: int = None, per_page: int = None, 
@@ -607,19 +637,19 @@ class AbstractMarketRepository(ABC):
                         max_price: int = None, search: str = None) -> tuple: pass
     # 添加一个市场商品
     @abstractmethod
-    def add_listing(self, listing: MarketListing) -> None: pass
+    def add_listing(self, listing: MarketListing, *, conn=None) -> None: pass
     # 移除一个市场商品
     @abstractmethod
-    def remove_listing(self, market_id: int) -> None: pass
+    def remove_listing(self, market_id: int, *, conn=None) -> None: pass
     # 更新市场商品
     @abstractmethod
-    def update_listing(self, listing: MarketListing) -> None: pass
+    def update_listing(self, listing: MarketListing, *, conn=None) -> None: pass
 
 class AbstractLogRepository(ABC):
     """日志类数据仓储接口"""
     # 记录一条钓鱼日志
     @abstractmethod
-    def add_fishing_record(self, record: FishingRecord) -> bool: pass
+    def add_fishing_record(self, record: FishingRecord, *, conn=None) -> bool: pass
     # 获取用户已经解锁的鱼类
     @abstractmethod
     def get_unlocked_fish_ids(self, user_id: str) -> Dict[int, datetime]: pass
@@ -631,28 +661,30 @@ class AbstractLogRepository(ABC):
     def add_gacha_record(self, record: GachaRecord) -> None: pass
     # 批量记录抽卡日志（性能优化，合并事务与清理）
     @abstractmethod
-    def add_gacha_records_batch(self, records: List[GachaRecord]) -> None: pass
+    def add_gacha_records_batch(self, records: List[GachaRecord], *, conn=None) -> None: pass
     # 获取用户抽卡日志
     @abstractmethod
     def get_gacha_records(self, user_id: str, limit: int) -> List[GachaRecord]: pass
     # 记录一条擦弹日志
     @abstractmethod
-    def add_wipe_bomb_log(self, log: WipeBombLog) -> None: pass
+    def add_wipe_bomb_log(self, log: WipeBombLog, *, conn=None) -> None: pass
     # 获取用户今日擦弹次数
     @abstractmethod
-    def get_wipe_bomb_log_count_today(self, user_id: str) -> int: pass
+    def get_wipe_bomb_log_count_today(self, user_id: str, *, conn=None) -> int: pass
     # 记录一条签到日志
     @abstractmethod
-    def add_check_in(self, user_id: str, check_in_date: date) -> None: pass
+    def add_check_in(self, user_id: str, check_in_date: date, *, conn=None) -> None: pass
     # 检查用户某天是否已签到
     @abstractmethod
-    def has_checked_in(self, user_id: str, check_in_date: date) -> bool: pass
+    def has_checked_in(self, user_id: str, check_in_date: date, *, conn=None) -> bool: pass
     # 获取用户某月所有签到日期（返回日号列表）
     @abstractmethod
-    def get_monthly_checkin_dates(self, user_id: str, year: int, month: int) -> List[int]: pass
+    def get_monthly_checkin_dates(self, user_id: str, year: int, month: int, *, conn=None) -> List[int]: pass
     # 记录一条税收日志
     @abstractmethod
     def add_tax_record(self, record: TaxRecord) -> None: pass
+    @abstractmethod
+    def add_tax_record_in_transaction(self, conn, record: TaxRecord) -> None: pass
     # 获取用户的擦弹历史
     @abstractmethod
     def get_wipe_bomb_logs(self, user_id: str, limit: int = 10) -> List[WipeBombLog]: pass
@@ -662,6 +694,8 @@ class AbstractLogRepository(ABC):
     # 检查某个用户今天是否已经被征收过每日资产税
     @abstractmethod
     def has_user_daily_tax_today(self, user_id: str, reset_hour: int = 0) -> bool: pass
+    @abstractmethod
+    def has_daily_asset_tax(self, conn, user_id: str, period_start: datetime, period_end: datetime) -> bool: pass
     # 获取用户历史上最大的擦弹倍数
     @abstractmethod
     def get_max_wipe_bomb_multiplier(self, user_id: str) -> float: pass
@@ -670,12 +704,12 @@ class AbstractLogRepository(ABC):
 
     @abstractmethod
     def get_gacha_records_count_today(
-        self, user_id: str, gacha_pool_id: int
+        self, user_id: str, gacha_pool_id: int, *, conn=None, now=None
     ) -> int:
         pass
 
     @abstractmethod
-    def add_log(self, user_id: str, log_type: str, message: str) -> None:
+    def add_log(self, user_id: str, log_type: str, message: str, *, conn=None) -> None:
         """添加一条通用日志"""
         pass
 
@@ -701,7 +735,7 @@ class AbstractAchievementRepository(ABC):
     def update_user_progress(self, user_id: str, achievement_id: int, progress: int, completed_at: Optional[datetime]) -> None: pass
     # 授予用户一个称号
     @abstractmethod
-    def grant_title_to_user(self, user_id: str, title_id: int) -> None: pass
+    def grant_title_to_user(self, user_id: str, title_id: int, *, conn=None) -> None: pass
     # 移除用户的一个称号
     @abstractmethod
     def revoke_title_from_user(self, user_id: str, title_id: int) -> None: pass
@@ -723,11 +757,11 @@ class AbstractAchievementRepository(ABC):
 
 class AbstractUserBuffRepository(ABC):
     @abstractmethod
-    def add(self, buff: UserBuff):
+    def add(self, buff: UserBuff, *, conn=None):
         pass
 
     @abstractmethod
-    def update(self, buff: UserBuff):
+    def update(self, buff: UserBuff, *, conn=None):
         pass
 
     @abstractmethod
@@ -736,13 +770,14 @@ class AbstractUserBuffRepository(ABC):
         buff_id: int,
         old_payload: Optional[str],
         new_payload: Optional[str],
+        *, conn=None,
     ) -> bool:
         """按 payload 乐观锁消耗一次 Buff charge；最后一次消耗时删除记录。"""
         pass
 
     @abstractmethod
     def get_active_by_user_and_type(
-        self, user_id: str, buff_type: str
+        self, user_id: str, buff_type: str, *, conn=None
     ) -> Optional["UserBuff"]:
         pass
 
@@ -755,7 +790,7 @@ class AbstractUserBuffRepository(ABC):
         pass
 
     @abstractmethod
-    def delete(self, buff_id: int):
+    def delete(self, buff_id: int, *, conn=None):
         pass
 
 
@@ -774,7 +809,7 @@ class AbstractShopRepository(ABC):
         pass
 
     @abstractmethod
-    def get_shop_by_id(self, shop_id: int) -> Optional[Dict[str, Any]]:
+    def get_shop_by_id(self, shop_id: int, *, conn=None) -> Optional[Dict[str, Any]]:
         """根据ID获取商店信息"""
         pass
 
@@ -800,7 +835,7 @@ class AbstractShopRepository(ABC):
         pass
 
     @abstractmethod
-    def get_shop_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+    def get_shop_item_by_id(self, item_id: int, *, conn=None) -> Optional[Dict[str, Any]]:
         """根据ID获取商店商品"""
         pass
 
@@ -820,13 +855,13 @@ class AbstractShopRepository(ABC):
         pass
 
     @abstractmethod
-    def increase_item_sold(self, item_id: int, delta: int) -> None:
+    def increase_item_sold(self, item_id: int, delta: int, *, conn=None) -> None:
         """增加商品销量"""
         pass
 
     # ---- 商品成本管理（Shop Item Costs） ----
     @abstractmethod
-    def get_item_costs(self, item_id: int) -> List[Dict[str, Any]]:
+    def get_item_costs(self, item_id: int, *, conn=None) -> List[Dict[str, Any]]:
         """获取商品的所有成本"""
         pass
 
@@ -847,7 +882,7 @@ class AbstractShopRepository(ABC):
 
     # ---- 商品奖励管理（Shop Item Rewards） ----
     @abstractmethod
-    def get_item_rewards(self, item_id: int) -> List[Dict[str, Any]]:
+    def get_item_rewards(self, item_id: int, *, conn=None) -> List[Dict[str, Any]]:
         """获取商品的所有奖励"""
         pass
 
@@ -868,12 +903,12 @@ class AbstractShopRepository(ABC):
 
     # ---- 购买记录管理（Shop Purchase Records） ----
     @abstractmethod
-    def add_purchase_record(self, user_id: str, item_id: int, quantity: int) -> None:
+    def add_purchase_record(self, user_id: str, item_id: int, quantity: int, *, conn=None, purchased_at=None) -> None:
         """记录购买"""
         pass
 
     @abstractmethod
-    def get_user_purchased_count(self, user_id: str, item_id: int, since: Optional[datetime] = None) -> int:
+    def get_user_purchased_count(self, user_id: str, item_id: int, since: Optional[datetime] = None, *, conn=None) -> int:
         """获取用户购买数量（用于限购检查）"""
         pass
 

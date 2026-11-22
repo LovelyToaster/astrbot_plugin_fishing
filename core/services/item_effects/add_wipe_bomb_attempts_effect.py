@@ -23,7 +23,8 @@ class AddWipeBombAttemptsEffect(AbstractItemEffect):
             raise ValueError("LogRepository and GameConfig are required for this effect.")
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         attempts_per_item = payload.get("amount", 1)
         total_attempts_to_add = attempts_per_item * quantity
@@ -33,7 +34,8 @@ class AddWipeBombAttemptsEffect(AbstractItemEffect):
 
         # 查找现有buff
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, buff_type
+            user.user_id, buff_type,
+            conn=conn,
         )
 
         if existing_buff:
@@ -44,10 +46,10 @@ class AddWipeBombAttemptsEffect(AbstractItemEffect):
             
             existing_buff.payload = json.dumps({"amount": new_amount})
             existing_buff.expires_at = get_end_of_day()
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
 
             # 重新获取最新的buff，确保读取到更新后的数据
-            current_boost_buff = self.buff_repo.get_active_by_user_and_type(user.user_id, buff_type)
+            current_boost_buff = self.buff_repo.get_active_by_user_and_type(user.user_id, buff_type, conn=conn)
             if current_boost_buff and current_boost_buff.payload:
                 try:
                     current_payload = json.loads(current_boost_buff.payload)
@@ -68,10 +70,10 @@ class AddWipeBombAttemptsEffect(AbstractItemEffect):
                 started_at=get_now(),
                 expires_at=get_end_of_day(),  # buff持续到当天结束
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
 
             # 重新获取最新的buff，确保读取到更新后的数据
-            current_boost_buff = self.buff_repo.get_active_by_user_and_type(user.user_id, buff_type)
+            current_boost_buff = self.buff_repo.get_active_by_user_and_type(user.user_id, buff_type, conn=conn)
             if current_boost_buff and current_boost_buff.payload:
                 try:
                     current_payload = json.loads(current_boost_buff.payload)
@@ -84,7 +86,7 @@ class AddWipeBombAttemptsEffect(AbstractItemEffect):
         # 计算剩余次数
         base_max_attempts = self.game_config.get("wipe_bomb", {}).get("max_attempts_per_day", 3)
         total_max_attempts = base_max_attempts + extra_attempts_after_update
-        used_attempts_today = self.log_repo.get_wipe_bomb_log_count_today(user.user_id)
+        used_attempts_today = self.log_repo.get_wipe_bomb_log_count_today(user.user_id, conn=conn)
         remaining_today = max(0, total_max_attempts - used_attempts_today)
 
         message = (

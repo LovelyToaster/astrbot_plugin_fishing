@@ -1,14 +1,19 @@
+from ..database.time_values import server_time_sql
+from ..utils import get_server_now, as_server_time
 """
 红包数据仓储层
 """
+from ..database.connections import open_database_connection
 
 import sqlite3
 import threading
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import datetime, timedelta
 from typing import Optional, List
 
 from astrbot.api import logger
 
+from ..database.connection_manager import write_connection, write_transaction
 from ..domain.models import RedPacket, RedPacketRecord
 
 
@@ -21,29 +26,18 @@ class SqliteRedPacketRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 
     def _parse_datetime(self, dt_val):
-        """解析日期时间"""
-        if isinstance(dt_val, datetime):
-            return dt_val
-        if isinstance(dt_val, str):
-            try:
-                return datetime.fromisoformat(dt_val.replace("Z", "+00:00"))
-            except ValueError:
-                try:
-                    return datetime.strptime(dt_val, "%Y-%m-%d %H:%M:%S.%f")
-                except ValueError:
-                    try:
-                        return datetime.strptime(dt_val, "%Y-%m-%d %H:%M:%S")
-                    except ValueError:
-                        return None
-        return None
+        if dt_val is None:
+            return None
+        try:
+            return as_server_time(dt_val, naive=True)
+        except (ValueError, TypeError, AttributeError):
+            return None
 
     def _row_to_red_packet(self, row: sqlite3.Row) -> Optional[RedPacket]:
         """将数据库行转换为RedPacket对象"""
@@ -78,9 +72,9 @@ class SqliteRedPacketRepository:
             claimed_at=self._parse_datetime(row["claimed_at"])
         )
 
-    def create_red_packet(self, packet: RedPacket) -> int:
+    def create_red_packet(self, packet: RedPacket, *, conn=None) -> int:
         """创建红包"""
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO red_packets (
@@ -93,20 +87,19 @@ class SqliteRedPacketRepository:
                 packet.remaining_amount, packet.remaining_count,
                 packet.password, packet.created_at, packet.expires_at, packet.is_expired
             ))
-            conn.commit()
             return cursor.lastrowid
 
-    def get_red_packet_by_id(self, packet_id: int) -> Optional[RedPacket]:
+    def get_red_packet_by_id(self, packet_id: int, *, conn=None) -> Optional[RedPacket]:
         """根据ID获取红包"""
-        with self._get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM red_packets WHERE packet_id = ?", (packet_id,))
             row = cursor.fetchone()
             return self._row_to_red_packet(row)
 
-    def get_active_red_packets_in_group(self, group_id: str) -> List[RedPacket]:
+    def get_active_red_packets_in_group(self, group_id: str, *, conn=None) -> List[RedPacket]:
         """获取群组中的活跃红包"""
-        with self._get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM red_packets 
@@ -115,9 +108,9 @@ class SqliteRedPacketRepository:
             """, (group_id,))
             return [self._row_to_red_packet(row) for row in cursor.fetchall()]
 
-    def update_red_packet(self, packet: RedPacket) -> None:
+    def update_red_packet(self, packet: RedPacket, *, conn=None) -> None:
         """更新红包信息"""
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE red_packets SET
@@ -131,22 +124,20 @@ class SqliteRedPacketRepository:
                 packet.is_expired,
                 packet.packet_id
             ))
-            conn.commit()
 
-    def create_claim_record(self, record: RedPacketRecord) -> int:
+    def create_claim_record(self, record: RedPacketRecord, *, conn=None) -> int:
         """创建领取记录"""
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO red_packet_records (packet_id, user_id, amount, claimed_at)
                 VALUES (?, ?, ?, ?)
             """, (record.packet_id, record.user_id, record.amount, record.claimed_at))
-            conn.commit()
             return cursor.lastrowid
 
-    def has_user_claimed(self, packet_id: int, user_id: str) -> bool:
+    def has_user_claimed(self, packet_id: int, user_id: str, *, conn=None) -> bool:
         """检查用户是否已领取"""
-        with self._get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT COUNT(*) FROM red_packet_records 
@@ -166,17 +157,11 @@ class SqliteRedPacketRepository:
             """, (packet_id,))
             return [self._row_to_record(row) for row in cursor.fetchall()]
 
-    def expire_old_packets(self, current_time: datetime) -> int:
-        """过期旧红包"""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE red_packets 
-                SET is_expired = 1 
-                WHERE expires_at < ? AND is_expired = 0
-            """, (current_time,))
-            conn.commit()
-            return cursor.rowcount
+    def expire_old_packets(self, current_time: datetime, *, conn=None) -> int:
+        with write_connection(self._get_connection, conn) as conn:
+            return conn.execute(f"""UPDATE red_packets SET is_expired=1
+                WHERE {server_time_sql("expires_at")} < julianday(?) AND is_expired=0""",
+                (as_server_time(current_time, naive=False).isoformat(),)).rowcount
 
     def clean_old_red_packets(self, days_to_keep: int = 7) -> int:
         """
@@ -193,13 +178,13 @@ class SqliteRedPacketRepository:
             
             # 计算截止时间
             from datetime import timedelta
-            cutoff_time = datetime.now() - timedelta(days=days_to_keep)
+            cutoff_time = get_server_now() - timedelta(days=days_to_keep)
             
             # 先获取要删除的红包ID列表
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT packet_id FROM red_packets 
-                WHERE is_expired = 1 AND expires_at < ?
-            """, (cutoff_time,))
+                WHERE is_expired = 1 AND {server_time_sql("expires_at")} < julianday(?)
+            """, (as_server_time(cutoff_time, naive=False).isoformat(),))
             packet_ids = [row[0] for row in cursor.fetchall()]
             
             if not packet_ids:
@@ -224,7 +209,7 @@ class SqliteRedPacketRepository:
             
             # 如果没有红包记录了，重置自增ID
             if remaining_count == 0:
-                cursor.execute("""
+                cursor.execute(f"""
                     DELETE FROM sqlite_sequence WHERE name = 'red_packets'
                 """)
                 logger.info("已重置红包ID计数器")
@@ -246,112 +231,40 @@ class SqliteRedPacketRepository:
             """, (group_id,))
             return [self._row_to_red_packet(row) for row in cursor.fetchall()]
 
-    def revoke_group_red_packets(self, group_id: str) -> tuple[int, int, list]:
-        """
-        撤回指定群组的所有未领完红包，并返回退款信息
-        
-        Returns:
-            (退还的红包数量, 退还的总金额, 红包详情列表)
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # 获取该群所有未领完的红包
-            cursor.execute("""
-                SELECT packet_id, sender_id, remaining_amount 
-                FROM red_packets 
-                WHERE group_id = ? AND is_expired = 0 AND remaining_amount > 0
-            """, (group_id,))
-            
-            packets_to_revoke = cursor.fetchall()
-            
-            if not packets_to_revoke:
-                return (0, 0, [])
-            
-            # 标记这些红包为已过期
-            packet_ids = [p[0] for p in packets_to_revoke]
-            placeholders = ','.join('?' * len(packet_ids))
-            cursor.execute(f"""
-                UPDATE red_packets 
-                SET is_expired = 1, remaining_count = 0, remaining_amount = 0
-                WHERE packet_id IN ({placeholders})
-            """, packet_ids)
-            
-            conn.commit()
-            
-            # 计算退还信息
-            refund_count = len(packets_to_revoke)
-            refund_amount = sum(p[2] for p in packets_to_revoke)
-            
-            return (refund_count, refund_amount, packets_to_revoke)
+    def get_refundable_packets(self, group_id=None, *, conn=None):
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
+            sql = f"""SELECT sender_id, remaining_amount FROM red_packets
+                WHERE is_expired=0 AND remaining_amount>0
+                  AND {server_time_sql("expires_at")} >= julianday(?)"""
+            params = (as_server_time(get_server_now(), naive=False).isoformat(),)
+            if group_id is not None:
+                sql += " AND group_id = ?"
+                params += (group_id,)
+            return conn.execute(sql, params).fetchall()
 
-    def revoke_all_red_packets(self) -> tuple[int, int, list]:
-        """
-        撤回所有未领完的红包，并返回退款信息
-        
-        Returns:
-            (退还的红包数量, 退还的总金额, 红包详情列表)
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # 获取所有未领完的红包
-            cursor.execute("""
-                SELECT packet_id, sender_id, remaining_amount 
-                FROM red_packets 
-                WHERE is_expired = 0 AND remaining_amount > 0
-            """)
-            
-            packets_to_revoke = cursor.fetchall()
-            
-            if not packets_to_revoke:
-                return (0, 0, [])
-            
-            # 标记所有红包为已过期
-            cursor.execute("""
-                UPDATE red_packets 
-                SET is_expired = 1, remaining_count = 0, remaining_amount = 0
-                WHERE is_expired = 0 AND remaining_amount > 0
-            """)
-            
-            conn.commit()
-            
-            # 计算退还信息
-            refund_count = len(packets_to_revoke)
-            refund_amount = sum(p[2] for p in packets_to_revoke)
-            
-            return (refund_count, refund_amount, packets_to_revoke)
-
-    def delete_group_red_packets(self, group_id: str) -> int:
+    def delete_group_red_packets(self, group_id: str, *, conn=None) -> int:
         """
         删除指定群组的所有红包记录
         
         Returns:
             删除的红包数量
         """
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             
-            # 获取该群所有红包ID
             cursor.execute("""
-                SELECT packet_id FROM red_packets WHERE group_id = ?
+                DELETE FROM red_packet_records WHERE packet_id IN (
+                    SELECT packet_id FROM red_packets WHERE group_id = ?
+                )
             """, (group_id,))
-            packet_ids = [row[0] for row in cursor.fetchall()]
-            
-            if not packet_ids:
-                return 0
-            
-            # 删除领取记录
-            placeholders = ','.join('?' * len(packet_ids))
-            cursor.execute(f"""
-                DELETE FROM red_packet_records 
-                WHERE packet_id IN ({placeholders})
-            """, packet_ids)
             
             # 删除红包
             cursor.execute("""
                 DELETE FROM red_packets WHERE group_id = ?
             """, (group_id,))
+            deleted_count = cursor.rowcount
+            if not deleted_count:
+                return 0
             
             # 检查是否还有红包记录
             cursor.execute("SELECT COUNT(*) FROM red_packets")
@@ -364,18 +277,17 @@ class SqliteRedPacketRepository:
                 """)
                 logger.info("已重置红包ID计数器")
             
-            conn.commit()
             
-            return len(packet_ids)
+            return deleted_count
 
-    def delete_all_red_packets(self) -> int:
+    def delete_all_red_packets(self, *, conn=None) -> int:
         """
         删除所有红包记录并重置ID计数器
         
         Returns:
             删除的红包数量
         """
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             
             # 获取红包总数
@@ -393,50 +305,20 @@ class SqliteRedPacketRepository:
                 DELETE FROM sqlite_sequence WHERE name = 'red_packets'
             """)
             
-            conn.commit()
             
             logger.info(f"已删除 {count} 个红包记录并重置红包ID计数器")
             
             return count
 
     def cleanup_expired_red_packets(self) -> int:
-        """
-        清理所有过期红包（已过期24小时以上的）
-        
-        Returns:
-            清理的红包数量
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # 查找过期红包（已过期24小时以上）
-            from datetime import datetime, timedelta
-            expired_time = datetime.now() - timedelta(hours=24)
-            
-            cursor.execute("""
-                SELECT id FROM red_packets
-                WHERE expired_at < ? AND status IN ('active', 'expired')
-            """, (expired_time,))
-            
-            expired_packets = cursor.fetchall()
-            
-            if not expired_packets:
-                return 0
-            
-            # 删除过期红包及其领取记录
-            packet_ids = [p[0] for p in expired_packets]
-            placeholders = ','.join(['?'] * len(packet_ids))
-            
-            cursor.execute(f"""
-                DELETE FROM red_packet_records WHERE red_packet_id IN ({placeholders})
-            """, packet_ids)
-            
-            cursor.execute(f"""
-                DELETE FROM red_packets WHERE id IN ({placeholders})
-            """, packet_ids)
-            
-            conn.commit()
-            
-            logger.info(f"已清理 {len(packet_ids)} 个过期红包")
-            
-            return len(packet_ids)
+        """清理到期超过 24 小时的红包及领取记录。"""
+        now = get_server_now()
+        cutoff = as_server_time(now - timedelta(hours=24)).isoformat()
+        with write_transaction(self._get_connection()) as conn:
+            self.expire_old_packets(now, conn=conn)
+            conn.execute(f"""DELETE FROM red_packet_records WHERE packet_id IN (
+                SELECT packet_id FROM red_packets
+                WHERE {server_time_sql("expires_at")} < julianday(?)
+            )""", (cutoff,))
+            return conn.execute(f"""DELETE FROM red_packets
+                WHERE {server_time_sql("expires_at")} < julianday(?)""", (cutoff,)).rowcount

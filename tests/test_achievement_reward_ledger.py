@@ -15,7 +15,7 @@ class AchievementRewardLedgerTests(unittest.TestCase):
         conn = sqlite3.connect(self.path)
         conn.executescript("""
             PRAGMA foreign_keys=ON;
-            CREATE TABLE users (user_id TEXT PRIMARY KEY, coins INTEGER, premium_currency INTEGER);
+            CREATE TABLE users (user_id TEXT PRIMARY KEY, coins INTEGER, premium_currency INTEGER, max_coins INTEGER DEFAULT 0);
             CREATE TABLE user_achievement_progress (user_id TEXT, achievement_id INTEGER,
                 current_progress INTEGER, completed_at TEXT, claimed_at TEXT,
                 PRIMARY KEY(user_id, achievement_id));
@@ -26,7 +26,7 @@ class AchievementRewardLedgerTests(unittest.TestCase):
             CREATE TABLE titles (title_id INTEGER PRIMARY KEY);
             CREATE TABLE user_titles (user_id TEXT, title_id INTEGER, unlocked_at TEXT,
                 PRIMARY KEY(user_id, title_id), FOREIGN KEY(title_id) REFERENCES titles(title_id));
-            INSERT INTO users VALUES ('u', 100, 0);
+            INSERT INTO users (user_id, coins, premium_currency, max_coins) VALUES ('u', 100, 0, 100);
         """)
         importlib.import_module("core.database.migrations.070_add_achievement_reward_ledger").up(conn.cursor())
         conn.commit()
@@ -46,6 +46,17 @@ class AchievementRewardLedgerTests(unittest.TestCase):
         self.assertTrue(self.repo.complete_and_reward("u", 1, 1, ("coins", 50, 1), 2))
         self.assertFalse(self.repo.complete_and_reward("u", 1, 1, ("coins", 50, 1), 2))
         self.assertEqual(self.balance(), (150, 2))
+        self.assertEqual(self.repo._get_connection().execute(
+            "SELECT max_coins FROM users WHERE user_id='u'"
+        ).fetchone()[0], 150)
+
+    def test_coin_reward_preserves_historical_peak(self):
+        conn = self.repo._get_connection()
+        conn.execute("UPDATE users SET max_coins=500 WHERE user_id='u'")
+        conn.commit()
+        self.repo.complete_and_reward("u", 1, 1, ("coins", 50, 1), 0)
+        self.assertEqual(self.balance(), (150, 0))
+        self.assertEqual(conn.execute("SELECT max_coins FROM users WHERE user_id='u'").fetchone()[0], 500)
 
     def test_legacy_completion_only_gets_new_reward(self):
         conn = self.repo._get_connection()

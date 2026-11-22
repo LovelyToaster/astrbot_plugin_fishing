@@ -1,6 +1,7 @@
 from .account_lock import ACCOUNT_LOCKS
 import random
 import math
+import sqlite3
 import threading
 from typing import Dict, Any, Optional, List, Tuple
 from datetime import datetime, timezone, timedelta
@@ -580,6 +581,7 @@ class GachaService:
                 current_pity = pity_data.current_pity if pity_data else 0
             else:
                 use_pity = False
+        initial_pity = current_pity
 
         # Only new balance-version cards carry gacha effects. The selected
         # snapshot is immutable, and catalog conflicts are also enforced here
@@ -714,8 +716,7 @@ class GachaService:
                 hextech_s14_bonus_coins_total += extra_coin_reward
                 hextech_triggered_count += 1
 
-            # Collect the reward snapshot first. Currency is settled atomically
-            # before any inventory/title grant is written.
+            # Collect the rewards before opening the settlement transaction.
             item_name = "未知物品"
             item_rarity = 1
             template = None
@@ -784,48 +785,51 @@ class GachaService:
         charged_coin_cost = 0 if use_premium_currency else total_coin_cost
         coin_delta = total_coin_reward + hextech_refund_coins - charged_coin_cost
         premium_delta = -total_premium_cost if use_premium_currency else 0
-        adjust_balance = getattr(self.user_repo, "adjust_balance", None)
-        if callable(adjust_balance):
-            balance_updated = adjust_balance(
-                user_id,
-                coins_delta=coin_delta,
-                premium_currency_delta=premium_delta,
-                required_coins=charged_coin_cost,
-                required_premium_currency=total_premium_cost,
-            )
-        else:
-            # Compatibility for older repository fakes/adapters. Production
-            # SqliteUserRepository uses the atomic path above.
-            latest_user = self.user_repo.get_by_id(user_id)
-            balance_updated = bool(latest_user)
-            if balance_updated:
-                latest_user.coins += coin_delta
-                latest_user.premium_currency += premium_delta
-                balance_updated = latest_user.coins >= 0 and latest_user.premium_currency >= 0
-                if balance_updated:
-                    self.user_repo.update(latest_user)
-        if not balance_updated:
-            return {"success": False, "message": "余额已变化或不足，本次抽卡未结算，请重试"}
+        try:
+            with self.user_repo.write_transaction() as conn:
+                if is_data_free_pool or is_daily_free_draw:
+                    settled_at = get_now()
+                    if self.log_repo.get_gacha_records_count_today(user_id, pool_id, conn=conn, now=settled_at):
+                        return {"success": False, "message": "今天的免费补给已经领过啦，明天再来吧！"}
+                    for record in log_records:
+                        record.timestamp = settled_at
+                if use_pity:
+                    latest_pity = self.gacha_repo.get_user_pity(user_id, pool_id, conn=conn)
+                    if (latest_pity.current_pity if latest_pity else 0) != initial_pity:
+                        return {"success": False, "message": "保底进度已变化，本次抽卡未结算，请重试"}
 
-        for award in pending_awards:
-            item_type = award["item_type"]
-            item_id = award["item_id"]
-            if item_type == "rod":
-                self.inventory_repo.add_rod_instance(user_id, item_id, award["durability"])
-            elif item_type == "accessory":
-                self.inventory_repo.add_accessory_instance(user_id, item_id)
-            elif item_type == "bait":
-                self.inventory_repo.update_bait_quantity(user_id, item_id, award["quantity"])
-            elif item_type == "item":
-                self.inventory_repo.update_item_quantity(user_id, item_id, award["quantity"])
-            elif item_type == "titles":
-                self.achievement_repo.grant_title_to_user(user_id, item_id)
+                balance_updated = self.user_repo.apply_balance_delta(
+                    conn, user_id,
+                    coins_delta=coin_delta,
+                    premium_currency_delta=premium_delta,
+                    required_coins=charged_coin_cost,
+                    required_premium_currency=total_premium_cost,
+                )
+                if not balance_updated:
+                    return {"success": False, "message": "余额已变化或不足，本次抽卡未结算，请重试"}
 
-        if log_records:
-            self.log_repo.add_gacha_records_batch(log_records)
+                for award in pending_awards:
+                    item_type = award["item_type"]
+                    item_id = award["item_id"]
+                    if item_type == "rod":
+                        self.inventory_repo.add_rod_instance(user_id, item_id, award["durability"], conn=conn)
+                    elif item_type == "accessory":
+                        self.inventory_repo.add_accessory_instance(user_id, item_id, conn=conn)
+                    elif item_type == "bait":
+                        self.inventory_repo.update_bait_quantity(user_id, item_id, award["quantity"], conn=conn)
+                    elif item_type == "item":
+                        self.inventory_repo.update_item_quantity(user_id, item_id, award["quantity"], conn=conn)
+                    elif item_type == "titles":
+                        self.achievement_repo.grant_title_to_user(user_id, item_id, conn=conn)
 
-        if use_pity:
-            self.gacha_repo.set_user_pity(user_id, pool_id, current_pity)
+                self.log_repo.add_gacha_records_batch(log_records, conn=conn)
+                if use_pity:
+                    self.gacha_repo.set_user_pity(user_id, pool_id, current_pity, conn=conn)
+        except sqlite3.Error as exc:
+            logger.error(f"抽卡结算失败 ({user_id}, 卡池 {pool_id}): {exc}")
+            return {"success": False, "message": "抽卡未结算，请稍后重试"}
+
+        self.user_repo.record_balance_statistics(user_id, coin_delta, source="atomic_balance_adjustment")
 
         return {
             "success": True,

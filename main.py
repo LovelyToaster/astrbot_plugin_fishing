@@ -2,8 +2,9 @@ import os
 import json
 import asyncio
 from uuid import uuid4
-from functools import wraps
-from datetime import datetime
+from functools import partial, wraps
+from datetime import datetime, timedelta
+from threading import Lock
 
 from astrbot.api import logger, AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter, MessageChain
@@ -38,7 +39,7 @@ from .core.repositories.sqlite_hextech_repo import SqliteHextechRepository
 from .core.repositories.sqlite_festival_repo import SqliteFestivalRepository
 from .core.services.statistics_service import StatisticsService
 from .core.services.festival_event_service import FestivalEventService
-from .core.utils import get_now
+from .core.utils import get_last_reset_time, get_now
 from .draw.statistics import draw_period_report_image_async
 from .draw.achievement import draw_achievement_completion
 
@@ -85,6 +86,9 @@ from .handlers.deep_sea_handlers import (
 )
 
 from .core.database.migration import run_migrations
+from .core.scheduling import TaskScheduler, latest_calendar_slot
+from .core.database.connections import close_thread_connections
+from .core.utils import get_server_now
 from .core.database.connection_manager import DatabaseConnectionManager
 
 # ==========================================================
@@ -219,11 +223,26 @@ def _hextech_prompt_after_command(handler):
     return wrapped
 
 
+def _close_connections_on_init_failure(initialize):
+    @wraps(initialize)
+    def wrapped(self, *args, **kwargs):
+        try:
+            return initialize(self, *args, **kwargs)
+        except BaseException:
+            close_thread_connections()
+            raise
+    return wrapped
+
+
 class FishingPlugin(Star):
 
+    @_close_connections_on_init_failure
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
+        self._terminating = False
         self._main_loop = asyncio.get_event_loop()
+        self._ai_broadcast_futures = set()
+        self._ai_broadcast_lock = Lock()
         self.config = config
         operation_limit_config = config.get("operation_limit", {})
         self.operation_limit_service = OperationLimitService(operation_limit_config)
@@ -532,13 +551,19 @@ class FishingPlugin(Star):
         self.exchange_service = ExchangeService(self.user_repo, self.exchange_repo, self.game_config, self.log_repo, self.market_service)
         
         # 初始化骰宝服务
-        self.sicbo_service = SicboService(self.user_repo, self.log_repo, self.game_config)
+        self._scheduler = TaskScheduler()
+        self.game_mechanics_service.register_background_submitter(self._schedule_wipe_upload)
+        self.sicbo_service = SicboService(
+            self.user_repo, self.log_repo, self.game_config, timers=self._scheduler.timers,
+        )
         
         # 设置骰宝服务的消息发送回调
         self.sicbo_service.set_message_callback(self._send_sicbo_announcement)
         
         # 初始化21点游戏服务
-        self.blackjack_service = BlackjackService(self.user_repo, self.log_repo, self.game_config)
+        self.blackjack_service = BlackjackService(
+            self.user_repo, self.log_repo, self.game_config, timers=self._scheduler.timers,
+        )
         self.blackjack_service.set_message_callback(self._send_blackjack_announcement)
         
         # 初始化拉杆机服务
@@ -655,21 +680,40 @@ class FishingPlugin(Star):
         self.item_template_service = ItemTemplateService(self.item_template_repo, self.gacha_repo)
 
         # --- 4. 启动后台任务 ---
-        self.fishing_service.start_auto_fishing_task()
-        if self.is_tax:
-            self.fishing_service.start_daily_tax_task()  # 启动独立的税收线程
-        self.achievement_service.start_achievement_check_task()
-        self.exchange_service.start_daily_price_update_task() # 启动交易所后台任务
         
-        # 启动银行利息结算任务
-        self.bank_service.start_interest_settlement_task()
-
-        # 启动猫咪属性衰减任务
-        self.cat_service.start_cat_decay_task()
-
-        # 启动红包清理任务
-        self._red_packet_cleanup_task = asyncio.create_task(self._red_packet_cleanup_scheduler())
-        self._daily_activity_notice_task = asyncio.create_task(self._daily_activity_notice_scheduler())
+        self._scheduler.register_sync_calendar(
+            "exchange_prices", self.exchange_service.price_service.current_price_slot,
+            self.exchange_service.price_service.run_price_window,
+            clock=get_server_now, retry_delay=60,
+        )
+        self._scheduler.register_sync_calendar(
+            "bank_current_interest", self.bank_service.latest_interest_boundary,
+            self.bank_service.run_interest_period,
+            clock=get_server_now, include_current=False, retry_delay=60,
+        )
+        if self.is_tax:
+            self._scheduler.register_sync_calendar(
+                "daily_asset_tax",
+                lambda now: get_last_reset_time(self.fishing_service.daily_reset_hour, now=now),
+                self.fishing_service.run_daily_tax_period, retry_delay=600,
+            )
+        self._scheduler.register_sync_interval(
+            "achievement_scan", 600, self.achievement_service.run_achievement_scan,
+            initial_delay=120, retry_delay=60,
+        )
+        self._scheduler.register_sync_interval(
+            "auto_fishing", 40, self.fishing_service.run_auto_fishing_round, retry_delay=60,
+        )
+        self._scheduler.register_sync_interval(
+            "cat_maintenance", self.cat_service.maintenance_interval_seconds,
+            self.cat_service.run_maintenance_round,
+        )
+        self._daily_activity_last_cleanup = None
+        self._scheduler.register_interval(
+            "red_packet_cleanup", 3600, self._cleanup_red_packets, initial_delay=3600,
+        )
+        if self.daily_activity_enabled:
+            self._scheduler.register_interval("daily_activity_notice", 10, self._send_daily_activity_notices)
 
         # --- 5. 初始化核心游戏数据 ---
         data_setup_service = DataSetupService(
@@ -712,7 +756,11 @@ class FishingPlugin(Star):
         ai_cfg = self.game_config.get("ai_player", {})
         if ai_cfg.get("enabled", False):
             self.ai_player_service.ensure_ai_user_exists()
-            self.ai_player_service.start_ai_loop()
+            self.ai_player_service.state.load_from_db()
+            self._scheduler.register_sync_interval(
+                "ai_player", self.ai_player_service.tick_seconds,
+                self.ai_player_service.run_decision_round,
+            )
 
         # --- Web后台配置 ---
         self.web_admin_task = None
@@ -736,11 +784,8 @@ class FishingPlugin(Star):
             self.data_dir, "statistics_report_default.json"
         )
         self._statistics_default_group_id = self._load_statistics_default_group_id()
-        self._statistics_report_task = None
         if self._statistics_report_config.get("enabled", False):
-            self._statistics_report_task = asyncio.create_task(
-                self._statistics_report_scheduler()
-            )
+            self._register_statistics_reports()
 
     # =========== 游戏模块开关 ==========
 
@@ -818,8 +863,7 @@ class FishingPlugin(Star):
             logger.warning(f"统计报表时间配置无效: {value!r}，将使用 {fallback}")
             return datetime.strptime(fallback, "%H:%M").time()
 
-    async def _statistics_report_scheduler(self):
-        """按配置发送每日/每周统计图片。"""
+    def _register_statistics_reports(self):
         config = self._statistics_report_config
         daily_time = self._parse_statistics_report_time(config.get("daily_time"), "22:00")
         weekly_time = self._parse_statistics_report_time(config.get("weekly_time"), "22:00")
@@ -828,63 +872,41 @@ class FishingPlugin(Star):
         except (TypeError, ValueError):
             weekly_day = 7
 
-        last_daily_key = None
-        last_weekly_key = None
-        try:
-            while True:
-                now = get_now()
-                minute_key = now.strftime("%Y-%m-%d %H:%M")
+        if config.get("daily_enabled", True):
+            self._scheduler.register_calendar(
+                "statistics_daily", partial(latest_calendar_slot, at=daily_time),
+                partial(self._send_scheduled_statistics_report, "today"),
+                window=timedelta(minutes=1),
+            )
+        if config.get("weekly_enabled", True):
+            self._scheduler.register_calendar(
+                "statistics_weekly", partial(latest_calendar_slot, at=weekly_time, weekday=weekly_day),
+                partial(self._send_scheduled_statistics_report, "week"),
+                window=timedelta(minutes=1),
+            )
 
-                if (
-                    config.get("daily_enabled", True)
-                    and now.hour == daily_time.hour
-                    and now.minute == daily_time.minute
-                    and last_daily_key != minute_key
-                ):
-                    last_daily_key = minute_key
-                    await self._send_scheduled_statistics_report("today")
-
-                if (
-                    config.get("weekly_enabled", True)
-                    and now.isoweekday() == weekly_day
-                    and now.hour == weekly_time.hour
-                    and now.minute == weekly_time.minute
-                    and last_weekly_key != minute_key
-                ):
-                    last_weekly_key = minute_key
-                    await self._send_scheduled_statistics_report("week")
-
-                await asyncio.sleep(20)
-        except asyncio.CancelledError:
-            logger.info("统计报表任务已取消")
-        except Exception as e:
-            logger.error(f"统计报表任务出错: {e}", exc_info=True)
-
-    async def _send_scheduled_statistics_report(self, period: str) -> bool:
-        """生成并主动发送一张自动统计报表。"""
+    async def _send_scheduled_statistics_report(self, period, slot):
         origin = self._get_statistics_report_origin()
         if not origin:
             logger.warning("统计报表未发送：未配置群号，且还没有记录默认群聊")
-            return False
+            return
 
+        data = await self._scheduler.run_sync(self.statistics_service.get_period_report, period)
+        output_path = os.path.join(
+            self.tmp_dir, f"statistics_report_auto_{period}_{uuid4().hex}.png",
+        )
+        await draw_period_report_image_async(
+            data, output_path, self.data_dir, self.game_config.get("avatar_config"),
+        )
+        if not await self._scheduler.run_sync(self.statistics_repo.claim_report_delivery, period, slot):
+            return
+
+        status = "unknown"
         try:
-            data = self.statistics_service.get_period_report(period)
-            output_path = os.path.join(
-                self.tmp_dir,
-                f"statistics_report_auto_{period}_{get_now().strftime('%Y%m%d%H%M%S')}.png",
-            )
-            await draw_period_report_image_async(
-                data,
-                output_path,
-                self.data_dir,
-                self.game_config.get("avatar_config"),
-            )
-            return await self._send_initiative_image(
-                {"unified_msg_origin": origin}, output_path
-            )
-        except Exception as e:
-            logger.error(f"发送自动统计报表失败: {e}", exc_info=True)
-            return False
+            result = await self.context.send_message(origin, MessageChain().file_image(output_path))
+            status = "rejected" if result is False else "sent"
+        finally:
+            await self._scheduler.run_sync(self.statistics_repo.finish_report_delivery, period, slot, status)
 
     def _get_game_session_id_from_event(self, event: AstrMessageEvent) -> str:
         """从事件获取游戏会话ID（群ID）"""
@@ -1050,12 +1072,19 @@ class FishingPlugin(Star):
             if loop is None or not loop.is_running():
                 logger.debug("事件循环未运行，跳过 AI 广播")
                 return
-            asyncio.run_coroutine_threadsafe(
+            future = asyncio.run_coroutine_threadsafe(
                 self._send_initiative_message(session_info, message),
                 loop,
             )
+            with self._ai_broadcast_lock:
+                self._ai_broadcast_futures.add(future)
+            future.add_done_callback(self._discard_ai_broadcast)
         except Exception:
             logger.debug("提交 AI 广播任务失败", exc_info=True)
+
+    def _discard_ai_broadcast(self, future):
+        with self._ai_broadcast_lock:
+            self._ai_broadcast_futures.discard(future)
 
     async def _send_blackjack_announcement(self, session_info: dict, result_data: dict):
         """发送21点游戏结果公告"""
@@ -1132,19 +1161,10 @@ class FishingPlugin(Star):
         except Exception as e:
             logger.error(f"发送21点公告失败: {e}")
     
-    async def _red_packet_cleanup_scheduler(self):
-        """红包清理调度器 - 每小时清理一次过期红包"""
-        while True:
-            try:
-                await asyncio.sleep(3600)  # 每小时执行一次
-                cleaned_count = self.red_packet_service.cleanup_expired_packets()
-                if cleaned_count > 0:
-                    logger.info(f"定时清理了 {cleaned_count} 个过期红包")
-            except asyncio.CancelledError:
-                logger.info("红包清理任务已取消")
-                break
-            except Exception as e:
-                logger.error(f"红包清理任务出错: {e}")
+    async def _cleanup_red_packets(self):
+        cleaned_count = await self._scheduler.run_sync(self.red_packet_service.cleanup_expired_packets)
+        if cleaned_count > 0:
+            logger.info(f"定时清理了 {cleaned_count} 个过期红包")
 
     def _get_effective_user_id(self, event: AstrMessageEvent):
         """获取在当前上下文中应当作为指令执行者的用户ID。
@@ -1157,6 +1177,9 @@ class FishingPlugin(Star):
 
     async def initialize(self):
         """可选择实现异步的插件初始化方法，当实例化该插件类之后会自动调用该方法。"""
+        self._main_loop = asyncio.get_running_loop()
+        self.ai_player_service.broadcast.attach_timers(self._scheduler.timers, self._main_loop)
+        self._scheduler.start()
         logger.info("""
     _____ _     _     _
     |  ___(_)___| |__ (_)_ __   __ _
@@ -1296,44 +1319,48 @@ class FishingPlugin(Star):
 
         yield event.plain_result("用法：/海克斯 查看、刷新、1/2/3、重置；管理员：/海克斯 发放重置 全体/用户ID 次数。")
 
-    def _schedule_achievement_check(self, user_id):
-        def check():
-            try:
-                self.achievement_service._process_user_achievements(str(user_id))
-            except Exception:
-                logger.error("成就检查失败，将由后台重试", exc_info=True)
-        self._main_loop.run_in_executor(None, check)
+    def _schedule_wipe_upload(self, callback):
+        if self._terminating or not self._main_loop.is_running():
+            return
+        self._main_loop.call_soon_threadsafe(
+            self._scheduler.submit_coalesced, ("wipe_upload", uuid4().hex),
+            self._scheduler.run_io, callback,
+        )
 
-    async def _daily_activity_notice_scheduler(self):
-        last_cleanup = None
-        while True:
+    def _schedule_achievement_check(self, user_id):
+        if self._terminating or not self._main_loop.is_running():
+            return
+        self._main_loop.call_soon_threadsafe(
+            self._scheduler.submit_coalesced, ("achievement_check", str(user_id)),
+            self._scheduler.run_sync, self.achievement_service._process_user_achievements, str(user_id),
+        )
+
+    async def _send_daily_activity_notices(self):
+        service = self.daily_activity_service
+        today = get_now().date()
+        if today != self._daily_activity_last_cleanup:
+            await self._scheduler.run_sync(service.prune_old_history)
+            self._daily_activity_last_cleanup = today
+
+        notices = await self._scheduler.run_sync(service.pending_notices)
+        for user_id, activity_date, origin, platform_user_id in notices:
+            chain = MessageChain()
+            chain.chain.append(Comp.At(qq=platform_user_id))
+            chain.message(" 🎉 今日活跃度已达到 100！使用 /日常 领取奖励。")
             try:
-                if self.daily_activity_enabled:
-                    today = get_now().date()
-                    if today != last_cleanup:
-                        self.daily_activity_service.prune_old_history()
-                        last_cleanup = today
-                    for user_id, activity_date, origin, platform_user_id in self.daily_activity_service.pending_notices():
-                        chain = MessageChain()
-                        chain.chain.append(Comp.At(qq=platform_user_id))
-                        chain.message(" 🎉 今日活跃度已达到 100！使用 /日常 领取奖励。")
-                        try:
-                            result = await self.context.send_message(origin, chain)
-                            if result is not False:
-                                self.daily_activity_service.mark_notice_sent(user_id, activity_date)
-                        except Exception as exc:
-                            logger.warning(f"日常活跃提醒发送失败，将稍后重试: {exc}")
+                result = await self.context.send_message(origin, chain)
+                if result is not False:
+                    await self._scheduler.run_sync(service.mark_notice_sent, user_id, activity_date)
             except Exception as exc:
-                logger.warning(f"日常活跃提醒调度失败: {exc}")
-            await asyncio.sleep(10)
+                logger.warning(f"日常活跃提醒发送失败，将稍后重试: {exc}")
 
     def _schedule_achievement_notice(self, user_id):
-        if self._main_loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(self._send_achievement_notice(str(user_id)), self._main_loop)
-            def report_failure(result):
-                if not result.cancelled() and result.exception() is not None:
-                    logger.warning(f"成就提醒处理失败，将在后续重试: {result.exception()}")
-            future.add_done_callback(report_failure)
+        if self._terminating or not self._main_loop.is_running():
+            return
+        self._main_loop.call_soon_threadsafe(
+            self._scheduler.submit_coalesced, ("achievement_notice", str(user_id)),
+            self._send_achievement_notice, str(user_id),
+        )
 
     async def _send_achievement_notice(self, user_id):
         session, rows = self.achievement_repo.pending_achievement_notifications(user_id)
@@ -1353,8 +1380,7 @@ class FishingPlugin(Star):
                 image_rows = [dict(row, description=descriptions.get(row["achievement_id"], ""))
                               for row in rows]
                 image_path = os.path.join(self.tmp_dir, "achievement_complete_{}.png".format(uuid4().hex))
-                await asyncio.get_running_loop().run_in_executor(
-                    None, draw_achievement_completion, image_rows, image_path)
+                await self._scheduler.run_sync(draw_achievement_completion, image_rows, image_path)
                 chain = MessageChain()
                 chain.chain.append(Comp.At(qq=session["platform_user_id"]))
                 chain.file_image(image_path)
@@ -2883,27 +2909,44 @@ class FishingPlugin(Star):
     async def terminate(self):
         """插件被卸载/停用时调用"""
         logger.info("钓鱼插件正在终止...")
-        self.fishing_service.stop_auto_fishing_task()
-        self.fishing_service.stop_daily_tax_task()  # 终止独立的税收线程
-        self.achievement_service.stop_achievement_check_task()
-        self.exchange_service.stop_daily_price_update_task() # 终止交易所后台任务
-        self.bank_service.stop_interest_settlement_task()  # 终止银行利息结算任务
-        self.cat_service.stop_cat_decay_task()  # 终止猫咪属性衰减任务
+        self._terminating = True
+        self.sicbo_service.accepting_actions = False
+        self.blackjack_service.accepting_actions = False
+        pending_jobs = await self._scheduler.stop()
+        if pending_jobs:
+            logger.error(f"以下后台任务未在关闭期限内退出：{', '.join(pending_jobs)}")
+        if "ai_player" not in pending_jobs:
+            self.ai_player_service.broadcast.flush()
+        self._scheduler.timers.begin_draining()
+        timers_finished = await self._scheduler.timers.drain()
+        unsettled_games = [
+            game.game_id for game in self.sicbo_service.games.values() if not game.is_settled
+        ] + [
+            game.game_id for game in self.blackjack_service.games.values() if not game.settled
+        ]
+        if unsettled_games:
+            logger.error(f"以下牌局未完成结算：{', '.join(unsettled_games)}")
+        if not timers_finished:
+            logger.error("有倒计时回调未在关闭期限内退出")
+        with self._ai_broadcast_lock:
+            broadcasts = tuple(asyncio.wrap_future(future) for future in self._ai_broadcast_futures)
+        broadcasts_pending = set()
+        if broadcasts:
+            _, broadcasts_pending = await asyncio.wait(broadcasts, timeout=10)
+        if broadcasts_pending:
+            logger.error("有 AI 广播未在关闭期限内发送完成")
 
-        # 终止 AI 玩家循环
-        if hasattr(self, 'ai_player_service') and self.ai_player_service:
-            self.ai_player_service.stop_ai_loop()
-
-        # 取消红包清理任务
-        if hasattr(self, '_red_packet_cleanup_task') and self._red_packet_cleanup_task:
-            self._red_packet_cleanup_task.cancel()
-
-        if hasattr(self, '_daily_activity_notice_task') and self._daily_activity_notice_task:
-            self._daily_activity_notice_task.cancel()
-
-        if hasattr(self, '_statistics_report_task') and self._statistics_report_task:
-            self._statistics_report_task.cancel()
-
+        web_pending = False
         if self.web_admin_task:
             self.web_admin_task.cancel()
-        logger.info("钓鱼插件已成功终止。")
+            _, pending = await asyncio.wait((self.web_admin_task,), timeout=10)
+            web_pending = bool(pending)
+            if web_pending:
+                logger.error("Web 后台未在关闭期限内退出")
+            elif not self.web_admin_task.cancelled():
+                error = self.web_admin_task.exception()
+                if error is not None:
+                    logger.warning(f"Web 后台退出时发生异常: {error}")
+        if not pending_jobs and timers_finished and not unsettled_games and not broadcasts_pending and not web_pending:
+            close_thread_connections()
+            logger.info("钓鱼插件已成功终止。")

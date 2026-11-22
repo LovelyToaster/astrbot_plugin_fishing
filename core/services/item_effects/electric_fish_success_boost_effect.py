@@ -12,7 +12,8 @@ class ElectricFishSuccessBoostEffect(AbstractItemEffect):
     effect_type = "ELECTRIC_FISH_SUCCESS_BOOST"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         if not self.buff_repo:
             return {"success": False, "message": "电鱼概率效果仓储不可用。"}
@@ -39,7 +40,8 @@ class ElectricFishSuccessBoostEffect(AbstractItemEffect):
         max_rate = min(1.0, max(0.0, max_rate))
         buff_type = self.effect_type
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, buff_type
+            user.user_id, buff_type,
+            conn=conn,
         )
         if existing_buff:
             return {
@@ -62,7 +64,7 @@ class ElectricFishSuccessBoostEffect(AbstractItemEffect):
             started_at=now,
             expires_at=None,
         )
-        self.buff_repo.add(new_buff)
+        self.buff_repo.add(new_buff, conn=conn)
 
         return {
             "success": True,

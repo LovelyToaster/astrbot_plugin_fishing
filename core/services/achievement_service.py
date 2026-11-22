@@ -1,4 +1,5 @@
 import threading
+import time
 import pkgutil
 import inspect
 from typing import Dict, Any, List, Optional, Set
@@ -61,9 +62,6 @@ class AchievementService:
         self._dynamic_achievements: List[BaseAchievement] = []
         self.achievements: List[BaseAchievement] = list(self._static_achievements)
 
-        self.achievement_check_thread: Optional[threading.Thread] = None
-        self.achievement_check_running = False
-        self._stop_event = threading.Event()
         self.notification_callback = None
 
         if self.festival_event_service is not None:
@@ -131,6 +129,7 @@ class AchievementService:
         catches: int = 1,
         zone_id: Optional[int] = None,
         event_id: Optional[int] = None,
+        *, conn=None,
     ) -> None:
         """记录钓鱼事件相关的节日成就计数器，并即时检查动态节日成就"""
         if str(user_id) in {"SYSTEM", "MARKET"} or catches <= 0:
@@ -168,11 +167,13 @@ class AchievementService:
 
         if deltas and hasattr(self.achievement_repo, "increment_counters_batch"):
             try:
-                self.achievement_repo.increment_counters_batch(user_id, deltas)
+                self.achievement_repo.increment_counters_batch(user_id, deltas, conn=conn)
             except Exception as e:
+                if conn is not None:
+                    raise
                 logger.warning(f"[AchievementService] 写入节日钓鱼成就计数失败: {e}")
 
-        if self._dynamic_achievements:
+        if conn is None and self._dynamic_achievements:
             try:
                 self._process_dynamic_achievements_only(user_id)
             except Exception as e:
@@ -300,44 +301,15 @@ class AchievementService:
 
     # --- 后台任务与核心逻辑 ---
 
-    def start_achievement_check_task(self):
-        """启动成就检查的后台线程。"""
-        if self.achievement_check_thread and self.achievement_check_thread.is_alive():
-            return
-        self.achievement_check_running = True
-        self._stop_event.clear()
-        self.achievement_check_thread = threading.Thread(target=self._achievement_check_loop, daemon=True)
-        self.achievement_check_thread.start()
-
-    def stop_achievement_check_task(self):
-        """停止成就检查的后台线程。"""
-        self.achievement_check_running = False
-        self._stop_event.set()
-        if self.achievement_check_thread:
-            self.achievement_check_thread.join(timeout=1.0)
-
-    def _achievement_check_loop(self):
-        """成就检查循环任务。"""
-        if self._stop_event.wait(120):
-            return
-
-        while self.achievement_check_running and not self._stop_event.is_set():
+    def run_achievement_scan(self, should_stop):
+        for user_id in self.user_repo.get_all_user_ids():
+            if should_stop():
+                return
             try:
-                all_user_ids = self.user_repo.get_all_user_ids()
-                for user_id in all_user_ids:
-                    if not self.achievement_check_running or self._stop_event.is_set():
-                        break
-                    try:
-                        self._process_user_achievements(user_id)
-                    except Exception:
-                        logger.error(f"成就检查失败，用户 {user_id} 将在下次重试", exc_info=True)
-                    if self._stop_event.wait(0.05):
-                        break
-                self._stop_event.wait(600)
-            except Exception as e:
-                logger.error(f"成就检查任务出错: {e}")
-                logger.error("堆栈信息:", exc_info=True)
-                self._stop_event.wait(60)
+                self._process_user_achievements(user_id)
+            except Exception:
+                logger.error(f"成就检查失败，用户 {user_id} 将在下次重试", exc_info=True)
+            time.sleep(0.05)
 
     @account_action
     def _process_user_achievements(self, user_id: str):

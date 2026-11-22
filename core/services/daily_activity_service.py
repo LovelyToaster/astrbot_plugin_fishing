@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 
 from .account_lock import locked_accounts
+from ..database.connections import open_database_connection
 from ..utils import get_now, get_today
 
 
@@ -22,14 +23,6 @@ DEFAULT_SNAPSHOT = {
     ],
     "tiers": [[30, 5000, 1], [60, 15000, 2], [100, 0, 3]],
 }
-
-
-def update_user_with_event(user_repo, user, metric):
-    """Use the atomic adapter when available, preserving repository fakes."""
-    method = getattr(type(user_repo), "update_with_game_event", None)
-    if callable(method):
-        return user_repo.update_with_game_event(user, metric)
-    return user_repo.update(user)
 
 
 def _snapshot(conn, user_id, activity_date):
@@ -97,9 +90,8 @@ class DailyActivityService:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = open_database_connection(self.db_path, row_factory=None)
         try:
-            conn.execute("PRAGMA foreign_keys=ON")
             with conn:
                 yield conn
         finally:

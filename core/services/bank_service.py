@@ -1,10 +1,11 @@
 """
 银行系统服务层
 """
+from ..utils import get_server_now, as_server_time
 
-import asyncio
 from datetime import datetime, timedelta
 from typing import List, Tuple, Optional
+import sqlite3
 import threading
 
 from astrbot.api import logger
@@ -15,6 +16,7 @@ from ..domain.bank_models import BankAccount, DepositRecord, DepositType
 from ..domain.models import TaxRecord
 from ..repositories.abstract_repository import AbstractLogRepository
 from ..utils import get_now
+from .account_lock import account_action
 
 
 class BankService:
@@ -63,8 +65,9 @@ class BankService:
         self.max_interest_rate = max_interest_rate  # 最高利率
         # 利率变化间隔 = 1 游戏日（与利息结算同步）
         self.rate_change_interval = int(self.game_day_hours * 3600)  # 利率变化间隔（秒）
-        self.last_rate_update = datetime.now()  # 上次利率更新时间
+        self.last_rate_update = get_server_now()  # 上次利率更新时间
         self.current_interest_rate = self.base_interest_rate  # 当前实际利率
+        self._interest_period_rate = None
 
         # 利率波动幅度（随机因子）
         self.rate_volatility = rate_volatility  # 每次变化的最大波动幅度
@@ -92,21 +95,7 @@ class BankService:
         self._rate_lock = threading.Lock()
 
     def _ensure_naive(self, dt: datetime) -> datetime:
-        """
-        确保 datetime 是时区无知的（naive）
-
-        Args:
-            dt: 输入的 datetime 对象
-
-        Returns:
-            时区无知的 datetime 对象
-        """
-        if dt is None:
-            return None
-        if dt.tzinfo is not None:
-            # 如果是时区感知的，移除时区信息（直接丢弃时区）
-            return dt.replace(tzinfo=None)
-        return dt
+        return as_server_time(dt)
 
     def _get_game_day(self, dt: datetime = None) -> datetime:
         """
@@ -121,7 +110,7 @@ class BankService:
             游戏日的开始时间点（时区无知）
         """
         if dt is None:
-            dt = datetime.now()
+            dt = get_server_now()
         else:
             # 确保输入是时区无知的
             dt = self._ensure_naive(dt)
@@ -161,7 +150,7 @@ class BankService:
         start_date_naive = self._ensure_naive(start_date)
 
         # 计算经过的现实时间（小时）
-        now = datetime.now()
+        now = get_server_now()
         hours_elapsed = (now - start_date_naive).total_seconds() / 3600
 
         # 转换为游戏日：现实小时数 / game_day_hours = 游戏日数
@@ -170,11 +159,11 @@ class BankService:
 
         return max(0, game_days)
 
-    def get_or_create_account(self, user_id: str) -> BankAccount:
+    def get_or_create_account(self, user_id: str, *, conn=None) -> BankAccount:
         """获取或创建银行账户"""
-        account = self.bank_repo.get_account(user_id)
+        account = self.bank_repo.get_account(user_id, conn=conn)
         if not account:
-            account = self.bank_repo.create_account(user_id)
+            account = self.bank_repo.create_account(user_id, conn=conn)
         return account
 
     def get_fixed_interest_rate(self, days: int) -> float:
@@ -217,7 +206,7 @@ class BankService:
         import random
 
         with self._rate_lock:
-            now = datetime.now()
+            now = get_server_now()
             # 确保两个 datetime 都是时区无知的
             now = self._ensure_naive(now)
             last_rate_update = self._ensure_naive(self.last_rate_update)
@@ -257,41 +246,24 @@ class BankService:
             logger.error(f"获取活期存款总额失败：{e}")
             return 0
 
+    def latest_interest_boundary(self, now: datetime) -> datetime:
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        interval = max(1, self.rate_change_interval)
+        elapsed = int((now - midnight).total_seconds())
+        return midnight + timedelta(seconds=elapsed // interval * interval)
+
     def _get_settlement_countdown(self) -> str:
-        """
-        计算下次利息结算的倒计时
-
-        Returns:
-            倒计时字符串，如"30 分钟"或"0.5 游戏日"
-        """
-        now = datetime.now()
-        game_day_seconds = int(self.game_day_hours * 3600)
-
-        # 计算下一个结算时间点
-        seconds_since_midnight = now.hour * 3600 + now.minute * 60 + now.second
-        next_boundary_seconds = ((seconds_since_midnight // game_day_seconds) + 1) * game_day_seconds
-
-        # 如果超出当天，等到明天
-        if next_boundary_seconds >= 24 * 3600:
-            next_boundary_seconds = next_boundary_seconds - (24 * 3600)
-            next_settlement = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        else:
-            next_settlement = now.replace(microsecond=0)
-            next_settlement = next_settlement.replace(
-                hour=next_boundary_seconds // 3600,
-                minute=(next_boundary_seconds % 3600) // 60,
-                second=next_boundary_seconds % 60
-            )
-
-        remaining_seconds = (next_settlement - now).total_seconds()
-        remaining_minutes = int(remaining_seconds / 60)
-
+        """Return the remaining time until the next current-interest boundary."""
+        now = get_server_now()
+        boundary = self.latest_interest_boundary(now)
+        tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        next_settlement = min(boundary + timedelta(seconds=max(1, self.rate_change_interval)), tomorrow)
+        remaining_minutes = int((next_settlement - now).total_seconds() / 60)
         if remaining_minutes < 60:
             return f"{remaining_minutes} 分钟"
-        elif remaining_minutes < 1440:
+        if remaining_minutes < 1440:
             return f"{remaining_minutes / 60:.1f} 小时"
-        else:
-            return f"{remaining_minutes / 1440:.1f} 游戏日"
+        return f"{remaining_minutes / 1440:.1f} 游戏日"
 
     def get_interest_rate_info(self) -> str:
         """获取当前利率信息"""
@@ -327,280 +299,189 @@ class BankService:
             f"💎 最高利率：{self.max_fixed_rate*100:.1f}%"
         )
 
-    def deposit_current(self, user_id: str, amount: int) -> Tuple[bool, str, Optional[DepositRecord]]:
-        """
-        活期存款
-
-        返回：(成功标志，消息，存款记录)
-        """
-        if amount <= 0:
-            return False, "❌ 存款金额必须大于 0", None
-
-        user = self.user_repo.get_by_id(user_id)
-        if not user:
-            return False, "❌ 找不到玩家资料，请确认已注册", None
-
-        if user.coins < amount:
-            return False, f"❌ 金币不足，当前金币：{user.coins:,}", None
-
-        account = self.get_or_create_account(user_id)
-
+    def _deposit(self, record):
+        uid = record.user_id
+        amount = record.amount
         try:
-            # 扣除用户金币
-            user.coins -= amount
-            self.user_repo.update(user)
+            with self.bank_repo.write_transaction() as conn:
+                user = self.user_repo.get_by_id(uid, conn=conn)
+                if not user:
+                    return None, "❌ 找不到玩家资料，请确认已注册"
+                if not self.user_repo.apply_balance_delta(
+                    conn, uid, coins_delta=-amount, required_coins=amount,
+                ):
+                    return None, f"❌ 金币不足，当前金币：{user.coins:,}"
 
-            # 更新账户活期余额
-            account.current_balance += amount
-            self.bank_repo.update_account(account)
+                self.get_or_create_account(uid, conn=conn)
+                current = amount if record.deposit_type == DepositType.CURRENT else 0
+                if not self.bank_repo.adjust_deposit_balances(
+                    conn, uid, current_delta=current, fixed_delta=amount - current,
+                ):
+                    raise sqlite3.IntegrityError("银行账户余额更新失败")
+                record.record_id = self.bank_repo.create_deposit_record(record, conn=conn)
+                account = self.bank_repo.get_account(uid, conn=conn)
+        except sqlite3.Error:
+            logger.error(f"银行存款失败 ({uid})", exc_info=True)
+            return None, "❌ 存款失败，请稍后重试"
 
-            # 创建活期存款记录（仅用于记录，不参与实际业务）
-            record = DepositRecord(
-                user_id=user_id,
-                deposit_type=DepositType.CURRENT,
-                amount=amount,
-                interest_rate=self.current_interest_rate,
-                term_days=None,
-                start_date=datetime.now(),
-                end_date=None,
-                interest_earned=0,
-                status="completed"
-            )
-            self.bank_repo.create_deposit_record(record)
+        self.user_repo.record_balance_statistics(uid, -amount, source="user_balance_update")
+        return account, None
 
-            logger.info(f"用户 {user_id} 活期存款 {amount} 金币")
-            return True, (
-                f"✅ 活期存款成功！\n"
-                f"💰 存款金额：{amount:,} 金币\n"
-                f"📈 当前利率：{self.current_interest_rate*100:.2f}%\n"
-                f"📊 活期余额：{account.current_balance:,} 金币\n"
-                f"💡 提示：利息按游戏日自动结算并加入本金，实现复利收益"
-            ), record
-        except Exception as e:
-            logger.error(f"活期存款失败：{e}")
-            return False, f"❌ 存款失败：{str(e)}", None
-
-    def deposit_fixed(self, user_id: str, amount: int, days: int) -> Tuple[bool, str, Optional[DepositRecord]]:
-        """
-        定期存款
-
-        返回：(成功标志，消息，存款记录)
-        """
+    @account_action
+    def deposit_current(self, user_id: str, amount: int) -> Tuple[bool, str, Optional[DepositRecord]]:
         if amount <= 0:
             return False, "❌ 存款金额必须大于 0", None
 
+        record = DepositRecord(
+            user_id=user_id, deposit_type=DepositType.CURRENT, amount=amount,
+            interest_rate=self.current_interest_rate, start_date=get_server_now(), status="completed",
+        )
+        account, error = self._deposit(record)
+        if error:
+            return False, error, None
+        return True, (
+            f"✅ 活期存款成功！\n"
+            f"💰 存款金额：{amount:,} 金币\n"
+            f"📈 当前利率：{record.interest_rate*100:.2f}%\n"
+            f"📊 活期余额：{account.current_balance:,} 金币\n"
+            f"💡 提示：利息按游戏日自动结算并加入本金，实现复利收益"
+        ), record
+
+    @account_action
+    def deposit_fixed(self, user_id: str, amount: int, days: int) -> Tuple[bool, str, Optional[DepositRecord]]:
+        if amount <= 0:
+            return False, "❌ 存款金额必须大于 0", None
         if days <= 0:
             return False, "❌ 存款天数必须大于 0", None
 
-        user = self.user_repo.get_by_id(user_id)
-        if not user:
-            return False, "❌ 找不到玩家资料，请确认已注册", None
-
-        if user.coins < amount:
-            return False, f"❌ 金币不足，当前金币：{user.coins:,}", None
-
-        account = self.get_or_create_account(user_id)
-        interest_rate = self.get_fixed_interest_rate(days)
-
-        # 计算到期时间（使用游戏日小时数）
-        # 定期存款的 days 是游戏日，需要转换为现实小时
+        now = get_server_now()
         actual_hours = days * self.game_day_hours
-        end_date = datetime.now() + timedelta(hours=actual_hours)
-
+        interest_rate = self.get_fixed_interest_rate(days)
         record = DepositRecord(
-            user_id=user_id,
-            deposit_type=DepositType.FIXED,
-            amount=amount,
-            interest_rate=interest_rate,
-            term_days=days,
-            start_date=datetime.now(),
-            end_date=end_date,
-            interest_earned=0,
-            status="active"
+            user_id=user_id, deposit_type=DepositType.FIXED, amount=amount,
+            interest_rate=interest_rate, term_days=days, start_date=now,
+            end_date=now + timedelta(hours=actual_hours), status="active",
         )
+        account, error = self._deposit(record)
+        if error:
+            return False, error, None
+        return True, (
+            f"✅ 定期存款成功！\n"
+            f"💰 存款金额：{amount:,} 金币\n"
+            f"📅 存款天数：{days} 游戏日\n"
+            f"🕐 到期时间：{actual_hours:.1f} 现实小时\n"
+            f"📈 执行利率：{interest_rate*100:.2f}%\n"
+            f"🎁 预计利息：{round(amount * interest_rate):,} 金币\n"
+            f"🔖 存款 编号：#{record.record_id}\n"
+            f"📊 定期余额：{account.fixed_balance:,} 金币"
+        ), record
 
-        try:
-            user.coins -= amount
-            self.user_repo.update(user)
-
-            account.fixed_balance += amount
-            self.bank_repo.update_account(account)
-
-            record_id = self.bank_repo.create_deposit_record(record)
-            record.record_id = record_id
-
-            # 计算预计利息
-            estimated_interest = round(amount * interest_rate)
-
-            logger.info(f"用户 {user_id} 定期存款 {amount} 金币，{days} 游戏日")
-            return True, (
-                f"✅ 定期存款成功！\n"
-                f"💰 存款金额：{amount:,} 金币\n"
-                f"📅 存款天数：{days} 游戏日\n"
-                f"🕐 到期时间：{self.game_day_hours * days:.1f} 现实小时\n"
-                f"📈 执行利率：{interest_rate*100:.2f}%\n"
-                f"🎁 预计利息：{estimated_interest:,} 金币\n"
-                f"🔖 存款 编号：#{record_id}\n"
-                f"📊 定期余额：{account.fixed_balance:,} 金币"
-            ), record
-        except Exception as e:
-            logger.error(f"定期存款失败：{e}")
-            return False, f"❌ 存款失败：{str(e)}", None
-
+    @account_action
     def withdraw_current(self, user_id: str, amount: int) -> Tuple[bool, str]:
-        """
-        活期取款
-
-        返回：(成功标志，消息)
-        """
         if amount <= 0:
             return False, "❌ 取款金额必须大于 0"
 
-        account = self.get_or_create_account(user_id)
-        if not account:
-            return False, "❌ 银行账户不存在"
-
-        if account.current_balance < amount:
-            return False, f"❌ 余额不足，当前余额：{account.current_balance:,} 金币"
-
         try:
-            # 更新账户
-            account.current_balance -= amount
-            self.bank_repo.update_account(account)
+            with self.bank_repo.write_transaction() as conn:
+                if not self.user_repo.get_by_id(user_id, conn=conn):
+                    return False, "❌ 找不到玩家资料，请确认已注册"
+                account = self.bank_repo.get_account(user_id, conn=conn)
+                if not account:
+                    return False, "❌ 银行账户不存在"
+                if not self.bank_repo.adjust_deposit_balances(conn, user_id, current_delta=-amount):
+                    return False, f"❌ 余额不足，当前余额：{account.current_balance:,} 金币"
+                if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=amount):
+                    raise sqlite3.IntegrityError("金币无法入账")
+        except sqlite3.Error:
+            logger.error(f"活期取款失败 ({user_id})", exc_info=True)
+            return False, "❌ 取款失败，请稍后重试"
 
-            # 增加用户金币
-            user = self.user_repo.get_by_id(user_id)
-            if user:
-                user.coins += amount
-                self.user_repo.update(user)
-
-            logger.info(f"用户 {user_id} 活期取款 {amount} 金币")
-
-            # 计算下次结算倒计时
-            settlement_countdown = self._get_settlement_countdown()
-
-            msg = (
-                f"✅ 活期取款成功！\n"
-                f"💰 取款金额：{amount:,} 金币\n"
-                f"📊 活期余额：{account.current_balance:,} 金币\n"
-                f"⏰ 下次利息结算：{settlement_countdown}\n"
-                f"💡 提示：利息按游戏日自动结算并加入本金，实现复利收益"
-            )
-
-            return True, msg
-        except Exception as e:
-            logger.error(f"活期取款失败：{e}")
-            return False, f"❌ 取款失败：{str(e)}"
-
-    def withdraw_all_matured_fixed(self, user_id: str) -> Tuple[bool, str]:
-        """
-        取出所有已到期的定期存款
-
-        返回：(成功标志，消息)
-        """
-        # 获取所有进行中的定期存款
-        fixed_records = self.bank_repo.get_deposit_records_by_user(
-            user_id, DepositType.FIXED, "active"
+        self.user_repo.record_balance_statistics(user_id, amount, source="user_balance_update")
+        return True, (
+            f"✅ 活期取款成功！\n"
+            f"💰 取款金额：{amount:,} 金币\n"
+            f"📊 活期余额：{account.current_balance - amount:,} 金币\n"
+            f"⏰ 下次利息结算：{self._get_settlement_countdown()}\n"
+            f"💡 提示：利息按游戏日自动结算并加入本金，实现复利收益"
         )
 
-        if not fixed_records:
-            return False, "❌ 你没有定期存款"
-
-        # 找出已到期的存款
-        matured_records = [r for r in fixed_records if r.is_matured()]
-
-        if not matured_records:
-            # 没有到期的，显示最近 5 条快到期的
-            sorted_records = sorted(fixed_records, key=lambda r: r.end_date or datetime.now())[:5]
-            message = "💡 你的定期存款尚未到期\n\n📅 最近到期的定期存款:\n"
-            for i, record in enumerate(sorted_records, 1):
-                if record.end_date:
-                    # 确保两个 datetime 都是时区无知的再相减
-                    end_date_naive = self._ensure_naive(record.end_date)
-                    now_naive = self._ensure_naive(datetime.now())
-                    remaining = end_date_naive - now_naive
-                    hours_left = remaining.total_seconds() / 3600
-                    message += f"  {i}. #{record.record_id} - {record.amount:,} 金币，{record.term_days}游戏日\n"
-                    message += f"     💰 利率：{record.interest_rate*100:.2f}%\n"
-                    message += f"     ⏰ 剩余：{hours_left:.1f} 小时\n\n"
-            return False, message
-
-        # 取出所有到期的存款
-        total_withdrawal = 0
-        total_interest = 0
-        total_tax = 0
-        withdrawal_details = []
-
-        for record in matured_records:
-            # 计算利息
-            # 配置的利率是游戏日利率，直接乘以本金即可
-            # 例如：1 天定期利率 0.5%，存 1 游戏日，利息 = 本金 × 0.005
-            interest = round(record.amount * record.interest_rate)
-            
-            # 税收计算：检查是否启用税收且存款本金达到起征点
-            tax_amount = 0
-            if self.bank_tax_enabled and record.amount >= self.bank_tax_threshold:
-                tax_amount = round(interest * self.bank_tax_rate)
-            
-            # 税后利息
-            actual_interest = interest - tax_amount
-            total_tax += tax_amount
-            
-            total_withdrawal += record.amount + actual_interest
-            total_interest += actual_interest
-            
-            tax_info = f" (税收 {tax_amount:,})" if tax_amount > 0 else ""
-            withdrawal_details.append(f"#{record.record_id}: {record.amount:,} 金币 (+{actual_interest:,} 利息{tax_info})")
-
-            # 记录税收日志
-            if tax_amount > 0 and self.log_repo:
-                tax_record = TaxRecord(
-                    tax_id=0,
-                    user_id=user_id,
-                    tax_amount=tax_amount,
-                    tax_rate=self.bank_tax_rate,
-                    original_amount=interest,
-                    balance_after=record.amount + actual_interest,
-                    timestamp=get_now(),
-                    tax_type=f"定期利息税（本金 {record.amount:,}）"
+    @account_action
+    def withdraw_all_matured_fixed(self, user_id: str) -> Tuple[bool, str]:
+        try:
+            with self.bank_repo.write_transaction() as conn:
+                if not self.user_repo.get_by_id(user_id, conn=conn):
+                    return False, "❌ 找不到玩家资料，请确认已注册"
+                records = self.bank_repo.get_deposit_records_by_user(
+                    user_id, DepositType.FIXED, "active", conn=conn,
                 )
-                self.log_repo.add_tax_record(tax_record)
+                if not records:
+                    return False, "❌ 你没有定期存款"
 
-            # 更新记录
-            record.status = "withdrawn"
-            record.interest_earned = actual_interest
-            self.bank_repo.update_deposit_record(record)
+                now = get_server_now()
+                matured = [record for record in records if record.end_date and self._ensure_naive(record.end_date) <= now]
+                if not matured:
+                    upcoming = sorted(records, key=lambda record: self._ensure_naive(record.end_date) or now)[:5]
+                    message = "💡 你的定期存款尚未到期\n\n📅 最近到期的定期存款:\n"
+                    for index, record in enumerate(upcoming, 1):
+                        if record.end_date:
+                            hours = (self._ensure_naive(record.end_date) - now).total_seconds() / 3600
+                            message += (
+                                f"  {index}. #{record.record_id} - {record.amount:,} 金币，{record.term_days}游戏日\n"
+                                f"     💰 利率：{record.interest_rate*100:.2f}%\n"
+                                f"     ⏰ 剩余：{hours:.1f} 小时\n\n"
+                            )
+                    return False, message
 
-        # 更新账户
-        account = self.get_or_create_account(user_id)
-        total_fixed_amount = sum(r.amount for r in matured_records)
+                principal = sum(record.amount for record in matured)
+                account = self.bank_repo.get_account(user_id, conn=conn)
+                if not account or not self.bank_repo.adjust_deposit_balances(
+                    conn, user_id, fixed_delta=-principal,
+                ):
+                    return False, "❌ 定期存款余额不足，暂时无法取出，请联系管理员核对"
 
-        # 防御性检查
-        if account.fixed_balance < total_fixed_amount:
-            logger.error(f"定期余额不足：{account.fixed_balance} < {total_fixed_amount}")
-            return False, "❌ 定期存款余额不足，暂时无法取出，请联系管理员核对"
+                withdrawal = principal
+                total_tax = 0
+                details = []
+                settled_at = get_now()
+                for record in matured:
+                    interest = round(record.amount * record.interest_rate)
+                    tax = 0
+                    if self.bank_tax_enabled and record.amount >= self.bank_tax_threshold:
+                        tax = round(interest * self.bank_tax_rate)
+                    net_interest = interest - tax
+                    total_tax += tax
+                    withdrawal += net_interest
+                    tax_info = f" (税收 {tax:,})" if tax else ""
+                    details.append(f"#{record.record_id}: {record.amount:,} 金币 (+{net_interest:,} 利息{tax_info})")
 
-        account.fixed_balance -= total_fixed_amount
-        self.bank_repo.update_account(account)
+                    if tax > 0 and self.log_repo:
+                        self.log_repo.add_tax_record_in_transaction(conn, TaxRecord(
+                            tax_id=0, user_id=user_id, tax_amount=tax, tax_rate=self.bank_tax_rate,
+                            original_amount=interest, balance_after=record.amount + net_interest,
+                            timestamp=settled_at, tax_type=f"定期利息税（本金 {record.amount:,}）",
+                        ))
+                    record.status = "withdrawn"
+                    record.interest_earned = net_interest
+                    if not self.bank_repo.update_deposit_record(record, expected_status="active", conn=conn):
+                        raise sqlite3.IntegrityError("存款记录状态已变化")
 
-        # 增加用户金币
-        user = self.user_repo.get_by_id(user_id)
-        if user:
-            user.coins += total_withdrawal
-            self.user_repo.update(user)
+                if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=withdrawal):
+                    raise sqlite3.IntegrityError("金币无法入账")
+        except sqlite3.Error:
+            logger.error(f"定期取款失败 ({user_id})", exc_info=True)
+            return False, "❌ 取款失败，请稍后重试"
 
-        logger.info(f"用户 {user_id} 批量取出 {len(matured_records)} 笔定期存款，共计 {total_withdrawal:,} 金币（税收 {total_tax:,}）")
-
-        details_text = "\n".join(withdrawal_details)
-        tax_info = f"\n💸 利息税收：{total_tax:,} 金币" if total_tax > 0 else ""
+        self.user_repo.record_balance_statistics(user_id, withdrawal, source="user_balance_update")
+        details_text = "\n".join(details)
+        tax_info = f"\n💸 利息税收：{total_tax:,} 金币" if total_tax else ""
         return True, (
             f"✅ 定期取款成功！\n"
-            f"📦 取出笔数：{len(matured_records)} 笔\n"
+            f"📦 取出笔数：{len(matured)} 笔\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"{details_text}\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"💰 总取款：{total_withdrawal:,} 金币{tax_info}\n"
-            f"📊 定期余额：{account.fixed_balance:,} 金币"
+            f"💰 总取款：{withdrawal:,} 金币{tax_info}\n"
+            f"📊 定期余额：{account.fixed_balance - principal:,} 金币"
         )
 
     def get_deposit_details(self, user_id: str) -> Tuple[bool, str]:
@@ -704,113 +585,46 @@ class BankService:
 
         return True, message
 
-    def start_interest_settlement_task(self):
-        """
-        启动后台利息结算任务
-
-        每隔一个游戏日自动为所有账户结算活期利息
-        """
-        import asyncio
-
-        self._settlement_task = asyncio.create_task(self._settlement_loop())
-        logger.info("🏦 银行利息结算任务已启动")
-
-    async def _settlement_loop(self):
-        """利息结算循环 - 每隔一个游戏日结算一次"""
-        while True:
+    def run_interest_period(self, slot, should_stop):
+        if self._interest_period_rate is None or self._interest_period_rate[0] != slot:
+            self._interest_period_rate = (slot, self.calculate_dynamic_interest_rate())
+        _, rate = self._interest_period_rate
+        failed = 0
+        total_interest = 0
+        for user_id in self.bank_repo.get_interest_account_ids():
+            if should_stop() or self.latest_interest_boundary(get_server_now()) != slot:
+                return
             try:
-                now = datetime.now()
-                game_day_seconds = int(self.game_day_hours * 3600)  # 转换为整数秒数
-                seconds_per_day = 24 * 3600
+                total_interest += self._settle_current_interest(user_id, slot, rate)
+            except Exception:
+                failed += 1
+                logger.error(f"活期利息结算失败 ({user_id})", exc_info=True)
+        logger.info(f"活期利息结算完成，时点 {slot}，共计 {total_interest} 金币")
+        if failed:
+            raise RuntimeError(f"{failed} 个账户的活期利息等待重试")
 
-                # 计算从当日 00:00:00 起经过的秒数
-                seconds_since_midnight = now.hour * 3600 + now.minute * 60 + now.second
+    @account_action
+    def _settle_current_interest(self, user_id, slot, rate):
+        with self.bank_repo.write_transaction() as conn:
+            if self.latest_interest_boundary(get_server_now()) != slot:
+                return 0
+            account = self.bank_repo.get_account(user_id, conn=conn)
+            if not account or account.current_balance <= 0:
+                return 0
+            last_settled = self._ensure_naive(account.last_interest_date)
+            if last_settled is not None and last_settled >= slot:
+                return 0
 
-                # 计算下一个游戏日边界时间（秒数）
-                # 游戏日边界：0, game_day_seconds, 2*game_day_seconds, ...
-                # 使用取模运算直接计算到下一个边界的剩余秒数
-                seconds_to_next_boundary = (game_day_seconds - (seconds_since_midnight % game_day_seconds)) % seconds_per_day
-
-                # 如果计算结果为 0，说明当前正好是边界，需要等待下一个游戏日
-                if seconds_to_next_boundary == 0:
-                    seconds_to_next_boundary = game_day_seconds
-
-                # 构建下一个结算时间点
-                next_settlement = now.replace(microsecond=0) + timedelta(seconds=seconds_to_next_boundary)
-
-                sleep_seconds = seconds_to_next_boundary
-
-                logger.info(f"🏦 下次利息结算时间：{next_settlement.strftime('%Y-%m-%d %H:%M:%S')}，等待 {sleep_seconds:.0f} 秒")
-                await asyncio.sleep(sleep_seconds)
-
-                # 执行利息结算
-                logger.info("🏦 开始执行活期利息结算任务...")
-                
-                # 强制触发一次利率更新
-                self.calculate_dynamic_interest_rate()
-                conn = self.bank_repo._get_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT user_id FROM bank_accounts WHERE current_balance > 0")
-                accounts = cursor.fetchall()
-
-                total_settled = 0
-                total_interest = 0
-
-                for row in accounts:
-                    try:
-                        user_id = row[0]
-                        account = self.get_or_create_account(user_id)
-
-                        # 计算利息：余额 × 利率 × 1 游戏日
-                        interest = round(account.current_balance * self.current_interest_rate)
-
-                        if interest > 0:
-                            # 税收计算：检查是否启用税收且达到起征点
-                            tax_amount = 0
-                            if self.bank_tax_enabled and account.current_balance >= self.bank_tax_threshold:
-                                tax_amount = round(interest * self.bank_tax_rate)
-                            
-                            # 税后利息
-                            actual_interest = interest - tax_amount
-                            
-                            # 记录税收日志
-                            if tax_amount > 0 and self.log_repo:
-                                tax_record = TaxRecord(
-                                    tax_id=0,
-                                    user_id=user_id,
-                                    tax_amount=tax_amount,
-                                    tax_rate=self.bank_tax_rate,
-                                    original_amount=interest,
-                                    balance_after=account.current_balance + actual_interest,
-                                    timestamp=get_now(),
-                                    tax_type=f"活期利息税（余额 {account.current_balance:,}）"
-                                )
-                                self.log_repo.add_tax_record(tax_record)
-                            
-                            # 税后利息直接加入本金，实现复利效果
-                            account.current_balance += actual_interest
-                            account.last_interest_date = datetime.now()
-                            self.bank_repo.update_account(account)
-                            total_settled += 1
-                            total_interest += actual_interest
-                            
-                            tax_info = f" (税收 {tax_amount:,})" if tax_amount > 0 else ""
-                            logger.info(f"  - 用户 {user_id}: 结算 {actual_interest} 金币{tax_info} (新余额：{account.current_balance:,})")
-                    except Exception as e:
-                        logger.error(f"处理用户 {user_id} 账户时出错：{e}")
-                        continue
-
-                logger.info(f"🏦 利息结算完成：{total_settled} 个账户，共计 {total_interest:,} 金币")
-
-            except asyncio.CancelledError:
-                logger.info("🏦 银行利息结算任务已取消")
-                break
-            except Exception as e:
-                logger.error(f"🏦 银行利息结算任务出错：{e}")
-                await asyncio.sleep(60)  # 出错后等待 1 分钟重试
-
-    def stop_interest_settlement_task(self):
-        """停止利息结算任务"""
-        if hasattr(self, '_settlement_task') and self._settlement_task:
-            self._settlement_task.cancel()
-            logger.info("🏦 银行利息结算任务已停止")
+            interest = round(account.current_balance * rate)
+            tax_amount = 0
+            if self.bank_tax_enabled and account.current_balance >= self.bank_tax_threshold:
+                tax_amount = round(interest * self.bank_tax_rate)
+            net_interest = interest - tax_amount
+            self.bank_repo.credit_current_interest(conn, user_id, net_interest, slot)
+            if tax_amount > 0 and self.log_repo:
+                self.log_repo.add_tax_record_in_transaction(conn, TaxRecord(
+                    tax_id=0, user_id=user_id, tax_amount=tax_amount, tax_rate=self.bank_tax_rate,
+                    original_amount=interest, balance_after=account.current_balance + net_interest,
+                    timestamp=get_now(), tax_type=f"活期利息税（余额 {account.current_balance:,}）",
+                ))
+        return net_interest

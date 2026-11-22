@@ -3,15 +3,19 @@
 支持系统庄家和玩家庄家，支持多人对战（最多6人）
 """
 
-import asyncio
 import random
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
+from uuid import uuid4
 
 from ..utils import get_now
+from ..scheduling import OneShotTimers
 from ..repositories.abstract_repository import AbstractUserRepository, AbstractLogRepository
+from .account_lock import locked_accounts
 from astrbot.api import logger
 
 
@@ -165,6 +169,7 @@ class BlackjackGameState(Enum):
     """游戏状态"""
     WAITING_PLAYERS = "waiting"   # 等待玩家加入
     IN_PROGRESS = "in_progress"   # 游戏进行中
+    SETTLING = "settling"
     SETTLED = "settled"           # 已结算
 
 
@@ -187,14 +192,13 @@ class BlackjackGame:
     max_players: int = 7  # 最多7人（含庄家）
     min_bet: int = 100
     settled: bool = False
-    action_timeout_task: Optional[asyncio.Task] = None
     insurance_offered: bool = False  # 是否已提供过保险选项
 
 
 class BlackjackService:
     """21点游戏服务"""
     
-    def __init__(self, user_repo: AbstractUserRepository, log_repo: AbstractLogRepository, config: Dict[str, Any]):
+    def __init__(self, user_repo: AbstractUserRepository, log_repo: AbstractLogRepository, config: Dict[str, Any], *, timers=None):
         self.user_repo = user_repo
         self.log_repo = log_repo
         self.config = config
@@ -215,8 +219,8 @@ class BlackjackService:
         
         # 游戏存储
         self.games: Dict[str, BlackjackGame] = {}
-        self.countdown_tasks: Dict[str, asyncio.Task] = {}
-        self.action_tasks: Dict[str, asyncio.Task] = {}
+        self.timers = timers if timers is not None else OneShotTimers()
+        self.accepting_actions = True
         
         # 连胜/连败追踪  {user_id: {"wins": int, "losses": int}}
         self.streaks: Dict[str, Dict[str, int]] = {}
@@ -252,22 +256,8 @@ class BlackjackService:
         """设置消息发送回调函数"""
         self.message_callback = callback
     
-    def _update_streak(self, user_id: str, won: bool):
-        """更新连胜/连败记录"""
-        if user_id not in self.streaks:
-            self.streaks[user_id] = {"wins": 0, "losses": 0}
-        
-        if won:
-            self.streaks[user_id]["wins"] += 1
-            self.streaks[user_id]["losses"] = 0
-        else:
-            self.streaks[user_id]["losses"] += 1
-            self.streaks[user_id]["wins"] = 0
-    
-    def _get_streak_bonus(self, user_id: str, profit: int) -> Tuple[int, str]:
+    def _get_streak_bonus(self, streak, profit: int) -> Tuple[int, str]:
         """计算连胜/连败奖励，返回 (奖励金额, 描述文本)"""
-        streak = self.streaks.get(user_id, {"wins": 0, "losses": 0})
-        
         if profit > 0 and streak["wins"] >= self.streak_win_bonus_threshold:
             bonus = int(profit * self.streak_win_bonus_rate)
             return bonus, f"🔥 连胜{streak['wins']}局！额外奖励 +{bonus:,} 金币"
@@ -276,6 +266,10 @@ class BlackjackService:
             return consolation, f"💫 连败{streak['losses']}局，安慰奖 +{consolation:,} 金币"
         
         return 0, ""
+
+    def _charge_wager(self, user_id: str, amount: int) -> bool:
+        with locked_accounts(user_id):
+            return self.user_repo.adjust_balance(user_id, coins_delta=-amount, required_coins=amount)
     
     def _add_gambling_record(self, game_type: str, game_id: str, user_id: str,
                              nickname: str, bet: int, profit: int, detail: str):
@@ -329,6 +323,9 @@ class BlackjackService:
             session_info: 会话信息
             is_player_banker: 是否玩家开庄
         """
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
+
         # 检查是否有进行中的游戏
         current_game = self.games.get(session_id)
         if current_game and current_game.state != BlackjackGameState.SETTLED:
@@ -348,7 +345,7 @@ class BlackjackService:
                 }
             
             now = get_now()
-            game_id = f"bj_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}"
+            game_id = f"bj_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
             
             game = BlackjackGame(
                 game_id=game_id,
@@ -374,9 +371,7 @@ class BlackjackService:
             self.games[session_id] = game
             
             # 启动加入倒计时
-            self.countdown_tasks[session_id] = asyncio.create_task(
-                self._join_countdown(session_id)
-            )
+            self.timers.replace(("blackjack_join", session_id), self.join_timeout, self._expire_join, session_id, game)
             
             return {
                 "success": True,
@@ -404,7 +399,7 @@ class BlackjackService:
                 return {"success": False, "message": f"❌ 金币不足！当前 {user.coins:,} 金币"}
             
             now = get_now()
-            game_id = f"bj_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}"
+            game_id = f"bj_{session_id}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}"
             
             game = BlackjackGame(
                 game_id=game_id,
@@ -426,8 +421,8 @@ class BlackjackService:
             )
             
             # 扣除发起者的金币并加入
-            user.coins -= bet_amount
-            self.user_repo.update(user)
+            if not self._charge_wager(user_id, bet_amount):
+                return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
             
             player = BlackjackPlayer(
                 user_id=user_id,
@@ -439,9 +434,7 @@ class BlackjackService:
             self.games[session_id] = game
             
             # 启动加入倒计时
-            self.countdown_tasks[session_id] = asyncio.create_task(
-                self._join_countdown(session_id)
-            )
+            self.timers.replace(("blackjack_join", session_id), self.join_timeout, self._expire_join, session_id, game)
             
             return {
                 "success": True,
@@ -461,6 +454,8 @@ class BlackjackService:
     
     def join_game(self, session_id: str, user_id: str, bet_amount: int) -> Dict[str, Any]:
         """加入21点游戏"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 当前没有21点游戏等待加入"}
@@ -500,8 +495,8 @@ class BlackjackService:
             return {"success": False, "message": f"❌ 金币不足！当前 {user.coins:,} 金币"}
         
         # 扣除金币
-        user.coins -= bet_amount
-        self.user_repo.update(user)
+        if not self._charge_wager(user_id, bet_amount):
+            return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
         
         player = BlackjackPlayer(
             user_id=user_id,
@@ -519,32 +514,18 @@ class BlackjackService:
                       f"⏰ 等待其他玩家加入..."
         }
     
-    async def _join_countdown(self, session_id: str):
-        """加入等待倒计时"""
-        try:
-            await asyncio.sleep(self.join_timeout)
-            game = self.games.get(session_id)
-            if game and game.state == BlackjackGameState.WAITING_PLAYERS:
-                if not game.players:
-                    # 无人加入，取消游戏
-                    game.state = BlackjackGameState.SETTLED
-                    game.settled = True
-                    if self.message_callback and game.session_info:
-                        await self.message_callback(
-                            game.session_info,
-                            {"success": True, "message": "🃏 21点游戏因无人参与已自动取消"}
-                        )
-                    return
-                
-                # 开始游戏
-                result = await self._start_dealing(session_id)
-                if self.message_callback and game.session_info:
-                    await self.message_callback(game.session_info, result)
-        except asyncio.CancelledError:
-            logger.info(f"21点加入倒计时被取消 (会话: {session_id})")
-        except Exception as e:
-            logger.error(f"21点加入倒计时错误: {e}")
-    
+    async def _expire_join(self, session_id: str, game: BlackjackGame):
+        if self.games.get(session_id) is not game or game.state != BlackjackGameState.WAITING_PLAYERS:
+            return
+        if not game.players:
+            game.state = BlackjackGameState.SETTLED
+            game.settled = True
+            result = {"success": True, "message": "🃏 21点游戏因无人参与已自动取消"}
+        else:
+            result = await self._start_dealing(session_id)
+        if self.message_callback and game.session_info:
+            await self.message_callback(game.session_info, result)
+
     async def force_start(self, session_id: str) -> Dict[str, Any]:
         """强制开始游戏（跳过等待）"""
         game = self.games.get(session_id)
@@ -558,9 +539,7 @@ class BlackjackService:
             return {"success": False, "message": "❌ 还没有玩家加入"}
         
         # 取消倒计时
-        task = self.countdown_tasks.get(session_id)
-        if task:
-            task.cancel()
+        self.timers.cancel(("blackjack_join", session_id))
         
         result = await self._start_dealing(session_id)
         return result
@@ -658,66 +637,27 @@ class BlackjackService:
         return None
     
     def _start_action_timeout(self, session_id: str):
-        """启动操作超时任务"""
-        # 取消旧的超时任务（但不取消当前正在执行的任务，避免自我取消）
-        old_task = self.action_tasks.get(session_id)
-        if old_task and old_task is not asyncio.current_task():
-            old_task.cancel()
-        
-        self.action_tasks[session_id] = asyncio.create_task(
-            self._action_timeout_task(session_id)
+        game = self.games[session_id]
+        player_index = game.current_player_index
+        split_hand = game.players[player_index].playing_split_hand
+        self.timers.replace(
+            ("blackjack_action", session_id), self.action_timeout, self._expire_action,
+            session_id, game, player_index, split_hand,
         )
-    
-    async def _action_timeout_task(self, session_id: str):
-        """操作超时处理 - 智能自动操作"""
-        try:
-            await asyncio.sleep(self.action_timeout)
-            game = self.games.get(session_id)
-            if game and game.state == BlackjackGameState.IN_PROGRESS:
-                current = game.players[game.current_player_index]
-                if current.state == PlayerState.PLAYING:
-                    try:
-                        # 如果在分牌手中，先处理分牌手超时
-                        if current.playing_split_hand:
-                            # 分牌手智能自动操作
-                            await self._smart_auto_play(session_id, game, current, is_split=True)
-                            return
-                        else:
-                            if current.is_split and current.split_state == PlayerState.WAITING:
-                                # 主手超时：智能自动操作主手
-                                await self._smart_auto_play(session_id, game, current, is_split=False, has_pending_split=True)
-                                return
-                            else:
-                                # 普通超时：智能自动操作
-                                await self._smart_auto_play(session_id, game, current, is_split=False)
-                                return
-                    except Exception as e:
-                        logger.error(f"21点智能自动操作失败: {e}")
-                        # 强制停牌并推进结算
-                        try:
-                            current.state = PlayerState.STOOD
-                            if current.playing_split_hand:
-                                current.split_state = PlayerState.STOOD
-                                current.playing_split_hand = False
-                            error_msg = f"⏰ {current.nickname} 操作超时（自动停牌）\n"
-                            # 先发送超时通知
-                            if self.message_callback and game.session_info:
-                                await self.message_callback(game.session_info,
-                                    {"success": True, "message": error_msg})
-                            # 再推进结算（settlement 可能生成图片）
-                            result = await self._advance_turn(session_id)
-                            if self.message_callback and game.session_info:
-                                await self.message_callback(game.session_info, result)
-                        except Exception as e2:
-                            logger.error(f"21点超时强制结算也失败: {e2}")
-                            if self.message_callback and game.session_info:
-                                await self.message_callback(game.session_info,
-                                    {"success": True, "message": f"⏰ 操作超时，游戏异常结束"})
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.error(f"21点操作超时处理错误: {e}")
-    
+
+    async def _expire_action(self, session_id, game, player_index, split_hand):
+        if (self.games.get(session_id) is not game
+                or game.state != BlackjackGameState.IN_PROGRESS
+                or game.current_player_index != player_index):
+            return
+        player = game.players[player_index]
+        if player.playing_split_hand != split_hand or not player.is_active():
+            return
+        await self._smart_auto_play(
+            session_id, game, player, is_split=split_hand,
+            has_pending_split=not split_hand and player.is_split and player.split_state == PlayerState.WAITING,
+        )
+
     async def _smart_auto_play(self, session_id: str, game: BlackjackGame, 
                                 player: BlackjackPlayer, is_split: bool = False,
                                 has_pending_split: bool = False):
@@ -816,13 +756,12 @@ class BlackjackService:
                             return
                     break
             
-            # 先发送自动操作过程文本（确保用户能看到系统做了什么）
+            # Complete state changes before any messaging can yield to another action.
+            result = await self._advance_turn(session_id)
+
             if timeout_msg and self.message_callback and game.session_info:
                 await self.message_callback(game.session_info,
                     {"success": True, "message": timeout_msg})
-            
-            # 推进到下一个玩家或结算（settled 结果将单独发送，图片模式可正确渲染）
-            result = await self._advance_turn(session_id)
             
             if self.message_callback and game.session_info:
                 await self.message_callback(game.session_info, result)
@@ -922,6 +861,8 @@ class BlackjackService:
     
     async def hit(self, session_id: str, user_id: str) -> Dict[str, Any]:
         """抽牌/要牌"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 没有进行中的21点游戏"}
@@ -937,9 +878,7 @@ class BlackjackService:
             return {"success": False, "message": "❌ 你不在操作状态"}
         
         # 取消超时任务
-        old_task = self.action_tasks.get(session_id)
-        if old_task:
-            old_task.cancel()
+        self.timers.cancel(("blackjack_action", session_id))
         
         # 获取当前操作的手牌
         hand = self._get_current_hand(current)
@@ -1021,6 +960,8 @@ class BlackjackService:
     
     async def stand(self, session_id: str, user_id: str) -> Dict[str, Any]:
         """停牌"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 没有进行中的21点游戏"}
@@ -1035,9 +976,7 @@ class BlackjackService:
         if not current.is_active():
             return {"success": False, "message": "❌ 你不在操作状态"}
         
-        old_task = self.action_tasks.get(session_id)
-        if old_task:
-            old_task.cancel()
+        self.timers.cancel(("blackjack_action", session_id))
         
         if current.playing_split_hand:
             current.split_state = PlayerState.STOOD
@@ -1069,6 +1008,8 @@ class BlackjackService:
     
     async def double_down(self, session_id: str, user_id: str) -> Dict[str, Any]:
         """加倍下注 - 加倍后只能再抽一张牌"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 没有进行中的21点游戏"}
@@ -1094,22 +1035,18 @@ class BlackjackService:
         double_cost = current.split_bet if current.playing_split_hand else current.bet_amount
         if not user.can_afford(double_cost):
             return {"success": False, "message": f"❌ 加倍需要额外 {double_cost:,} 金币，余额不足"}
+        if not self._charge_wager(user_id, double_cost):
+            return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
         
-        old_task = self.action_tasks.get(session_id)
-        if old_task:
-            old_task.cancel()
+        self.timers.cancel(("blackjack_action", session_id))
         
         # 区分主手/分牌手的加倍
         if current.playing_split_hand:
             # 分牌手加倍
-            user.coins -= double_cost
-            self.user_repo.update(user)
             current.split_bet *= 2
             # 注意: is_doubled 标志仅标记主手加倍状态，分牌手通过 split_state 判断
         else:
             # 主手加倍
-            user.coins -= double_cost
-            self.user_repo.update(user)
             current.bet_amount *= 2
             current.is_doubled = True
         
@@ -1165,6 +1102,8 @@ class BlackjackService:
     
     async def split(self, session_id: str, user_id: str) -> Dict[str, Any]:
         """分牌 - 两张相同点数的牌拆成两手"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 没有进行中的21点游戏"}
@@ -1190,14 +1129,11 @@ class BlackjackService:
         split_cost = current.bet_amount
         if not user.can_afford(split_cost):
             return {"success": False, "message": f"❌ 分牌需要额外 {split_cost:,} 金币，余额不足"}
+        if not self._charge_wager(user_id, split_cost):
+            return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
         
-        old_task = self.action_tasks.get(session_id)
-        if old_task:
-            old_task.cancel()
+        self.timers.cancel(("blackjack_action", session_id))
         
-        # 扣除额外金币
-        user.coins -= split_cost
-        self.user_repo.update(user)
         current.split_bet = current.bet_amount
         current.is_split = True
         
@@ -1247,6 +1183,8 @@ class BlackjackService:
     
     async def buy_insurance(self, session_id: str, user_id: str) -> Dict[str, Any]:
         """购买保险 - 庄家明牌为A时可购买，花费下注额一半"""
+        if not self.accepting_actions:
+            return {"success": False, "message": "❌ 游戏正在收尾，请稍后再试"}
         game = self.games.get(session_id)
         if not game:
             return {"success": False, "message": "❌ 没有进行中的21点游戏"}
@@ -1279,8 +1217,8 @@ class BlackjackService:
             return {"success": False, "message": f"❌ 保险费用 {insurance_cost:,} 金币，余额不足"}
         
         # 扣除保险费用
-        user.coins -= insurance_cost
-        self.user_repo.update(user)
+        if not self._charge_wager(user_id, insurance_cost):
+            return {"success": False, "message": "❌ 金币不足或余额已变化，请重试"}
         player.insurance_bet = insurance_cost
         player.has_insurance = True
         
@@ -1352,12 +1290,83 @@ class BlackjackService:
         else:
             return bet_amount, f"⚖️ 平局 {hand_value} = {dealer_value}", 0
     
+    def _apply_round_payout(self, game, results, insurance_payouts):
+        account_ids = {player.user_id for player in game.players}
+        if game.banker_user_id is not None:
+            account_ids.add(game.banker_user_id)
+
+        changes = defaultdict(int, insurance_payouts)
+        applied = {}
+        next_streaks = {}
+        streak_messages = []
+        banker_change = 0
+        payout_ratio = 1.0
+        with locked_accounts(*account_ids), self.user_repo.write_transaction() as conn:
+            banker = (
+                self.user_repo.get_by_id(game.banker_user_id, conn=conn)
+                if not game.is_system_dealer else None
+            )
+            if banker:
+                total_bets = sum(entry["bet_amount"] for entry in results)
+                total_payouts = sum(entry["payout"] for entry in results)
+                pool = max(0, banker.coins + total_bets)
+                if total_payouts > pool:
+                    payout_ratio = pool / total_payouts
+                    for entry in results:
+                        entry["payout"] = int(entry["payout"] * payout_ratio)
+                        entry["profit"] = entry["payout"] - entry["bet_amount"]
+                banker_change = total_bets - sum(entry["payout"] for entry in results)
+                changes[banker.user_id] += banker_change
+
+            profits = defaultdict(int)
+            for entry in results:
+                uid = entry["user_id"]
+                changes[uid] += entry["payout"]
+                profits[uid] += entry["profit"]
+
+            for uid, profit in profits.items():
+                streak = self.streaks.get(uid, {"wins": 0, "losses": 0})
+                if profit > 0:
+                    streak = {"wins": streak["wins"] + 1, "losses": 0}
+                elif profit < 0:
+                    streak = {"wins": 0, "losses": streak["losses"] + 1}
+                next_streaks[uid] = streak
+                bonus, message = self._get_streak_bonus(streak, profit)
+                if bonus:
+                    changes[uid] += bonus
+                    streak_messages.append(message)
+
+            for uid, delta in changes.items():
+                if not delta or not self.user_repo.get_by_id(uid, conn=conn):
+                    continue
+                if not self.user_repo.apply_balance_delta(
+                    conn, uid, coins_delta=delta, required_coins=max(0, -delta),
+                ):
+                    raise sqlite3.IntegrityError(f"21点派彩无法入账 ({uid})")
+                applied[uid] = delta
+
+        game.state = BlackjackGameState.SETTLED
+        game.settled = True
+        self.streaks.update(next_streaks)
+        for uid, delta in applied.items():
+            self.user_repo.record_balance_statistics(uid, delta, source="user_balance_update")
+        return banker_change, payout_ratio, streak_messages
+
+    async def _retry_settlement(self, session_id, game):
+        if self.games.get(session_id) is not game or game.settled:
+            return
+        result = await self._dealer_play_and_settle(session_id)
+        if result.get("success") and self.message_callback and game.session_info:
+            await self.message_callback(game.session_info, result)
+
     async def _dealer_play_and_settle(self, session_id: str) -> Dict[str, Any]:
         """庄家自动操作并结算"""
         game = self.games.get(session_id)
-        if not game:
+        if not game or game.settled:
             return {"success": False, "message": ""}
         
+        game.state = BlackjackGameState.SETTLING
+        insurance_payouts = {}
         message = "\n" + "=" * 30 + "\n"
         message += "🏦 庄家翻牌\n"
         
@@ -1374,10 +1383,7 @@ class BlackjackService:
                     if dealer_blackjack:
                         # 庄家BJ，保险赔2:1
                         insurance_payout = player.insurance_bet * 3  # 返还本金+2倍
-                        user = self.user_repo.get_by_id(player.user_id)
-                        if user:
-                            user.coins += insurance_payout
-                            self.user_repo.update(user)
+                        insurance_payouts[player.user_id] = insurance_payout
                         insurance_msg += f"🛡️ {player.nickname} 保险赢了 +{player.insurance_bet * 2:,} 金币\n"
                     else:
                         insurance_msg += f"🛡️ {player.nickname} 保险输了 -{player.insurance_bet:,} 金币\n"
@@ -1416,7 +1422,6 @@ class BlackjackService:
         dealer_value = dealer.hand_value()
         dealer_busted = dealer.is_busted()
         
-        total_banker_change = 0
         results = []
         
         for player in game.players:
@@ -1464,44 +1469,19 @@ class BlackjackService:
                     "is_split_hand": True
                 })
         
-        # 玩家庄家模式：按比例缩减
-        if not game.is_system_dealer:
-            banker = self.user_repo.get_by_id(game.banker_user_id)
-            if banker:
-                total_bets = sum(r["bet_amount"] for r in results)
-                total_payouts = sum(r["payout"] for r in results)
-                banker_pool = banker.coins + total_bets
-                
-                payout_ratio = 1.0
-                if total_payouts > banker_pool:
-                    payout_ratio = banker_pool / total_payouts if total_payouts > 0 else 0
-                    message += f"⚠️ 庄家资金不足，派彩按 {payout_ratio:.1%} 比例发放\n\n"
-                    for r in results:
-                        r["payout"] = int(r["payout"] * payout_ratio)
-                        r["profit"] = r["payout"] - r["bet_amount"]
-                
-                total_payouts = sum(r["payout"] for r in results)
-                total_banker_change = total_bets - total_payouts
-                banker.coins += total_banker_change
-                self.user_repo.update(banker)
-        
-        # 按玩家聚合结果（用于连胜统计）
-        player_total_profits = {}
+        try:
+            total_banker_change, payout_ratio, streak_messages = self._apply_round_payout(
+                game, results, insurance_payouts,
+            )
+        except sqlite3.Error:
+            logger.error(f"21点结算失败 ({game.game_id})", exc_info=True)
+            if self.accepting_actions:
+                self.timers.replace(("blackjack_action", session_id), 5, self._retry_settlement, session_id, game)
+            return {"success": False, "message": "❌ 本局结算失败，请稍后重试"}
+        if payout_ratio < 1:
+            message += f"⚠️ 庄家资金不足，派彩按 {payout_ratio:.1%} 比例发放\n\n"
+
         for r in results:
-            uid = r["user_id"]
-            if uid not in player_total_profits:
-                player_total_profits[uid] = {"profit": 0, "nickname": r["nickname"].replace("(分牌)", "")}
-            player_total_profits[uid]["profit"] += r["profit"]
-        
-        # 给玩家结算 + 连胜/连败 + 记录
-        streak_messages = []
-        for r in results:
-            if r["payout"] > 0:
-                user = self.user_repo.get_by_id(r["user_id"])
-                if user:
-                    user.coins += r["payout"]
-                    self.user_repo.update(user)
-            
             doubled_tag = " [加倍]" if r.get("is_doubled") else ""
             split_tag = " [分牌]" if r.get("is_split_hand") else ""
             profit_str = f"+{r['profit']:,}" if r['profit'] >= 0 else f"{r['profit']:,}"
@@ -1514,20 +1494,6 @@ class BlackjackService:
                 "21点", game.game_id, r["user_id"],
                 r["nickname"], r["bet_amount"], r["profit"], r["result_text"]
             )
-        
-        # 连胜/连败处理
-        for uid, info in player_total_profits.items():
-            won = info["profit"] > 0
-            if info["profit"] != 0:  # 平局不影响连胜
-                self._update_streak(uid, won)
-            
-            bonus, bonus_msg = self._get_streak_bonus(uid, info["profit"])
-            if bonus > 0:
-                user = self.user_repo.get_by_id(uid)
-                if user:
-                    user.coins += bonus
-                    self.user_repo.update(user)
-                streak_messages.append(bonus_msg)
         
         if streak_messages:
             message += "\n".join(streak_messages) + "\n"
@@ -1542,13 +1508,7 @@ class BlackjackService:
             else:
                 message += f"🏦 庄家 {game.banker_nickname} 持平 ⚖️"
         
-        game.state = BlackjackGameState.SETTLED
-        game.settled = True
-        
-        # 清理超时任务（不取消当前正在执行的任务，避免自我取消导致结算消息丢失）
-        task = self.action_tasks.pop(session_id, None)
-        if task and task is not asyncio.current_task():
-            task.cancel()
+        self.timers.cancel(("blackjack_action", session_id))
         
         return {
             "success": True,

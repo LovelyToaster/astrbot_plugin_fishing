@@ -1,7 +1,10 @@
 """
 借贷系统服务层
 """
+from ..utils import get_server_now, as_server_time
 
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import List, Tuple
 
@@ -10,6 +13,7 @@ from astrbot.api import logger
 from ..repositories.sqlite_loan_repo import SqliteLoanRepository
 from ..repositories.sqlite_user_repo import SqliteUserRepository
 from ..domain.loan_models import Loan
+from .account_lock import locked_accounts
 
 
 class LoanService:
@@ -29,21 +33,17 @@ class LoanService:
         self.system_loan_ratio = system_loan_ratio  # 系统借款比例（历史最高金币的10%）
         self.system_loan_days = system_loan_days  # 系统借款期限（天）
 
-    def _atomic_update_coins(self, cursor, user_id: str, amount: int) -> bool:
-        """在给定的 cursor（同一事务）内原子更新用户金币"""
-        cursor.execute(
-            "UPDATE users SET coins = MAX(0, coins + ?) WHERE user_id = ?",
-            (amount, user_id)
-        )
-        if cursor.rowcount == 0:
-            return False
-        # 同步更新 max_coins
-        if amount > 0:
-            cursor.execute(
-                "UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins",
-                (user_id,)
-            )
-        return True
+    def _move_principal(self, conn, lender_id, borrower_id, principal):
+        if not self.user_repo.apply_balance_delta(
+            conn, lender_id, coins_delta=-principal, required_coins=principal,
+        ):
+            raise sqlite3.IntegrityError("放贷人余额无法扣款")
+        if not self.user_repo.apply_balance_delta(conn, borrower_id, coins_delta=principal):
+            raise sqlite3.IntegrityError("借款人余额无法入账")
+
+    @staticmethod
+    def _local_time(value):
+        return as_server_time(value)
 
     def create_loan(
         self,
@@ -77,7 +77,7 @@ class LoanService:
             borrower_id=borrower_id,
             principal=principal,
             interest_rate=interest_rate,
-            borrowed_at=datetime.now(),
+            borrowed_at=get_server_now(),
             due_amount=due_amount,
             repaid_amount=0,
             status="pending" if lender_id != "SYSTEM" else "active"
@@ -98,46 +98,19 @@ class LoanService:
                     f"💡 请借款人输入「确认借款 #{loan_id}」以领取金币。"
                 ), loan
 
-            # 开启事务（系统借款立即生效）
-            with self.user_repo._get_connection() as conn:
-                # 再次检查放贷人余额（在同一个连接中）
-                cursor = conn.cursor()
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (lender_id,))
-                row = cursor.fetchone()
-                if not row:
+            with locked_accounts(lender_id, borrower_id), self.loan_repo.write_transaction() as conn:
+                if self.loan_repo.get_repayable_loans(borrower_id, lender_id="SYSTEM", conn=conn):
+                    return False, "❌ 你已有未还清的系统借款", None
+                lender = self.user_repo.get_by_id(lender_id, conn=conn)
+                if not lender:
                     return False, "❌ 放贷人账户不存在", None
-                if row[0] < principal:
-                    return False, f"❌ 你的金币不足，当前余额：{row[0]:,} 金币", None
-                
-                # 检查借款人
-                cursor.execute("SELECT 1 FROM users WHERE user_id = ?", (borrower_id,))
-                if not cursor.fetchone():
+                if lender.coins < principal:
+                    return False, f"❌ 你的金币不足，当前余额：{lender.coins:,} 金币", None
+                if not self.user_repo.get_by_id(borrower_id, conn=conn):
                     return False, "❌ 借款人账户不存在", None
-
-                # 执行扣款
-                cursor.execute("UPDATE users SET coins = MAX(0, coins - ?) WHERE user_id = ?", (principal, lender_id))
-                # 执行放款
-                cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (principal, borrower_id))
-                # 更新 max_coins
-                cursor.execute("UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins", (borrower_id,))
-
-                # 保存借条
-                now = datetime.now()
-                cursor.execute("""
-                    INSERT INTO loans (
-                        lender_id, borrower_id, principal, interest_rate,
-                        borrowed_at, due_amount, repaid_amount, status,
-                        due_date, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    loan.lender_id, loan.borrower_id, loan.principal, loan.interest_rate,
-                    loan.borrowed_at, loan.due_amount, loan.repaid_amount, loan.status,
-                    loan.due_date, now, now
-                ))
-                loan_id = cursor.lastrowid
+                self._move_principal(conn, lender_id, borrower_id, principal)
+                loan_id = self.loan_repo.create_loan(loan, conn=conn)
                 loan.loan_id = loan_id
-                
-                # Commit is handled by the 'with' block of the connection
 
             logger.info(f"创建借条成功: {lender_id} -> {borrower_id}, 本金: {principal}, 利率: {interest_rate}")
             return True, f"✅ 借款成功！\n💰 本金：{principal:,} 金币\n📈 利率：{interest_rate*100:.2f}%\n💵 应还：{due_amount:,} 金币\n🔖 借条编号：#{loan_id}", loan
@@ -147,350 +120,170 @@ class LoanService:
             return False, f"❌ 创建借条失败：{str(e)}", None
 
     def confirm_loan(self, loan_id: int, user_id: str) -> Tuple[bool, str]:
-        """
-        确认（接受）借款申请
-        
-        返回: (成功标志, 消息)
-        """
-        loan = self.loan_repo.get_loan_by_id(loan_id)
-        if not loan:
-            return False, "❌ 借条不存在"
-        
-        if loan.borrower_id != user_id:
-            return False, "❌ 你不是这笔借款的借款人"
-        
-        if loan.status != "pending":
-            return False, f"❌ 该借条状态为 {loan.status}，无法确认"
-        
-        # 检查是否过期（24小时内有效）
-        if datetime.now() > loan.created_at + timedelta(hours=24):
-            # 更新为失效状态
-            self.loan_repo.update_loan_repayment(loan_id, 0, "cancelled")
-            return False, "❌ 该借款申请已超过24小时，已自动失效"
-
         try:
-            with self.user_repo._get_connection() as conn:
-                cursor = conn.cursor()
-                
-                # 检查放贷人余额
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (loan.lender_id,))
-                row = cursor.fetchone()
-                if not row:
+            candidate = self.loan_repo.get_loan_by_id(loan_id)
+            if not candidate:
+                return False, "❌ 借条不存在"
+            if candidate.borrower_id != user_id:
+                return False, "❌ 你不是这笔借款的借款人"
+
+            with locked_accounts(candidate.lender_id, user_id), self.loan_repo.write_transaction() as conn:
+                loan = self.loan_repo.get_loan_by_id(loan_id, conn=conn)
+                if not loan or loan.borrower_id != user_id or loan.lender_id != candidate.lender_id:
+                    return False, "❌ 借条已变化，请重试"
+                if loan.status != "pending":
+                    return False, f"❌ 该借条状态为 {loan.status}，无法确认"
+                now = get_server_now()
+                if not loan.created_at:
+                    return False, "❌ 借条申请时间无效，无法确认"
+                if now > self._local_time(loan.created_at) + timedelta(hours=24):
+                    self.loan_repo.update_loan_repayment(loan_id, 0, "cancelled", conn=conn)
+                    return False, "❌ 该借款申请已超过24小时，已自动失效"
+
+                lender = self.user_repo.get_by_id(loan.lender_id, conn=conn)
+                if not lender:
                     return False, "❌ 放贷人账户不存在"
-                
-                if row[0] < loan.principal:
+                if lender.coins < loan.principal:
                     return False, "❌ 放贷人账户金币不足，该借条已失效"
+                if not self.user_repo.get_by_id(user_id, conn=conn):
+                    return False, "❌ 借款人账户不存在"
+                self._move_principal(conn, loan.lender_id, user_id, loan.principal)
+                if not self.loan_repo.activate_loan(conn, loan_id, now):
+                    raise sqlite3.IntegrityError("借条状态已变化")
+        except sqlite3.Error:
+            logger.error(f"确认借条失败 (#{loan_id})", exc_info=True)
+            return False, "❌ 确认失败，请稍后重试"
 
-                # 执行扣款
-                cursor.execute("UPDATE users SET coins = MAX(0, coins - ?) WHERE user_id = ?", (loan.principal, loan.lender_id))
-                # 执行放款
-                cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (loan.principal, loan.borrower_id))
-                # 更新 max_coins
-                cursor.execute("UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins", (loan.borrower_id,))
+        return True, f"✅ 借款确认成功！你已收到 {loan.principal:,} 金币。"
 
-                # 更新借条状态
-                cursor.execute("""
-                    UPDATE loans SET status = 'active', borrowed_at = ?, updated_at = ? WHERE loan_id = ?
-                """, (datetime.now(), datetime.now(), loan_id))
+    def _apply_repayments(self, conn, borrower_id, loans, budget, *, preserve_status=False, credit_system=False):
+        remaining = budget
+        payments = []
+        credits = defaultdict(int)
+        for loan in loans:
+            if remaining <= 0:
+                break
+            payment = min(remaining, loan.remaining_amount())
+            if payment <= 0:
+                continue
+            repaid = loan.repaid_amount + payment
+            paid = repaid >= loan.due_amount
+            status = "paid" if paid else loan.status if preserve_status else "active"
+            if not self.loan_repo.update_loan_repayment(loan.loan_id, repaid, status, conn=conn):
+                raise sqlite3.IntegrityError("借条还款记录无法更新")
+            if not loan.is_system_loan() or credit_system:
+                credits[loan.lender_id] += payment
+            payments.append((loan, payment, paid))
+            remaining -= payment
 
-            logger.info(f"确认借条成功: #{loan_id}, {loan.lender_id} -> {loan.borrower_id}")
-            return True, f"✅ 借款确认成功！你已收到 {loan.principal:,} 金币。"
-
-        except Exception as e:
-            logger.error(f"确认借条失败: {e}")
-            return False, f"❌ 确认失败：{str(e)}"
+        total = budget - remaining
+        if total and not self.user_repo.apply_balance_delta(
+            conn, borrower_id, coins_delta=-total, required_coins=total,
+        ):
+            raise sqlite3.IntegrityError("借款人余额无法扣款")
+        for lender, payment in credits.items():
+            if not self.user_repo.apply_balance_delta(conn, lender, coins_delta=payment):
+                raise sqlite3.IntegrityError(f"放贷人余额无法入账 ({lender})")
+        return total, payments
 
     def repay_all_loans(self, borrower_id: str) -> Tuple[bool, str]:
-        """
-        一键还清所有能还的借条
-        优先还系统借款，然后按利率从高到低排序，最后按时间
-        """
         try:
-            with self.user_repo._get_connection() as conn:
-                cursor = conn.cursor()
-                
-                # 检查余额
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (borrower_id,))
-                row = cursor.fetchone()
-                if not row or row[0] <= 0:
+            candidates = self.loan_repo.get_repayable_loans(borrower_id)
+            lenders = {loan.lender_id for loan in candidates if not loan.is_system_loan()}
+            with locked_accounts(borrower_id, *lenders), self.loan_repo.write_transaction() as conn:
+                borrower = self.user_repo.get_by_id(borrower_id, conn=conn)
+                if not borrower or borrower.coins <= 0:
                     return False, "❌ 你兜里一分钱都没有，还什么债呀"
-                
-                initial_balance = row[0]
-                remaining_balance = initial_balance
-
-                # 获取所有待还借条
-                cursor.execute("""
-                    SELECT * FROM loans 
-                    WHERE borrower_id = ? AND status IN ('active', 'overdue')
-                """, (borrower_id,))
-                
-                rows = cursor.fetchall()
-                if not rows:
+                loans = self.loan_repo.get_repayable_loans(borrower_id, conn=conn)
+                if not loans:
                     return True, "✅ 你目前没有欠债，无债一身轻！"
-
-                all_loans = [self.loan_repo._row_to_loan(r) for r in rows]
-                
-                # 排序逻辑：
-                # 1. 系统借款优先 (is_system_loan=True)
-                # 2. 利率从高到低 (interest_rate descending)
-                # 3. 借款时间从早到晚 (borrowed_at ascending)
-                all_loans.sort(key=lambda x: (
-                    0 if x.is_system_loan() else 1,
-                    -x.interest_rate,
-                    x.borrowed_at
+                if any(not loan.is_system_loan() and loan.lender_id not in lenders for loan in loans):
+                    return False, "❌ 欠款列表已变化，请重试"
+                loans.sort(key=lambda loan: (
+                    not loan.is_system_loan(), -loan.interest_rate,
+                    self._local_time(loan.borrowed_at) if loan.borrowed_at else datetime.min, loan.loan_id,
                 ))
+                total, payments = self._apply_repayments(
+                    conn, borrower_id, loans, borrower.coins, preserve_status=True,
+                )
+        except sqlite3.Error:
+            logger.error(f"一键还债失败 ({borrower_id})", exc_info=True)
+            return False, "❌ 一键还债失败，请稍后重试"
 
-                total_repaid = 0
-                repaid_details = []
+        details = []
+        for loan, payment, _ in payments:
+            lender = "系统" if loan.is_system_loan() else f"玩家({loan.lender_id})"
+            details.append(f"#{loan.loan_id}({lender}): {payment:,}")
+        return True, (
+            f"🏦 **一键还债结算**\n💰 总计偿还：{total:,} 金币\n"
+            f"👛 剩余余额：{borrower.coins - total:,} 金币\n\n📝 详情：\n" + "\n".join(details)
+        )
 
-                for loan in all_loans:
-                    if remaining_balance <= 0:
-                        break
-                    
-                    debt = loan.remaining_amount()
-                    repay_amount = min(remaining_balance, debt)
-                    
-                    if repay_amount <= 0:
-                        continue
-                        
-                    new_repaid = loan.repaid_amount + repay_amount
-                    new_status = "paid" if new_repaid >= loan.due_amount else loan.status
-                    
-                    # 更新借条
-                    cursor.execute("""
-                        UPDATE loans SET repaid_amount = ?, status = ?, updated_at = ? WHERE loan_id = ?
-                    """, (new_repaid, new_status, datetime.now(), loan.loan_id))
-                    
-                    # 如果不是系统借款，钱给放贷人
-                    if not loan.is_system_loan():
-                        cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (repay_amount, loan.lender_id))
-                        cursor.execute("UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins", (loan.lender_id,))
-                    
-                    total_repaid += repay_amount
-                    remaining_balance -= repay_amount
-                    
-                    lender_name = "系统" if loan.is_system_loan() else f"玩家({loan.lender_id})"
-                    repaid_details.append(f"#{loan.loan_id}({lender_name}): {repay_amount:,}")
-
-                # 原子扣减借款人金币（而非覆盖余额，防止并发覆盖）
-                cursor.execute("UPDATE users SET coins = MAX(0, coins - ?) WHERE user_id = ?", (total_repaid, borrower_id))
-
-            msg = f"🏦 **一键还债结算**\n"
-            msg += f"💰 总计偿还：{total_repaid:,} 金币\n"
-            msg += f"👛 剩余余额：{remaining_balance:,} 金币\n\n"
-            msg += "📝 详情：\n" + "\n".join(repaid_details)
-            
-            return True, msg
-
-        except Exception as e:
-            logger.error(f"一键还债失败: {e}")
-            return False, f"❌ 一键还债失败：{str(e)}"
-
-    def repay_loan(
-        self,
-        borrower_id: str,
-        lender_id: str,
-        amount: int
-    ) -> Tuple[bool, str]:
-        """
-        借款人还款（支持还系统借款和玩家借款）
-        
-        返回: (成功标志, 消息)
-        """
-        # 参数验证
+    def repay_loan(self, borrower_id: str, lender_id: str, amount: int) -> Tuple[bool, str]:
         if amount <= 0:
             return False, "❌ 还款金额必须大于0"
 
+        lender_name = "系统" if lender_id == "SYSTEM" else "对方"
         try:
-            with self.user_repo._get_connection() as conn:
-                cursor = conn.cursor()
-                # 检查借款人余额
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (borrower_id,))
-                row = cursor.fetchone()
-                if not row:
+            with locked_accounts(borrower_id, lender_id), self.loan_repo.write_transaction() as conn:
+                borrower = self.user_repo.get_by_id(borrower_id, conn=conn)
+                if not borrower:
                     return False, "❌ 借款人账户不存在"
-                if row[0] < amount:
-                    return False, f"❌ 你的金币不足，当前余额：{row[0]:,} 金币"
-
-                # 获取借条
-                if lender_id == "SYSTEM":
-                    cursor.execute("""
-                        SELECT * FROM loans WHERE borrower_id = ? AND lender_id = 'SYSTEM' AND status IN ('active', 'overdue')
-                        ORDER BY borrowed_at ASC
-                    """, (borrower_id,))
-                else:
-                    cursor.execute("""
-                        SELECT * FROM loans WHERE borrower_id = ? AND lender_id = ? AND status IN ('active', 'overdue')
-                        ORDER BY borrowed_at ASC
-                    """, (borrower_id, lender_id))
-                
-                rows = cursor.fetchall()
-                if not rows:
-                    lender_name = "系统" if lender_id == "SYSTEM" else "对方"
+                if borrower.coins < amount:
+                    return False, f"❌ 你的金币不足，当前余额：{borrower.coins:,} 金币"
+                loans = self.loan_repo.get_repayable_loans(borrower_id, lender_id=lender_id, conn=conn)
+                if not loans:
                     return False, f"❌ 你没有欠{lender_name}的借条"
+                total, payments = self._apply_repayments(conn, borrower_id, loans, amount)
+                remaining = sum(loan.remaining_amount() for loan in loans) - total
+        except sqlite3.Error:
+            logger.error(f"还款失败 ({borrower_id} → {lender_id})", exc_info=True)
+            return False, "❌ 还款失败，请稍后重试"
 
-                active_loans = [self.loan_repo._row_to_loan(r) for r in rows]
-                
-                total_repaid = 0
-                paid_off_loans = []
-                remaining_amount = amount
+        message = f"✅ 还款成功！\n💰 已还：{total:,} 金币"
+        paid_ids = [f"#{loan.loan_id}" for loan, _, paid in payments if paid]
+        if paid_ids:
+            message += f"\n🎉 已还清借条：{', '.join(paid_ids)}"
+        if remaining > 0:
+            message += f"\n📋 剩余欠款：{remaining:,} 金币"
+        else:
+            message += f"\n🎊 已还清所有欠{lender_name}的借条！"
+        return True, message
 
-                for loan in active_loans:
-                    if remaining_amount <= 0:
-                        break
-                    
-                    # 计算这笔借条还需要还多少
-                    remaining_debt = loan.remaining_amount()
-                    repay_this_loan = min(remaining_amount, remaining_debt)
-                    
-                    new_repaid_amount = loan.repaid_amount + repay_this_loan
-                    new_status = "paid" if new_repaid_amount >= loan.due_amount else "active"
-                    
-                    # 更新借条
-                    cursor.execute("""
-                        UPDATE loans SET repaid_amount = ?, status = ?, updated_at = ? WHERE loan_id = ?
-                    """, (new_repaid_amount, new_status, datetime.now(), loan.loan_id))
-                    
-                    total_repaid += repay_this_loan
-                    remaining_amount -= repay_this_loan
-                    
-                    if new_status == "paid":
-                        paid_off_loans.append(loan.loan_id)
-
-                # 扣除借款人金币
-                cursor.execute("UPDATE users SET coins = MAX(0, coins - ?) WHERE user_id = ?", (total_repaid, borrower_id))
-                
-                # 增加放贷人金币
-                if lender_id != "SYSTEM":
-                    cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (total_repaid, lender_id))
-                    # 更新放贷人的历史最高金币
-                    cursor.execute("UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins", (lender_id,))
-
-            logger.info(f"还款成功: {borrower_id} -> {lender_id}, 金额: {total_repaid}")
-            lender_name = "系统" if lender_id == "SYSTEM" else "对方"
-            msg = f"✅ 还款成功！\n💰 已还：{total_repaid:,} 金币"
-            if paid_off_loans:
-                msg += f"\n🎉 已还清借条：{', '.join([f'#{lid}' for lid in paid_off_loans])}"
-            
-            # 这里可以用普通的 repo 方法，因为上面的事务已经 commit 了
-            if lender_id == "SYSTEM":
-                remaining_loan = self.loan_repo.get_active_system_loan(borrower_id)
-                remaining_loans = [remaining_loan] if remaining_loan else []
-            else:
-                remaining_loans = self.loan_repo.get_active_loans_between_users(lender_id, borrower_id)
-            
-            if remaining_loans:
-                total_remaining = sum(l.remaining_amount() for l in remaining_loans)
-                msg += f"\n📋 剩余欠款：{total_remaining:,} 金币"
-            else:
-                msg += f"\n🎊 已还清所有欠{lender_name}的借条！"
-            
-            return True, msg
-
-        except Exception as e:
-            logger.error(f"还款失败: {e}")
-            return False, f"❌ 还款失败：{str(e)}"
-
-    def force_collect(
-        self,
-        lender_id: str,
-        borrower_id: str,
-        amount: int = None
-    ) -> Tuple[bool, str]:
-        """
-        放贷人强制收款（事务保护）
-        
-        amount为None时收取全部欠款
-        返回: (成功标志, 消息)
-        """
+    def force_collect(self, lender_id: str, borrower_id: str, amount: int = None) -> Tuple[bool, str]:
+        if amount is not None and amount <= 0:
+            return False, "❌ 收款金额必须大于0"
         try:
-            with self.user_repo._get_connection() as conn:
-                cursor = conn.cursor()
-
-                # 获取借条
-                cursor.execute("""
-                    SELECT * FROM loans
-                    WHERE lender_id = ? AND borrower_id = ? AND status = 'active'
-                    ORDER BY borrowed_at ASC
-                """, (lender_id, borrower_id))
-                rows = cursor.fetchall()
-                if not rows:
+            with locked_accounts(lender_id, borrower_id), self.loan_repo.write_transaction() as conn:
+                loans = self.loan_repo.get_repayable_loans(
+                    borrower_id, lender_id=lender_id, include_overdue=False, conn=conn,
+                )
+                if not loans:
                     return False, "❌ 对方没有欠你的借条"
-
-                active_loans = [self.loan_repo._row_to_loan(r) for r in rows]
-
-                # 计算总欠款
-                total_debt = sum(loan.remaining_amount() for loan in active_loans)
-
-                # 确定收款金额
-                if amount is None:
-                    collect_amount = total_debt
-                else:
-                    if amount <= 0:
-                        return False, "❌ 收款金额必须大于0"
-                    collect_amount = min(amount, total_debt)
-
-                # 检查借款人余额
-                cursor.execute("SELECT coins FROM users WHERE user_id = ?", (borrower_id,))
-                row = cursor.fetchone()
-                if not row:
+                debt = sum(loan.remaining_amount() for loan in loans)
+                requested = debt if amount is None else min(amount, debt)
+                borrower = self.user_repo.get_by_id(borrower_id, conn=conn)
+                if not borrower:
                     return False, "❌ 借款人账户不存在"
-                borrower_coins = row[0]
-
-                # 实际能收到的金额
-                actual_collect = min(collect_amount, borrower_coins)
-                if actual_collect <= 0:
+                available = min(requested, borrower.coins)
+                if available <= 0:
                     return False, "❌ 对方金币余额为0，无法收款"
+                total, payments = self._apply_repayments(
+                    conn, borrower_id, loans, available, credit_system=True,
+                )
+        except sqlite3.Error:
+            logger.error(f"强制收款失败 ({lender_id} ← {borrower_id})", exc_info=True)
+            return False, "❌ 强制收款失败，请稍后重试"
 
-                total_collected = 0
-                paid_off_loans = []
-                remaining_amount = actual_collect
-
-                for loan in active_loans:
-                    if remaining_amount <= 0:
-                        break
-
-                    remaining_debt = loan.remaining_amount()
-                    collect_this_loan = min(remaining_amount, remaining_debt)
-
-                    new_repaid_amount = loan.repaid_amount + collect_this_loan
-                    new_status = "paid" if new_repaid_amount >= loan.due_amount else "active"
-
-                    cursor.execute("""
-                        UPDATE loans SET repaid_amount = ?, status = ?, updated_at = ? WHERE loan_id = ?
-                    """, (new_repaid_amount, new_status, datetime.now(), loan.loan_id))
-
-                    total_collected += collect_this_loan
-                    remaining_amount -= collect_this_loan
-
-                    if new_status == "paid":
-                        paid_off_loans.append(loan.loan_id)
-
-                # 原子扣减/增加金币
-                cursor.execute("UPDATE users SET coins = MAX(0, coins - ?) WHERE user_id = ?", (total_collected, borrower_id))
-                cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id = ?", (total_collected, lender_id))
-                cursor.execute("UPDATE users SET max_coins = coins WHERE user_id = ? AND coins > max_coins", (lender_id,))
-
-            logger.info(f"强制收款成功: {lender_id} <- {borrower_id}, 金额: {total_collected}")
-
-            msg = f"✅ 强制收款成功！\n💰 已收：{total_collected:,} 金币"
-            if paid_off_loans:
-                msg += f"\n🎉 已还清借条：{', '.join([f'#{lid}' for lid in paid_off_loans])}"
-
-            # 事务已提交，可安全查询剩余欠款
-            remaining_loans = self.loan_repo.get_active_loans_between_users(lender_id, borrower_id)
-            if remaining_loans:
-                total_remaining = sum(loan.remaining_amount() for loan in remaining_loans)
-                msg += f"\n📋 剩余欠款：{total_remaining:,} 金币"
-
-            if actual_collect < collect_amount:
-                msg += f"\n⚠️ 对方余额不足，仅收到 {actual_collect:,} / {collect_amount:,} 金币"
-
-            return True, msg
-
-        except Exception as e:
-            logger.error(f"强制收款失败: {e}")
-            return False, f"❌ 强制收款失败：{str(e)}"
+        message = f"✅ 强制收款成功！\n💰 已收：{total:,} 金币"
+        paid_ids = [f"#{loan.loan_id}" for loan, _, paid in payments if paid]
+        if paid_ids:
+            message += f"\n🎉 已还清借条：{', '.join(paid_ids)}"
+        if debt > total:
+            message += f"\n📋 剩余欠款：{debt - total:,} 金币"
+        if total < requested:
+            message += f"\n⚠️ 对方余额不足，仅收到 {total:,} / {requested:,} 金币"
+        return True, message
 
     def _get_active_and_overdue_loans(self, user_id: str, role: str) -> List[Loan]:
         """获取用户的活跃+逾期借条（统一查询避免遗漏）"""
@@ -568,7 +361,7 @@ class LoanService:
                 if loan.status == "overdue":
                     status_icon = "🔴逾期"
                 elif loan.due_date:
-                    days_left = (loan.due_date - datetime.now()).days
+                    days_left = (loan.due_date - get_server_now()).days
                     if days_left <= 1:
                         status_icon = "⏰紧急"
                     elif days_left <= 3:
@@ -588,8 +381,8 @@ class LoanService:
             
             # 系统借款显示期限
             if loan.is_system_loan() and loan.due_date:
-                days_left = (loan.due_date - datetime.now()).days
-                hours_left = int((loan.due_date - datetime.now()).total_seconds() / 3600)
+                days_left = (loan.due_date - get_server_now()).days
+                hours_left = int((loan.due_date - get_server_now()).total_seconds() / 3600)
                 
                 if days_left > 0:
                     msg += f"   ⏰ 剩余：{days_left}天\n"
@@ -612,76 +405,59 @@ class LoanService:
         amount为None时自动借最大额度
         返回: (成功标志, 消息, 借条对象)
         """
-        # 检查借款人账户
-        borrower = self.user_repo.get_by_id(borrower_id)
-        if not borrower:
-            return False, "❌ 账户不存在", None
-
-        # 检查是否已有未还清的系统借款
-        existing_loan = self.loan_repo.get_active_system_loan(borrower_id)
-        if existing_loan:
-            remaining = existing_loan.remaining_amount()
-            return False, f"❌ 你已有未还清的系统借款\n💰 剩余欠款：{remaining:,} 金币\n💡 请先还清后再借款", None
-
-        # 检查是否有逾期借款
-        if self.loan_repo.has_overdue_system_loan(borrower_id):
-            return False, "❌ 你有逾期未还的系统借款，暂时无法借款\n💡 请先还清逾期欠款", None
-
-        # 计算可借额度（历史最高金币的10%）
-        max_coins = getattr(borrower, 'max_coins', borrower.coins)
-        max_borrow_amount = int(max_coins * self.system_loan_ratio)
-
-        if max_borrow_amount <= 0:
-            return False, "❌ 你的借款额度不足\n💡 额度 = 历史最高金币 × 10%\n💡 多赚点金币再来吧~", None
-
-        # 确定借款金额
-        if amount is None:
-            amount = max_borrow_amount
-        else:
-            if amount <= 0:
-                return False, "❌ 借款金额必须大于0", None
-            if amount > max_borrow_amount:
-                return False, f"❌ 借款金额超出额度\n💰 你的最大额度：{max_borrow_amount:,} 金币\n💡 额度 = 历史最高金币({max_coins:,}) × 10%", None
-
-        # 计算应还金额和还款期限
-        due_amount = int(amount * (1 + self.default_interest_rate))
-        due_date = datetime.now() + timedelta(days=self.system_loan_days)
-
-        # 创建系统借条
-        loan = Loan(
-            lender_id="SYSTEM",
-            borrower_id=borrower_id,
-            principal=amount,
-            interest_rate=self.default_interest_rate,
-            borrowed_at=datetime.now(),
-            due_amount=due_amount,
-            repaid_amount=0,
-            status="active",
-            due_date=due_date
-        )
-
         try:
-            # 事务保护：发钱 + 记账必须同时成功
-            with self.user_repo._get_connection() as conn:
-                cursor = conn.cursor()
+            with locked_accounts(borrower_id), self.loan_repo.write_transaction() as conn:
+                # 检查借款人账户
+                borrower = self.user_repo.get_by_id(borrower_id, conn=conn)
+                if not borrower:
+                    return False, "❌ 账户不存在", None
 
-                # 原子增加借款人金币
-                self._atomic_update_coins(cursor, borrower_id, amount)
+                # 检查是否已有未还清的系统借款
+                existing_loan = self.loan_repo.get_active_system_loan(borrower_id, conn=conn)
+                if existing_loan:
+                    remaining = existing_loan.remaining_amount()
+                    return False, f"❌ 你已有未还清的系统借款\n💰 剩余欠款：{remaining:,} 金币\n💡 请先还清后再借款", None
 
-                # 保存借条
-                now = datetime.now()
-                cursor.execute("""
-                    INSERT INTO loans (
-                        lender_id, borrower_id, principal, interest_rate,
-                        borrowed_at, due_amount, repaid_amount, status,
-                        due_date, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    loan.lender_id, loan.borrower_id, loan.principal, loan.interest_rate,
-                    loan.borrowed_at, loan.due_amount, loan.repaid_amount, loan.status,
-                    loan.due_date, now, now
-                ))
-                loan_id = cursor.lastrowid
+                # 检查是否有逾期借款
+                if self.loan_repo.has_overdue_system_loan(borrower_id, conn=conn):
+                    return False, "❌ 你有逾期未还的系统借款，暂时无法借款\n💡 请先还清逾期欠款", None
+
+                # 计算可借额度（历史最高金币的10%）
+                max_coins = getattr(borrower, 'max_coins', borrower.coins)
+                max_borrow_amount = int(max_coins * self.system_loan_ratio)
+
+                if max_borrow_amount <= 0:
+                    return False, "❌ 你的借款额度不足\n💡 额度 = 历史最高金币 × 10%\n💡 多赚点金币再来吧~", None
+
+                # 确定借款金额
+                if amount is None:
+                    amount = max_borrow_amount
+                else:
+                    if amount <= 0:
+                        return False, "❌ 借款金额必须大于0", None
+                    if amount > max_borrow_amount:
+                        return False, f"❌ 借款金额超出额度\n💰 你的最大额度：{max_borrow_amount:,} 金币\n💡 额度 = 历史最高金币({max_coins:,}) × 10%", None
+
+                # 计算应还金额和还款期限
+                due_amount = int(amount * (1 + self.default_interest_rate))
+                due_date = get_server_now() + timedelta(days=self.system_loan_days)
+
+                # 创建系统借条
+                loan = Loan(
+                    lender_id="SYSTEM",
+                    borrower_id=borrower_id,
+                    principal=amount,
+                    interest_rate=self.default_interest_rate,
+                    borrowed_at=get_server_now(),
+                    due_amount=due_amount,
+                    repaid_amount=0,
+                    status="active",
+                    due_date=due_date
+                )
+
+                if not self.user_repo.apply_balance_delta(conn, borrower_id, coins_delta=amount):
+                    raise sqlite3.IntegrityError("系统借款无法入账")
+                loan_id = self.loan_repo.create_loan(loan, conn=conn)
                 loan.loan_id = loan_id
 
             logger.info(f"系统借款成功: {borrower_id}, 金额: {amount}, 期限: {self.system_loan_days}天")

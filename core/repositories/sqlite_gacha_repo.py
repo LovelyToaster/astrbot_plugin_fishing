@@ -1,8 +1,11 @@
+from ..database.connections import open_database_connection
+from contextlib import nullcontext
 import sqlite3
 import threading
 from typing import Optional, List, Dict, Any
 
 # 导入抽象基类和领域模型
+from ..database.connection_manager import write_connection
 from .abstract_repository import AbstractGachaRepository
 from ..domain.models import GachaPool, GachaPoolItem, UserGachaPity, UserGachaUp
 
@@ -14,13 +17,9 @@ class SqliteGachaRepository(AbstractGachaRepository):
         self._local = threading.local()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """获取一个线程安全的数据库连接。"""
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            # 开启外键约束，确保奖池删除时，其下的物品也被删除
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path)
             self._local.connection = conn
         return conn
 
@@ -338,8 +337,8 @@ class SqliteGachaRepository(AbstractGachaRepository):
             conn.commit()
 
     # --- Pity System Methods ---
-    def get_user_pity(self, user_id: str, pool_id: int) -> Optional[UserGachaPity]:
-        with self._get_connection() as conn:
+    def get_user_pity(self, user_id: str, pool_id: int, *, conn=None) -> Optional[UserGachaPity]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT * FROM user_gacha_pity WHERE user_id = ? AND gacha_pool_id = ?",
@@ -350,14 +349,13 @@ class SqliteGachaRepository(AbstractGachaRepository):
                 return None
             return UserGachaPity(user_id=row["user_id"], gacha_pool_id=row["gacha_pool_id"], current_pity=row["current_pity"])
 
-    def set_user_pity(self, user_id: str, pool_id: int, current_pity: int) -> None:
-        with self._get_connection() as conn:
+    def set_user_pity(self, user_id: str, pool_id: int, current_pity: int, *, conn=None) -> None:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT OR REPLACE INTO user_gacha_pity (user_id, gacha_pool_id, current_pity) VALUES (?, ?, ?)",
                 (user_id, pool_id, current_pity)
             )
-            conn.commit()
 
     # --- Personal UP Methods ---
     def get_user_up(self, user_id: str, pool_id: int) -> Optional[UserGachaUp]:

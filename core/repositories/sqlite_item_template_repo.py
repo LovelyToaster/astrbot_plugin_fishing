@@ -1,3 +1,4 @@
+from ..database.connections import open_database_connection
 import sqlite3
 import threading
 from typing import Optional, List, Dict, Any
@@ -30,14 +31,9 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
         self._cache_lock = threading.Lock()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """获取一个线程安全的数据库连接。"""
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA cache_size = -64000;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, foreign_keys=False, cache_size=-64000)
             self._local.connection = conn
         return conn
 

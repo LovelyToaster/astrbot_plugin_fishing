@@ -8,6 +8,10 @@ from types import SimpleNamespace
 import unittest
 
 
+async def run_sync(callback, *args):
+    return await asyncio.to_thread(callback, *args)
+
+
 class Chain:
     def __init__(self):
         self.chain = []
@@ -58,7 +62,7 @@ class AchievementNoticeTests(unittest.IsolatedAsyncioTestCase):
 
         repo = FakeRepo()
         owner = SimpleNamespace(achievement_repo=repo, context=SimpleNamespace(send_message=send),
-                                _achievement_notice_locks={}, tmp_dir='tmp',
+                                _achievement_notice_locks={}, _scheduler=SimpleNamespace(run_sync=run_sync), tmp_dir='tmp',
                                 achievement_service=SimpleNamespace(achievements=[]))
         await load_send_method()(owner, 'player')
         self.assertEqual(sent[0][1][0], ('at', 'player'))
@@ -71,7 +75,7 @@ class AchievementNoticeTests(unittest.IsolatedAsyncioTestCase):
 
         repo = FakeRepo()
         owner = SimpleNamespace(achievement_repo=repo, context=SimpleNamespace(send_message=send),
-                                _achievement_notice_locks={}, tmp_dir='tmp',
+                                _achievement_notice_locks={}, _scheduler=SimpleNamespace(run_sync=run_sync), tmp_dir='tmp',
                                 achievement_service=SimpleNamespace(achievements=[]))
         await load_send_method()(owner, 'player')
         self.assertFalse(repo.sent)
@@ -89,7 +93,7 @@ class AchievementNoticeTests(unittest.IsolatedAsyncioTestCase):
 
         repo = FakeRepo()
         owner = SimpleNamespace(achievement_repo=repo, context=SimpleNamespace(send_message=send),
-                                _achievement_notice_locks={}, tmp_dir='tmp',
+                                _achievement_notice_locks={}, _scheduler=SimpleNamespace(run_sync=run_sync), tmp_dir='tmp',
                                 achievement_service=SimpleNamespace(achievements=[]))
         await load_send_method(fail)(owner, 'player')
         self.assertEqual(sent[0][0], ('at', 'player'))
@@ -106,7 +110,7 @@ class AchievementNoticeTests(unittest.IsolatedAsyncioTestCase):
 
         repo = FakeRepo()
         owner = SimpleNamespace(achievement_repo=repo, context=SimpleNamespace(send_message=send),
-                                _achievement_notice_locks={}, tmp_dir='tmp',
+                                _achievement_notice_locks={}, _scheduler=SimpleNamespace(run_sync=run_sync), tmp_dir='tmp',
                                 achievement_service=SimpleNamespace(achievements=[]))
         method = load_send_method()
         await asyncio.gather(method(owner, 'player'), method(owner, 'player'))

@@ -10,7 +10,8 @@ class RefineDestructionShieldEffect(AbstractItemEffect):
     effect_type = "REFINE_DESTRUCTION_SHIELD"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         """为用户添加或叠加精炼护符次数。
 
@@ -25,7 +26,8 @@ class RefineDestructionShieldEffect(AbstractItemEffect):
         buff_type = "REFINE_DESTRUCTION_SHIELD"
 
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, buff_type
+            user.user_id, buff_type,
+            conn=conn,
         )
 
         if existing_buff:
@@ -43,7 +45,7 @@ class RefineDestructionShieldEffect(AbstractItemEffect):
             }
             existing_buff.payload = json.dumps(existing_payload)
             # 护符默认无限期；如需当日有效，可在此设置 expires_at
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
 
             return {
                 "success": True,
@@ -60,7 +62,7 @@ class RefineDestructionShieldEffect(AbstractItemEffect):
                 started_at=get_now(),
                 expires_at=None,
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
             return {
                 "success": True,
                 "message": f"🛡 获得精炼护符！可抵消毁坏次数：{total_charges_to_add}",

@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
+from ..utils import get_server_now, as_server_time
 
 
 @dataclass
@@ -43,7 +44,7 @@ class Loan:
             return False
         if self.status == "paid":
             return False
-        return datetime.now() > self.due_date
+        return get_server_now() > as_server_time(self.due_date, naive=True)
     
     def is_system_loan(self) -> bool:
         """是否为系统借款"""

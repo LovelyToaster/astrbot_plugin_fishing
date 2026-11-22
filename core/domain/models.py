@@ -831,15 +831,14 @@ class FestivalEvent:
         """判断活动在指定时间是否处于开启状态"""
         if not self.is_enabled:
             return False
-        if now is None:
-            now = datetime.now()
-        check_now = now.replace(tzinfo=None) if now.tzinfo else now
+        from ..utils import get_now, as_game_time
+        check_now = as_game_time(now if now is not None else get_now(), naive=True)
         if self.start_time:
-            st = self.start_time.replace(tzinfo=None) if self.start_time.tzinfo else self.start_time
+            st = as_game_time(self.start_time, naive=True)
             if check_now < st:
                 return False
         if self.end_time:
-            et = self.end_time.replace(tzinfo=None) if self.end_time.tzinfo else self.end_time
+            et = as_game_time(self.end_time, naive=True)
             if check_now > et:
                 return False
         return True

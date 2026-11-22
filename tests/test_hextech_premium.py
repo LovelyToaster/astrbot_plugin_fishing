@@ -170,7 +170,7 @@ class HextechPremiumTests(unittest.TestCase):
         user.premium_currency = 0
 
         # 配置一把提供品质加成的鱼竿使 quality_modifier > 1.0
-        service.inventory_repo.get_user_equipped_rod = lambda uid: SimpleNamespace(rod_id=1, refine_level=0, current_durability=100)
+        service.inventory_repo.get_user_equipped_rod = lambda uid, **kwargs: SimpleNamespace(rod_id=1, refine_level=0, current_durability=100)
         service.item_template_repo.get_rod_by_id = lambda rid: SimpleNamespace(
             bonus_fish_quality_modifier=2.0, bonus_fish_quantity_modifier=1.0, bonus_rare_fish_chance=0.0, rarity=1
         )
@@ -294,19 +294,19 @@ class HextechPremiumTests(unittest.TestCase):
         self.assertAlmostEqual(service._calculate_effective_premium_chance(0.032, 180.0), 0.048)
 
         # 2. 默认未配置且装备“海洋之心”：冷却减半为 90.0
-        inventory.get_user_equipped_accessory = lambda uid: SimpleNamespace(accessory_id=101, refine_level=0)
+        inventory.get_user_equipped_accessory = lambda uid, **kwargs: SimpleNamespace(accessory_id=101, refine_level=0)
         service.item_template_repo.get_accessory_by_id = lambda aid: FakeAccessory(101, "海洋之心")
         self.assertAlmostEqual(service._get_effective_fishing_cooldown("u1"), 90.0)
         self.assertAlmostEqual(service._calculate_effective_premium_chance(0.032, 90.0), 0.024)
 
         # 3. 配置为 120s：base_cd 为 120.0
         service.config = {"fishing": {"cooldown_seconds": 120}}
-        inventory.get_user_equipped_accessory = lambda uid: None
+        inventory.get_user_equipped_accessory = lambda uid, **kwargs: None
         self.assertAlmostEqual(service._get_effective_fishing_cooldown("u1"), 120.0)
         self.assertAlmostEqual(service._calculate_effective_premium_chance(0.032, 120.0), 0.032)
 
         # 4. 配置为 120s 且装备“海洋之心”：冷却减半为 60.0
-        inventory.get_user_equipped_accessory = lambda uid: SimpleNamespace(accessory_id=101, refine_level=0)
+        inventory.get_user_equipped_accessory = lambda uid, **kwargs: SimpleNamespace(accessory_id=101, refine_level=0)
         self.assertAlmostEqual(service._get_effective_fishing_cooldown("u1"), 60.0)
         self.assertAlmostEqual(service._calculate_effective_premium_chance(0.032, 60.0), 0.016)
 
@@ -349,7 +349,7 @@ class HextechPremiumTests(unittest.TestCase):
         user.premium_currency = 0
 
         # mock 鱼竿提供 3 条鱼的数量加成
-        service.inventory_repo.get_user_equipped_rod = lambda uid: SimpleNamespace(rod_id=1, refine_level=0, current_durability=100)
+        service.inventory_repo.get_user_equipped_rod = lambda uid, **kwargs: SimpleNamespace(rod_id=1, refine_level=0, current_durability=100)
         service.item_template_repo.get_rod_by_id = lambda rid: SimpleNamespace(
             bonus_fish_quality_modifier=1.0, bonus_fish_quantity_modifier=3.0, bonus_rare_fish_chance=0.0, rarity=1
         )
@@ -584,96 +584,87 @@ class HextechPremiumTests(unittest.TestCase):
         service.user_repo.get_all_user_ids = MagicMock(return_value=["u1"])
         service._reset_rare_fish_pool_quota = MagicMock(return_value=False)
         service.config = {"fishing": {"cooldown_seconds": 180, "cost": 100}}
-        service.auto_fishing_running = True
 
         notifications = []
         notifier_mock = MagicMock(side_effect=lambda uid, text: notifications.append((uid, text)))
         service.register_notifier(notifier_mock)
         return service, user, notifications, notifier_mock
 
-    def test_auto_fishing_loop_catch_success_notifies_premium(self):
-        """真实 _auto_fishing_loop：捕获4星稀有鱼中奖后通知并入账，断言真实 go_fish 调用一次"""
+    def test_auto_fishing_round_catch_success_notifies_premium(self):
+        """真实 _auto_fishing_round：捕获4星稀有鱼中奖后通知并入账，断言真实 go_fish 调用一次"""
         card = self._make_card("C34", tier="common", chance=1.0)
         service, user, notifications, notifier_mock = self._setup_auto_fishing_service(card)
 
-        def stop_loop(_duration):
-            service.auto_fishing_running = False
-
-        with patch("core.services.fishing_service.time.sleep", side_effect=stop_loop), \
-             patch("random.random", side_effect=[0.1, 0.99, 0.01]), \
+        with patch("random.random", side_effect=[0.1, 0.99, 0.01]), \
              patch("random.choices", return_value=[3]), \
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
-            service._auto_fishing_loop()
+            service.run_auto_fishing_round(lambda: False)
 
         spy.assert_called_once_with("u1")
         self.assertEqual(user.premium_currency, 1)
         notifier_mock.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(notifications, [("u1", "💎 海克斯惊喜：获得1点高级货币！")])
 
-    def test_auto_fishing_loop_paid_empty_hook_notifies_premium(self):
-        """真实 _auto_fishing_loop：S17 付费空竿中奖后通知并入账，断言真实 go_fish 调用一次"""
+    def test_auto_fishing_round_paid_empty_hook_notifies_premium(self):
+        """真实 _auto_fishing_round：S17 付费空竿中奖后通知并入账，断言真实 go_fish 调用一次"""
         card = self._make_card("S17", tier="silver", chance=1.0)
         service, user, notifications, notifier_mock = self._setup_auto_fishing_service(card, coins=1000)
 
-        def stop_loop(_duration):
-            service.auto_fishing_running = False
-
-        with patch("core.services.fishing_service.time.sleep", side_effect=stop_loop), \
-             patch("random.random", side_effect=[0.99, 0.01]), \
+        with patch("random.random", side_effect=[0.99, 0.01]), \
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
-            service._auto_fishing_loop()
+            service.run_auto_fishing_round(lambda: False)
 
         spy.assert_called_once_with("u1")
         self.assertEqual(user.premium_currency, 1)
         notifier_mock.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(notifications, [("u1", "💎 海克斯惊喜：获得1点高级货币！")])
 
-    def test_auto_fishing_loop_no_win_does_not_notify(self):
-        """真实 _auto_fishing_loop：未触发高级货币时不调用通知，断言真实 go_fish 调用一次"""
+    def test_auto_fishing_round_no_win_does_not_notify(self):
+        """真实 _auto_fishing_round：未触发高级货币时不调用通知，断言真实 go_fish 调用一次"""
         card = self._make_card("C34", tier="common", chance=0.032)
         service, user, notifications, notifier_mock = self._setup_auto_fishing_service(card)
 
-        def stop_loop(_duration):
-            service.auto_fishing_running = False
-
-        with patch("core.services.fishing_service.time.sleep", side_effect=stop_loop), \
-             patch("random.random", side_effect=[0.1, 0.99, 0.99]), \
+        with patch("random.random", side_effect=[0.1, 0.99, 0.99]), \
              patch("random.choices", return_value=[3]), \
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
-            service._auto_fishing_loop()
+            service.run_auto_fishing_round(lambda: False)
 
         spy.assert_called_once_with("u1")
         self.assertEqual(user.premium_currency, 0)
         notifier_mock.assert_not_called()
         self.assertEqual(len(notifications), 0)
 
-    def test_auto_fishing_loop_notifier_exception_does_not_rollback_or_regrant(self):
-        """真实 _auto_fishing_loop：notifier 抛出异常不会撤销已入账奖励或二次发奖，断言真实 go_fish 调用一次"""
+    def test_auto_fishing_round_notifier_exception_does_not_rollback_or_regrant(self):
+        """真实 _auto_fishing_round：notifier 抛出异常不会撤销已入账奖励或二次发奖，断言真实 go_fish 调用一次"""
         card = self._make_card("C34", tier="common", chance=1.0)
         service, user, notifications, _ = self._setup_auto_fishing_service(card)
         failing_notifier = MagicMock(side_effect=RuntimeError("connection dropped"))
         service.register_notifier(failing_notifier)
 
-        def stop_loop(_duration):
-            service.auto_fishing_running = False
-
-        with patch("core.services.fishing_service.time.sleep", side_effect=stop_loop), \
-             patch("random.random", side_effect=[0.1, 0.99, 0.01]), \
+        with patch("random.random", side_effect=[0.1, 0.99, 0.01]), \
              patch("random.choices", return_value=[3]), \
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
-            service._auto_fishing_loop()
+            service.run_auto_fishing_round(lambda: False)
 
         spy.assert_called_once_with("u1")
         failing_notifier.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(user.premium_currency, 1)
         self.assertEqual(len(notifications), 0)
 
-    def test_auto_fishing_loop_notifies_premium_reward(self):
-        """综合验证：调用真实 _auto_fishing_loop 覆盖中奖通知全流程"""
-        self.test_auto_fishing_loop_catch_success_notifies_premium()
-        self.test_auto_fishing_loop_paid_empty_hook_notifies_premium()
-        self.test_auto_fishing_loop_no_win_does_not_notify()
-        self.test_auto_fishing_loop_notifier_exception_does_not_rollback_or_regrant()
+    def test_auto_fishing_round_stop_prevents_starting_next_account(self):
+        card = self._make_card("C34", tier="common", chance=1.0)
+        service, _, _, _ = self._setup_auto_fishing_service(card)
+        service.user_repo.get_all_user_ids.return_value = ["u1", "u2"]
+        with patch.object(service, "_run_auto_fishing_account") as run_account:
+            service.run_auto_fishing_round(lambda: run_account.called)
+        run_account.assert_called_once_with("u1", 180)
+
+    def test_auto_fishing_round_notifies_premium_reward(self):
+        """综合验证：调用真实 _auto_fishing_round 覆盖中奖通知全流程"""
+        self.test_auto_fishing_round_catch_success_notifies_premium()
+        self.test_auto_fishing_round_paid_empty_hook_notifies_premium()
+        self.test_auto_fishing_round_no_win_does_not_notify()
+        self.test_auto_fishing_round_notifier_exception_does_not_rollback_or_regrant()
 
 
 if __name__ == "__main__":

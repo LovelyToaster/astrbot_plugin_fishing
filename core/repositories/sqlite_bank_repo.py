@@ -1,6 +1,8 @@
 """
 银行系统数据仓储层
 """
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 
 import sqlite3
 import threading
@@ -9,6 +11,7 @@ from typing import Optional, List
 
 from astrbot.api import logger
 
+from ..database.connection_manager import write_connection, write_transaction
 from ..domain.bank_models import BankAccount, DepositRecord, DepositType
 
 
@@ -22,10 +25,8 @@ class SqliteBankRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path)
             self._local.connection = conn
         return conn
 
@@ -121,7 +122,7 @@ class SqliteBankRepository:
         if isinstance(dt_val, datetime):
             # 如果是时区感知的，移除时区信息（直接丢弃时区）
             if dt_val.tzinfo is not None:
-                return dt_val.replace(tzinfo=None)
+                return as_server_time(dt_val, naive=True)
             return dt_val
         if isinstance(dt_val, (str, bytes)):
             val = dt_val.decode('utf-8') if isinstance(dt_val, bytes) else dt_val
@@ -145,48 +146,68 @@ class SqliteBankRepository:
                 dt = datetime.fromisoformat(dt_val if isinstance(dt_val, str) else val)
                 # 如果有时区信息，直接移除
                 if dt.tzinfo is not None:
-                    return dt.replace(tzinfo=None)
+                    return as_server_time(dt)
                 return dt
             except (ValueError, TypeError):
                 pass
             logger.warning(f"无法解析日期时间值：{dt_val!r}")
         return None
 
-    def get_account(self, user_id: str) -> Optional[BankAccount]:
+    def get_account(self, user_id: str, *, conn=None) -> Optional[BankAccount]:
         """获取用户银行账户"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM bank_accounts WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
         return self._row_to_account(row)
 
-    def create_account(self, user_id: str) -> BankAccount:
-        """创建银行账户"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        now = datetime.now()
-        cursor.execute("""
-            INSERT INTO bank_accounts (
-                user_id, current_balance, fixed_balance, total_interest,
-                last_interest_date, created_at, updated_at
-            ) VALUES (?, 0, 0, 0, ?, ?, ?)
-        """, (user_id, now, now, now))
-        conn.commit()
-        return BankAccount(
-            user_id=user_id,
-            current_balance=0,
-            fixed_balance=0,
-            total_interest=0,
-            last_interest_date=now,
-            created_at=now,
-            updated_at=now
+    def write_transaction(self):
+        return write_transaction(self._get_connection())
+
+    def get_interest_account_ids(self):
+        return [
+            row[0] for row in self._get_connection().execute(
+                "SELECT user_id FROM bank_accounts WHERE current_balance > 0"
+            )
+        ]
+
+    def credit_current_interest(self, conn, user_id: str, amount: int, slot: datetime) -> None:
+        conn.execute(
+            """UPDATE bank_accounts
+               SET current_balance = current_balance + ?, last_interest_date = ?, updated_at = ?
+               WHERE user_id = ?""",
+            (amount, slot, get_server_now(), user_id),
         )
+
+    def adjust_deposit_balances(self, conn, user_id: str, *, current_delta=0, fixed_delta=0) -> bool:
+        return conn.execute(
+            """UPDATE bank_accounts
+               SET current_balance = COALESCE(current_balance, 0) + ?,
+                   fixed_balance = COALESCE(fixed_balance, 0) + ?, updated_at = ?
+               WHERE user_id = ? AND COALESCE(current_balance, 0) + ? >= 0
+                 AND COALESCE(fixed_balance, 0) + ? >= 0""",
+            (current_delta, fixed_delta, get_server_now(), user_id, current_delta, fixed_delta),
+        ).rowcount == 1
+
+    def create_account(self, user_id: str, *, conn=None) -> BankAccount:
+        """创建银行账户"""
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+            now = get_server_now()
+            cursor.execute("""
+                INSERT INTO bank_accounts (
+                    user_id, current_balance, fixed_balance, total_interest,
+                    last_interest_date, created_at, updated_at
+                ) VALUES (?, 0, 0, 0, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING
+            """, (user_id, now, now, now))
+            return self.get_account(user_id, conn=conn)
 
     def update_account(self, account: BankAccount) -> bool:
         """更新银行账户"""
         conn = self._get_connection()
         cursor = conn.cursor()
-        now = datetime.now()
+        now = get_server_now()
         cursor.execute("""
             UPDATE bank_accounts
             SET current_balance = ?, fixed_balance = ?, total_interest = ?,
@@ -203,23 +224,22 @@ class SqliteBankRepository:
         conn.commit()
         return cursor.rowcount > 0
 
-    def create_deposit_record(self, record: DepositRecord) -> int:
+    def create_deposit_record(self, record: DepositRecord, *, conn=None) -> int:
         """创建存款记录"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        now = datetime.now()
-        cursor.execute("""
-            INSERT INTO deposit_records (
-                user_id, deposit_type, amount, interest_rate, term_days,
-                start_date, end_date, interest_earned, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            record.user_id, record.deposit_type.value, record.amount, record.interest_rate,
-            record.term_days, record.start_date or now, record.end_date, record.interest_earned,
-            record.status, now, now
-        ))
-        conn.commit()
-        return cursor.lastrowid
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+            now = get_server_now()
+            cursor.execute("""
+                INSERT INTO deposit_records (
+                    user_id, deposit_type, amount, interest_rate, term_days,
+                    start_date, end_date, interest_earned, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                record.user_id, record.deposit_type.value, record.amount, record.interest_rate,
+                record.term_days, record.start_date or now, record.end_date, record.interest_earned,
+                record.status, now, now
+            ))
+            return cursor.lastrowid
 
     def get_deposit_record(self, record_id: int) -> Optional[DepositRecord]:
         """根据 ID 获取存款记录"""
@@ -233,10 +253,12 @@ class SqliteBankRepository:
         self,
         user_id: str,
         deposit_type: Optional[DepositType] = None,
-        status: Optional[str] = None
+        status: Optional[str] = None,
+        *, conn=None,
     ) -> List[DepositRecord]:
         """获取用户的存款记录"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
 
         query = "SELECT * FROM deposit_records WHERE user_id = ?"
@@ -255,15 +277,14 @@ class SqliteBankRepository:
         cursor.execute(query, params)
         return [self._row_to_deposit_record(row) for row in cursor.fetchall()]
 
-    def update_deposit_record(self, record: DepositRecord) -> bool:
+    def update_deposit_record(self, record: DepositRecord, *, expected_status=None, conn=None) -> bool:
         """更新存款记录"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        now = datetime.now()
-        cursor.execute("""
-            UPDATE deposit_records
-            SET interest_earned = ?, status = ?, updated_at = ?
-            WHERE record_id = ?
-        """, (record.interest_earned, record.status, now, record.record_id))
-        conn.commit()
-        return cursor.rowcount > 0
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+            now = get_server_now()
+            cursor.execute("""
+                UPDATE deposit_records
+                SET interest_earned = ?, status = ?, updated_at = ?
+                WHERE record_id = ? AND (? IS NULL OR status = ?)
+            """, (record.interest_earned, record.status, now, record.record_id, expected_status, expected_status))
+            return cursor.rowcount > 0

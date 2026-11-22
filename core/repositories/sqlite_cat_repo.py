@@ -1,7 +1,7 @@
 import sqlite3
 import json
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import List, Optional, Any, Type, cast
 
@@ -19,7 +19,7 @@ try:
 except ImportError:
     _AbstractCatRepositoryBase = object
 
-from ..database.connection_manager import DatabaseConnectionManager
+from ..database.connection_manager import DatabaseConnectionManager, write_connection
 from ..utils import get_now
 
 
@@ -156,8 +156,8 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
             reward_info=reward_info,
         )
 
-    def get_all_cats(self) -> List[CatTemplate]:
-        with self._get_connection() as conn:
+    def get_all_cats(self, *, conn=None) -> List[CatTemplate]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM cats ORDER BY cat_id ASC")
             result: List[CatTemplate] = []
@@ -187,14 +187,14 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                     result.append(item)
             return result
 
-    def get_cat_instance(self, cat_instance_id: int) -> Optional[UserCatInstance]:
-        with self._get_connection() as conn:
+    def get_cat_instance(self, cat_instance_id: int, *, conn=None) -> Optional[UserCatInstance]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM user_cat_instances WHERE cat_instance_id = ?", (cat_instance_id,))
             return self._row_to_user_cat_instance(cur.fetchone())
 
-    def add_cat_instance(self, cat: UserCatInstance) -> UserCatInstance:
-        with self._get_connection() as conn:
+    def add_cat_instance(self, cat: UserCatInstance, *, conn=None) -> UserCatInstance:
+        with write_connection(self._get_connection, conn) as conn:
             cur = conn.cursor()
             if cat.cat_instance_id and cat.cat_instance_id > 0:
                 cur.execute(
@@ -257,14 +257,13 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                 if cur.lastrowid is None:
                     raise RuntimeError("failed to create cat instance")
                 new_id = int(cur.lastrowid)
-            conn.commit()
-            created = self.get_cat_instance(new_id)
+            created = self.get_cat_instance(new_id, conn=conn)
             if created is None:
                 raise RuntimeError("failed to fetch created cat instance")
             return created
 
-    def update_cat_instance(self, cat: UserCatInstance) -> None:
-        with self._get_connection() as conn:
+    def update_cat_instance(self, cat: UserCatInstance, *, conn=None) -> None:
+        with write_connection(self._get_connection, conn) as conn:
             cur = conn.cursor()
             cur.execute(
                 """
@@ -308,7 +307,6 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                     cat.cat_instance_id,
                 ),
             )
-            conn.commit()
 
     def remove_cat_instance(self, cat_instance_id: int) -> bool:
         with self._get_connection() as conn:
@@ -317,8 +315,8 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
             conn.commit()
             return cur.rowcount > 0
 
-    def get_user_cat_count(self, user_id: str) -> int:
-        with self._get_connection() as conn:
+    def get_user_cat_count(self, user_id: str, *, conn=None) -> int:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) AS c FROM user_cat_instances WHERE user_id = ?", (user_id,))
             row = cur.fetchone()
@@ -335,8 +333,8 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                     result.append(item)
             return result
 
-    def get_all_diseases(self) -> List[CatDisease]:
-        with self._get_connection() as conn:
+    def get_all_diseases(self, *, conn=None) -> List[CatDisease]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM cat_diseases ORDER BY disease_id ASC")
             result: List[CatDisease] = []
@@ -370,8 +368,8 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                     result.append(item)
             return result
 
-    def get_cat_active_diseases(self, cat_instance_id: int) -> List[UserCatDisease]:
-        with self._get_connection() as conn:
+    def get_cat_active_diseases(self, cat_instance_id: int, *, conn=None) -> List[UserCatDisease]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cur = conn.cursor()
             cur.execute(
                 """
@@ -418,8 +416,8 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                 raise RuntimeError("failed to fetch created user disease")
             return created
 
-    def update_user_disease(self, disease: UserCatDisease) -> None:
-        with self._get_connection() as conn:
+    def update_user_disease(self, disease: UserCatDisease, *, conn=None) -> None:
+        with write_connection(self._get_connection, conn) as conn:
             cur = conn.cursor()
             cur.execute(
                 """
@@ -445,7 +443,6 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
                     disease.id,
                 ),
             )
-            conn.commit()
 
     def mark_disease_treated(self, user_disease_id: int, treatment_start: Optional[datetime] = None) -> bool:
         with self._get_connection() as conn:
@@ -596,15 +593,15 @@ class SQLiteCatRepository(cast(Type[Any], _AbstractCatRepositoryBase)):
             conn.commit()
             return cur.rowcount > 0
 
-    def get_active_disease(self, cat_instance_id: int) -> Optional[UserCatDisease]:
-        diseases = self.get_cat_active_diseases(cat_instance_id)
+    def get_active_disease(self, cat_instance_id: int, *, conn=None) -> Optional[UserCatDisease]:
+        diseases = self.get_cat_active_diseases(cat_instance_id, conn=conn)
         return diseases[0] if diseases else None
 
     def add_cat_disease(self, disease: UserCatDisease) -> None:
         self.add_user_disease(disease)
 
-    def update_cat_disease(self, disease: UserCatDisease) -> None:
-        self.update_user_disease(disease)
+    def update_cat_disease(self, disease: UserCatDisease, *, conn=None) -> None:
+        self.update_user_disease(disease, conn=conn)
 
     def add_cat_event(self, event: UserCatEventRecord) -> None:
         self.add_event_record(event)

@@ -6,8 +6,6 @@ AI 玩家服务 (AIPlayerService)
 具体决策逻辑分散在 `core/services/ai/actions/` 下的各个动作类中。
 """
 
-import threading
-import time
 from contextlib import nullcontext
 from typing import Any, Callable, List, Optional
 
@@ -99,8 +97,6 @@ class AIPlayerService:
         self.actions: List[AIAction] = build_actions(self.ai_config)
 
         # ---------- 后台线程 ----------
-        self._running = False
-        self._thread: Optional[threading.Thread] = None
 
     # ==================== 生命周期 ====================
 
@@ -125,7 +121,10 @@ class AIPlayerService:
         ai_user.coins = self.initial_coins
         ai_user.auto_fishing_enabled = True
         ai_user.fishing_zone_id = 1
-        self.user_repo.update(ai_user)
+        self.user_repo.update_player_fields(self.ai_user_id, {
+            "is_ai": True, "coins": self.initial_coins,
+            "auto_fishing_enabled": True, "fishing_zone_id": 1,
+        })
 
         # 3. 发放初始鱼竿（新手木竿：rod_id=1）
         rod_inventory = self.inventory_service.get_user_rod_inventory(self.ai_user_id)
@@ -168,40 +167,7 @@ class AIPlayerService:
         for action_cls in (EquipBestRodAction, EquipBestAccessoryAction, UseBestBaitAction):
             action_cls().run(ctx)
 
-    def start_ai_loop(self) -> None:
-        """启动 AI 决策循环的后台守护线程。"""
-        if self._thread and self._thread.is_alive():
-            logger.info("[AI] AI 决策循环线程已在运行中")
-            return
-
-        # 从数据库加载持久化状态（需在 ensure_ai_user_exists 之后，确保 FK 有效）
-        self.state.load_from_db()
-
-        self._running = True
-        self._thread = threading.Thread(target=self._ai_loop, daemon=True)
-        self._thread.start()
-        logger.info(f"[AI] AI 决策循环线程已启动，间隔 {self.tick_seconds} 秒")
-
-    def stop_ai_loop(self) -> None:
-        """停止 AI 决策循环的后台线程。"""
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=1.0)
-            logger.info("[AI] AI 决策循环线程已停止")
-        self.broadcast.flush()
-
-    # ==================== 主循环 ====================
-
-    def _ai_loop(self) -> None:
-        """AI 决策主循环：每 tick_seconds 秒执行一轮所有动作。"""
-        while self._running:
-            try:
-                self._tick()
-            except Exception as e:
-                logger.exception(f"[AI] 决策循环异常: {e}")
-            time.sleep(self.tick_seconds)
-
-    def _tick(self) -> None:
+    def run_decision_round(self, should_stop) -> None:
         """单轮决策：拉最新用户状态，依次执行所有动作（不 short-circuit）。"""
         ai_user = self.user_repo.get_by_id(self.ai_user_id)
         if not ai_user:
@@ -210,6 +176,8 @@ class AIPlayerService:
 
         ctx = self._build_context(ai_user)
         for action in self.actions:
+            if should_stop():
+                return
             # Social actions lock both accounts in stable order after selection.
             guard = nullcontext() if action.name == "social_actions" else locked_accounts(self.ai_user_id)
             with guard:

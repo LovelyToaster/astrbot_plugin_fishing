@@ -9,14 +9,16 @@ class ShadowCloakEffect(AbstractItemEffect):
     effect_type = "SHADOW_CLOAK_BUFF"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         """
         暗影斗篷效果：无限时间，使用 charges 计数，使用后消耗 1 charge
         """
         # 检查是否已有暗影斗篷效果
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, self.effect_type
+            user.user_id, self.effect_type,
+            conn=conn,
         )
         
         if existing_buff:
@@ -25,7 +27,7 @@ class ShadowCloakEffect(AbstractItemEffect):
             current_charges = existing_payload.get("charges", 1)
             new_charges = current_charges + quantity
             existing_buff.payload = json.dumps({"charges": new_charges})
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
             message = f"🌑 暗影斗篷的力量已叠加！当前共 {new_charges} 次反制机会！"
         else:
             # 创建新buff，设置为无限时间（expires_at为None表示永不过期）
@@ -38,7 +40,7 @@ class ShadowCloakEffect(AbstractItemEffect):
                 started_at=now,
                 expires_at=None,  # 无限时间
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
             message = f"🌑 暗影斗篷激活！你获得了 {quantity} 次无视海灵守护的反制机会！"
             
         return {"success": True, "message": message}

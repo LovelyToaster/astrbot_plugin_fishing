@@ -16,6 +16,7 @@ AI 决策特征提取器 (FeatureExtractor)
 
 设计约束：训练脚本必须使用相同的特征名和 SQL 逻辑，保证训练/推理特征对齐。
 """
+from ...database.connections import open_database_connection
 
 import json
 import sqlite3
@@ -52,12 +53,11 @@ class FeatureExtractor:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                self.db_path,
+        if conn is None or conn.closed:
+            conn = open_database_connection(
+                self.db_path, foreign_keys=False,
                 detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
             )
-            conn.row_factory = sqlite3.Row
             self._local.connection = conn
         return conn
 

@@ -1,8 +1,11 @@
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 import sqlite3
 import threading
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 
+from ..database.connection_manager import write_connection
 from .abstract_repository import AbstractShopRepository
 
 
@@ -15,13 +18,8 @@ class SqliteShopRepository(AbstractShopRepository):
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                self.db_path,
-                detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 
@@ -73,13 +71,13 @@ class SqliteShopRepository(AbstractShopRepository):
         params: List[Any] = []
         
         # 时间检查
-        now = datetime.now().isoformat(sep=" ")
+        now = get_server_now().isoformat(sep=" ")
         where.append("(start_time IS NULL OR start_time <= ?)")
         where.append("(end_time IS NULL OR end_time >= ?)")
         params.extend([now, now])
         
         # 每日时段检查 - 处理跨日情况
-        current_time = datetime.now().time().strftime("%H:%M")
+        current_time = get_server_now().time().strftime("%H:%M")
         # 对于跨日营业时间（如21:00-04:00），需要特殊处理
         where.append("(daily_start_time IS NULL OR daily_end_time IS NULL OR (daily_start_time <= daily_end_time AND daily_start_time <= ? AND daily_end_time >= ?) OR (daily_start_time > daily_end_time AND (daily_start_time <= ? OR daily_end_time >= ?)))")
         params.extend([current_time, current_time, current_time, current_time])
@@ -101,9 +99,10 @@ class SqliteShopRepository(AbstractShopRepository):
         rows = cursor.fetchall()
         return [self._normalize_row(r) for r in rows]
 
-    def get_shop_by_id(self, shop_id: int) -> Optional[Dict[str, Any]]:
+    def get_shop_by_id(self, shop_id: int, *, conn=None) -> Optional[Dict[str, Any]]:
         """根据ID获取商店信息"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM shops WHERE shop_id = ?", (shop_id,))
         row = cursor.fetchone()
@@ -186,9 +185,10 @@ class SqliteShopRepository(AbstractShopRepository):
         rows = cursor.fetchall()
         return [self._normalize_row(r) for r in rows]
 
-    def get_shop_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+    def get_shop_item_by_id(self, item_id: int, *, conn=None) -> Optional[Dict[str, Any]]:
         """根据ID获取商店商品"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM shop_items WHERE item_id = ?", (item_id,))
         row = cursor.fetchone()
@@ -260,20 +260,20 @@ class SqliteShopRepository(AbstractShopRepository):
         cursor.execute("DELETE FROM shop_items WHERE item_id = ?", (item_id,))
         conn.commit()
 
-    def increase_item_sold(self, item_id: int, delta: int) -> None:
+    def increase_item_sold(self, item_id: int, delta: int, *, conn=None) -> None:
         """增加商品销量"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE shop_items SET stock_sold = COALESCE(stock_sold, 0) + ?, updated_at = CURRENT_TIMESTAMP WHERE item_id = ?",
-            (delta, item_id)
-        )
-        conn.commit()
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE shop_items SET stock_sold = COALESCE(stock_sold, 0) + ?, updated_at = CURRENT_TIMESTAMP WHERE item_id = ?",
+                (delta, item_id)
+            )
 
     # ---- 商品成本管理（Shop Item Costs） ----
-    def get_item_costs(self, item_id: int) -> List[Dict[str, Any]]:
+    def get_item_costs(self, item_id: int, *, conn=None) -> List[Dict[str, Any]]:
         """获取商品的所有成本"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute(
             "SELECT *, quality_level FROM shop_item_costs WHERE item_id = ? ORDER BY group_id ASC, cost_id ASC",
@@ -335,9 +335,10 @@ class SqliteShopRepository(AbstractShopRepository):
         conn.commit()
 
     # ---- 商品奖励管理（Shop Item Rewards） ----
-    def get_item_rewards(self, item_id: int) -> List[Dict[str, Any]]:
+    def get_item_rewards(self, item_id: int, *, conn=None) -> List[Dict[str, Any]]:
         """获取商品的所有奖励"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute(
             "SELECT *, quality_level FROM shop_item_rewards WHERE item_id = ? ORDER BY reward_id ASC",
@@ -397,19 +398,20 @@ class SqliteShopRepository(AbstractShopRepository):
         conn.commit()
 
     # ---- 购买记录管理（Shop Purchase Records） ----
-    def add_purchase_record(self, user_id: str, item_id: int, quantity: int) -> None:
+    def add_purchase_record(self, user_id: str, item_id: int, quantity: int, *, conn=None, purchased_at=None) -> None:
         """记录购买"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO shop_purchase_records (user_id, item_id, quantity) VALUES (?, ?, ?)",
-            (user_id, item_id, quantity)
-        )
-        conn.commit()
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT INTO shop_purchase_records (user_id, item_id, quantity, timestamp)
+                   VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))""",
+                (user_id, item_id, quantity, purchased_at),
+            )
 
-    def get_user_purchased_count(self, user_id: str, item_id: int, since: Optional[datetime] = None) -> int:
+    def get_user_purchased_count(self, user_id: str, item_id: int, since: Optional[datetime] = None, *, conn=None) -> int:
         """获取用户购买数量（用于限购检查）"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         if since is None:
             cursor.execute(
@@ -456,7 +458,7 @@ class SqliteShopRepository(AbstractShopRepository):
         params: List[Any] = []
         
         # 时间检查
-        now = datetime.now().isoformat(sep=" ")
+        now = get_server_now().isoformat(sep=" ")
         where.append("(si.start_time IS NULL OR si.start_time <= ?)")
         where.append("(si.end_time IS NULL OR si.end_time >= ?)")
         params.extend([now, now])

@@ -1,8 +1,12 @@
+from ..database.connections import open_database_connection
+from ..utils import get_now, get_server_now
+from contextlib import nullcontext
 import sqlite3
 import threading
 from typing import Optional, List, Dict
 from datetime import date, datetime, timedelta, timezone
 # 导入抽象基类和领域模型
+from ..database.connection_manager import write_connection
 from .abstract_repository import AbstractLogRepository
 from ..domain.models import FishingRecord, GachaRecord, WipeBombLog, TaxRecord, UserFishStat
 from typing import List
@@ -17,12 +21,9 @@ class SqliteLogRepository(AbstractLogRepository):
         self.UTC8 = timezone(timedelta(hours=8))
 
     def _get_connection(self) -> sqlite3.Connection:
-        """获取一个线程安全的数据库连接。"""
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES)
             self._local.connection = conn
         return conn
 
@@ -57,8 +58,8 @@ class SqliteLogRepository(AbstractLogRepository):
         return TaxRecord(**row)
 
     # --- Fishing Log Methods ---
-    def add_fishing_record(self, record: FishingRecord) -> bool:
-        with self._get_connection() as conn:
+    def add_fishing_record(self, record: FishingRecord, *, conn=None) -> bool:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             # 1) 写入本次钓鱼记录
             cursor.execute(
@@ -76,13 +77,13 @@ class SqliteLogRepository(AbstractLogRepository):
                     record.rod_instance_id,
                     record.accessory_instance_id,
                     record.bait_id,
-                    record.timestamp or datetime.now(self.UTC8),
+                    record.timestamp or get_now(),
                     1 if record.is_king_size else 0,
                 ),
             )
 
             # 1.5) 更新用户鱼类聚合统计（UPSERT）
-            now_ts = record.timestamp or datetime.now(self.UTC8)
+            now_ts = record.timestamp or get_now()
             cursor.execute(
                 """
                 INSERT INTO user_fish_stats (
@@ -122,7 +123,7 @@ class SqliteLogRepository(AbstractLogRepository):
             )
 
             # 3) 清理30天前的历史记录（全局）
-            cutoff_time = datetime.now(self.UTC8) - timedelta(days=30)
+            cutoff_time = get_now() - timedelta(days=30)
             cursor.execute(
                 """
                 DELETE FROM fishing_records
@@ -131,7 +132,6 @@ class SqliteLogRepository(AbstractLogRepository):
                 (cutoff_time,),
             )
 
-            conn.commit()
             return True
 
 
@@ -183,7 +183,7 @@ class SqliteLogRepository(AbstractLogRepository):
                     record.item_name,
                     record.quantity,
                     record.rarity,
-                    record.timestamp or datetime.now(self.UTC8),
+                    record.timestamp or get_now(),
                 ),
             )
 
@@ -203,7 +203,7 @@ class SqliteLogRepository(AbstractLogRepository):
             )
 
             # 3) 清理30天前的抽卡记录（全局）
-            cutoff_time = datetime.now(self.UTC8) - timedelta(days=30)
+            cutoff_time = get_now() - timedelta(days=30)
             cursor.execute(
                 """
                 DELETE FROM gacha_records
@@ -214,10 +214,10 @@ class SqliteLogRepository(AbstractLogRepository):
 
             conn.commit()
 
-    def add_gacha_records_batch(self, records: List[GachaRecord]) -> None:
+    def add_gacha_records_batch(self, records: List[GachaRecord], *, conn=None) -> None:
         if not records:
             return
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             user_id = records[0].user_id
             cursor.executemany(
@@ -231,7 +231,7 @@ class SqliteLogRepository(AbstractLogRepository):
                     (
                         r.user_id, r.gacha_pool_id, r.item_type, r.item_id,
                         r.item_name, r.quantity, r.rarity,
-                        r.timestamp or datetime.now(self.UTC8)
+                        r.timestamp or get_now()
                     )
                     for r in records
                 ],
@@ -251,12 +251,11 @@ class SqliteLogRepository(AbstractLogRepository):
                 (user_id, user_id),
             )
             # 清理30天前的抽卡记录（全局）
-            cutoff_time = datetime.now(self.UTC8) - timedelta(days=30)
+            cutoff_time = get_now() - timedelta(days=30)
             cursor.execute(
                 "DELETE FROM gacha_records WHERE timestamp < ?",
                 (cutoff_time,),
             )
-            conn.commit()
 
     def get_gacha_records(self, user_id: str, limit: int) -> List[GachaRecord]:
         with self._get_connection() as conn:
@@ -269,13 +268,13 @@ class SqliteLogRepository(AbstractLogRepository):
 
     # --- Wipe Bomb Log Methods ---
     # 存储时转为 UTC
-    def add_wipe_bomb_log(self, log: WipeBombLog) -> None:
-        timestamp = log.timestamp or datetime.now(self.UTC8)
+    def add_wipe_bomb_log(self, log: WipeBombLog, *, conn=None) -> None:
+        timestamp = log.timestamp or get_now()
         # 如果 timestamp 是 naive datetime，附加 UTC+8 时区
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=self.UTC8)
 
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             # 1) 写入擦弹日志
             cursor.execute(
@@ -302,7 +301,7 @@ class SqliteLogRepository(AbstractLogRepository):
             )
 
             # 3) 清理30天前的擦弹日志（全局）
-            cutoff_time = datetime.now(self.UTC8) - timedelta(days=30)
+            cutoff_time = get_now() - timedelta(days=30)
             cursor.execute(
                 """
                 DELETE FROM wipe_bomb_log
@@ -311,15 +310,14 @@ class SqliteLogRepository(AbstractLogRepository):
                 (cutoff_time,),
             )
 
-            conn.commit()
 
     # 查询时考虑时区
-    def get_wipe_bomb_log_count_today(self, user_id: str) -> int:
+    def get_wipe_bomb_log_count_today(self, user_id: str, *, conn=None) -> int:
         # 获取 UTC+8 的今天的开始和结束时间点
-        today_start = datetime.now(self.UTC8).replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = get_now().replace(hour=0, minute=0, second=0, microsecond=0)
         today_end = today_start + timedelta(days=1)
 
-        with self._get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT COUNT(*) FROM wipe_bomb_log
@@ -330,8 +328,8 @@ class SqliteLogRepository(AbstractLogRepository):
             return result[0] if result else 0
 
     # --- Check-in Log Methods ---
-    def add_check_in(self, user_id: str, check_in_date: date) -> None:
-        with self._get_connection() as conn:
+    def add_check_in(self, user_id: str, check_in_date: date, *, conn=None) -> None:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             # 1) 写入签到记录
             cursor.execute(
@@ -355,7 +353,7 @@ class SqliteLogRepository(AbstractLogRepository):
             )
 
             # 3) 清理30天前的签到记录（全局）
-            cutoff_date = (datetime.now(self.UTC8) - timedelta(days=30)).date()
+            cutoff_date = (get_now() - timedelta(days=30)).date()
             cursor.execute(
                 """
                 DELETE FROM check_ins
@@ -364,10 +362,9 @@ class SqliteLogRepository(AbstractLogRepository):
                 (cutoff_date,),
             )
 
-            conn.commit()
 
-    def has_checked_in(self, user_id: str, check_in_date: date) -> bool:
-        with self._get_connection() as conn:
+    def has_checked_in(self, user_id: str, check_in_date: date, *, conn=None) -> bool:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT 1 FROM check_ins WHERE user_id = ? AND check_in_date = ?",
@@ -375,8 +372,8 @@ class SqliteLogRepository(AbstractLogRepository):
             )
             return cursor.fetchone() is not None
 
-    def get_monthly_checkin_dates(self, user_id: str, year: int, month: int) -> List[int]:
-        with self._get_connection() as conn:
+    def get_monthly_checkin_dates(self, user_id: str, year: int, month: int, *, conn=None) -> List[int]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             month_str = f"{month:02d}"
             cursor.execute(
@@ -390,79 +387,79 @@ class SqliteLogRepository(AbstractLogRepository):
             )
             return [row["day"] for row in cursor.fetchall()]
 
-    def add_log(self, user_id: str, log_type: str, message: str) -> None:
+    def add_log(self, user_id: str, log_type: str, message: str, *, conn=None) -> None:
         """添加一条通用日志"""
         # 由于 fishing_records 表有外键约束，我们使用一个简单的日志表
         # 或者插入到现有的日志表中，避免外键约束问题
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             # 使用 wipe_bomb_log 表来记录通用日志，因为它没有外键约束
             cursor.execute("""
                 INSERT INTO wipe_bomb_log (user_id, contribution_amount, reward_multiplier, reward_amount, timestamp)
                 VALUES (?, ?, ?, ?, ?)
-            """, (user_id, 0, 0.0, 0, datetime.now()))
-            conn.commit()
+            """, (user_id, 0, 0.0, 0, get_server_now()))
 
     # --- Tax Log Methods ---
     def add_tax_record(self, record: TaxRecord) -> None:
         with self._get_connection() as conn:
-            cursor = conn.cursor()
-            # 1) 写入税收记录
-            cursor.execute(
-                """
-                INSERT INTO taxes
-                    (user_id, tax_amount, tax_rate, original_amount, balance_after, tax_type, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.user_id,
-                    record.tax_amount,
-                    record.tax_rate,
-                    record.original_amount,
-                    record.balance_after,
-                    record.tax_type,
-                    record.timestamp or datetime.now(self.UTC8),
-                ),
-            )
+            self.add_tax_record_in_transaction(conn, record)
 
-            # 2) 仅保留当前用户最近税收记录
-            # 策略：优先保留每日资产税记录（重要），剩余空间保留最近的其他税收记录
-            cutoff_time = datetime.now(self.UTC8) - timedelta(days=30)
-            cursor.execute(
-                """
-                DELETE FROM taxes
+    def add_tax_record_in_transaction(self, conn: sqlite3.Connection, record: TaxRecord) -> None:
+        cursor = conn.cursor()
+        # 1) 写入税收记录
+        cursor.execute(
+            """
+            INSERT INTO taxes
+                (user_id, tax_amount, tax_rate, original_amount, balance_after, tax_type, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.user_id,
+                record.tax_amount,
+                record.tax_rate,
+                record.original_amount,
+                record.balance_after,
+                record.tax_type,
+                record.timestamp or get_now(),
+            ),
+        )
+
+        # 2) 仅保留当前用户最近税收记录
+        # 策略：优先保留每日资产税记录（重要），剩余空间保留最近的其他税收记录
+        cutoff_time = get_now() - timedelta(days=30)
+        cursor.execute(
+            """
+            DELETE FROM taxes
+            WHERE user_id = ?
+              AND tax_id NOT IN (
+                -- 保留所有30天内的每日资产税（核心记录，必须保留）
+                SELECT tax_id FROM taxes
                 WHERE user_id = ?
-                  AND tax_id NOT IN (
-                    -- 保留所有30天内的每日资产税（核心记录，必须保留）
-                    SELECT tax_id FROM taxes
+                  AND tax_type = '每日资产税'
+                  AND timestamp >= ?
+                UNION
+                -- 保留最近50条其他税收记录
+                SELECT tax_id FROM (
+                    SELECT tax_id, timestamp
+                    FROM taxes
                     WHERE user_id = ?
-                      AND tax_type = '每日资产税'
-                      AND timestamp >= ?
-                    UNION
-                    -- 保留最近50条其他税收记录
-                    SELECT tax_id FROM (
-                        SELECT tax_id, timestamp
-                        FROM taxes
-                        WHERE user_id = ?
-                          AND tax_type != '每日资产税'
-                        ORDER BY timestamp DESC, tax_id DESC
-                        LIMIT 50
-                    )
-                  )
-                """,
-                (record.user_id, record.user_id, cutoff_time, record.user_id),
-            )
+                      AND tax_type != '每日资产税'
+                    ORDER BY timestamp DESC, tax_id DESC
+                    LIMIT 50
+                )
+              )
+            """,
+            (record.user_id, record.user_id, cutoff_time, record.user_id),
+        )
 
-            # 3) 清理30天前的税收记录（全局）
-            cursor.execute(
-                """
-                DELETE FROM taxes
-                WHERE timestamp < ?
-                """,
-                (cutoff_time,),
-            )
-
-            conn.commit()
+        # 3) 清理30天前的税收记录（全局）
+        cursor.execute(
+            """
+            DELETE FROM taxes
+            WHERE timestamp < ?
+            """,
+            (cutoff_time,),
+        )
 
     def get_wipe_bomb_logs(self, user_id: str, limit: int = 10) -> List[WipeBombLog]:
         with self._get_connection() as conn:
@@ -502,16 +499,21 @@ class SqliteLogRepository(AbstractLogRepository):
         from ..utils import get_last_reset_time
         last_reset = get_last_reset_time(reset_hour)
         
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT COUNT(*) FROM taxes
-                WHERE user_id = ?
-                AND tax_type = '每日资产税'
-                AND timestamp >= ?
-            """, (user_id, last_reset))
-            result = cursor.fetchone()
-            return result[0] > 0 if result else False
+        return self.has_daily_asset_tax(
+            self._get_connection(), user_id, last_reset, last_reset + timedelta(days=1),
+        )
+
+    def has_daily_asset_tax(self, conn, user_id: str, period_start: datetime, period_end: datetime) -> bool:
+        # The tax table stores local wall times with and without a UTC+8 suffix.
+        start = period_start.strftime("%Y-%m-%d %H:%M:%S")
+        end = period_end.strftime("%Y-%m-%d %H:%M:%S")
+        return conn.execute(
+            """SELECT 1 FROM taxes
+               WHERE user_id = ? AND tax_type = '每日资产税'
+                 AND timestamp >= ? AND timestamp < ?
+               LIMIT 1""",
+            (user_id, start, end),
+        ).fetchone() is not None
 
     def get_max_wipe_bomb_multiplier(self, user_id: str) -> float:
         with self._get_connection() as conn:
@@ -534,13 +536,13 @@ class SqliteLogRepository(AbstractLogRepository):
             return result[0] if result and result[0] is not None else None
 
     def get_gacha_records_count_today(
-        self, user_id: str, gacha_pool_id: int
+        self, user_id: str, gacha_pool_id: int, *, conn=None, now=None
     ) -> int:
         # 获取 UTC+8 的今天的开始和结束时间点
-        today_start_utc8 = datetime.now(self.UTC8).replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start_utc8 = (now or get_now()).replace(hour=0, minute=0, second=0, microsecond=0)
         today_end_utc8 = today_start_utc8 + timedelta(days=1)
 
-        with self._get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """

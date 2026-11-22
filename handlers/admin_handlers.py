@@ -37,7 +37,7 @@ async def modify_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         yield event.plain_result("❌ 金币数量必须是数字，请检查后重试。")
         return
 
-    if result := plugin.user_service.modify_user_coins(target_user_id, int(coins)):
+    if plugin.user_service.modify_user_coins(target_user_id, int(coins)).get("success"):
         yield event.plain_result(
             f"✅ 成功修改用户 {target_user_id} 的金币数量为 {coins} 金币"
         )
@@ -71,8 +71,9 @@ async def modify_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
     if not user:
         yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
-    user.premium_currency = int(premium)
-    plugin.user_repo.update(user)
+    if not plugin.user_repo.update_player_fields(target_user_id, {"premium_currency": int(premium)}):
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
+        return
     yield event.plain_result(f"✅ 成功修改用户 {target_user_id} 的高级货币为 {premium}")
 
 
@@ -102,8 +103,9 @@ async def reward_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
     if not user:
         yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
-    user.premium_currency += int(premium)
-    plugin.user_repo.update(user)
+    if not plugin.user_repo.adjust_balance(target_user_id, premium_currency_delta=int(premium)):
+        yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
+        return
     yield event.plain_result(f"✅ 成功给用户 {target_user_id} 奖励 {premium} 高级货币")
 
 
@@ -136,8 +138,9 @@ async def deduct_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
     if int(premium) > user.premium_currency:
         yield event.plain_result("❌ 扣除的高级货币不能超过用户当前拥有数量")
         return
-    user.premium_currency -= int(premium)
-    plugin.user_repo.update(user)
+    if not plugin.user_repo.adjust_balance(target_user_id, premium_currency_delta=-int(premium)):
+        yield event.plain_result("❌ 扣除的高级货币不能超过用户当前拥有数量")
+        return
     yield event.plain_result(f"✅ 成功扣除用户 {target_user_id} 的 {premium} 高级货币")
 
 
@@ -162,12 +165,8 @@ async def reward_all_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
     updated = 0
     for uid in user_ids:
-        user = plugin.user_repo.get_by_id(uid)
-        if not user:
-            continue
-        user.coins += amount_int
-        plugin.user_repo.update(user)
-        updated += 1
+        if plugin.user_repo.adjust_balance(uid, coins_delta=amount_int):
+            updated += 1
     yield event.plain_result(f"✅ 已向 {updated} 位用户每人发放 {amount_int} 金币")
 
 
@@ -190,12 +189,8 @@ async def reward_all_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
         return
     updated = 0
     for uid in user_ids:
-        user = plugin.user_repo.get_by_id(uid)
-        if not user:
-            continue
-        user.premium_currency += amount_int
-        plugin.user_repo.update(user)
-        updated += 1
+        if plugin.user_repo.adjust_balance(uid, premium_currency_delta=amount_int):
+            updated += 1
     yield event.plain_result(f"✅ 已向 {updated} 位用户每人发放 {amount_int} 高级货币")
 
 
@@ -217,18 +212,10 @@ async def deduct_all_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
     affected = 0
     total_deducted = 0
     for uid in user_ids:
-        user = plugin.user_repo.get_by_id(uid)
-        if not user:
-            continue
-        if user.coins <= 0:
-            continue
-        deduct = min(user.coins, amount_int)
-        if deduct <= 0:
-            continue
-        user.coins -= deduct
-        plugin.user_repo.update(user)
-        affected += 1
-        total_deducted += deduct
+        deduct = plugin.user_repo.deduct_balance_up_to(uid, amount_int, currency="coins")
+        if deduct:
+            affected += 1
+            total_deducted += deduct
     yield event.plain_result(
         f"✅ 已从 {affected} 位用户总计扣除 {total_deducted} 金币（每人至多 {amount_int}）"
     )
@@ -254,18 +241,10 @@ async def deduct_all_premium(plugin: "FishingPlugin", event: AstrMessageEvent):
     affected = 0
     total_deducted = 0
     for uid in user_ids:
-        user = plugin.user_repo.get_by_id(uid)
-        if not user:
-            continue
-        if user.premium_currency <= 0:
-            continue
-        deduct = min(user.premium_currency, amount_int)
-        if deduct <= 0:
-            continue
-        user.premium_currency -= deduct
-        plugin.user_repo.update(user)
-        affected += 1
-        total_deducted += deduct
+        deduct = plugin.user_repo.deduct_balance_up_to(uid, amount_int, currency="premium_currency")
+        if deduct:
+            affected += 1
+            total_deducted += deduct
     yield event.plain_result(
         f"✅ 已从 {affected} 位用户总计扣除 {total_deducted} 高级货币（每人至多 {amount_int}）"
     )
@@ -297,12 +276,11 @@ async def reward_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         yield event.plain_result(f"❌ 数量格式错误：{str(e)}")
         return
 
-    if (current_coins := plugin.user_service.get_user_currency(target_user_id)) is None:
+    current_coins = plugin.user_service.get_user_currency(target_user_id)
+    if not current_coins or not current_coins.get("success"):
         yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
-    if result := plugin.user_service.modify_user_coins(
-        target_user_id, int(current_coins.get("coins") + coins)
-    ):
+    if plugin.user_repo.adjust_balance(target_user_id, coins_delta=coins):
         yield event.plain_result(f"✅ 成功给用户 {target_user_id} 奖励 {coins} 金币")
     else:
         yield event.plain_result("❌ 出错啦！请稍后再试。")
@@ -330,15 +308,14 @@ async def deduct_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         yield event.plain_result("❌ 金币数量必须是数字，请检查后重试。")
         return
 
-    if (current_coins := plugin.user_service.get_user_currency(target_user_id)) is None:
+    current_coins = plugin.user_service.get_user_currency(target_user_id)
+    if not current_coins or not current_coins.get("success"):
         yield event.plain_result("❌ 找不到这位玩家，请确认对方已注册。")
         return
     if int(coins) > current_coins.get("coins"):
         yield event.plain_result("❌ 扣除的金币数量不能超过用户当前拥有的金币数量")
         return
-    if result := plugin.user_service.modify_user_coins(
-        target_user_id, int(current_coins.get("coins") - int(coins))
-    ):
+    if plugin.user_repo.adjust_balance(target_user_id, coins_delta=-int(coins)):
         yield event.plain_result(f"✅ 成功扣除用户 {target_user_id} 的 {coins} 金币")
     else:
         yield event.plain_result("❌ 出错啦！请稍后再试。")

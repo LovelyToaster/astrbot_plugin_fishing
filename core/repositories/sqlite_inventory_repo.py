@@ -1,4 +1,6 @@
+from ..utils import get_server_now, as_server_time
 import sqlite3
+from contextlib import nullcontext
 import threading
 from typing import Optional, List, Dict, Any, Set
 from datetime import datetime
@@ -9,7 +11,7 @@ from astrbot.api import logger
 # 导入抽象基类和领域模型
 from .abstract_repository import AbstractInventoryRepository
 from ..domain.models import UserFishInventoryItem, UserAquariumItem, UserRodInstance, UserAccessoryInstance, FishingZone, AquariumUpgrade, UserShowcaseItem
-from ..database.connection_manager import DatabaseConnectionManager
+from ..database.connection_manager import DatabaseConnectionManager, write_connection
 from ..utils import calculate_fish_unit_value, get_today
 
 
@@ -115,8 +117,8 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         )
 
     # --- Fish Inventory Methods ---
-    def get_fish_inventory(self, user_id: str) -> List[UserFishInventoryItem]:
-        with self._connection_manager.get_connection() as conn:
+    def get_fish_inventory(self, user_id: str, *, conn=None) -> List[UserFishInventoryItem]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT user_id, fish_id, quality_level, unit_value, quantity
@@ -151,8 +153,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         quantity: int = 1,
         quality_level: int = 0,
         unit_value: Optional[int] = None,
+        *, conn=None,
     ) -> None:
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             if quantity <= 0:
                 return
@@ -164,7 +167,6 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 ON CONFLICT(user_id, fish_id, quality_level, unit_value)
                 DO UPDATE SET quantity = quantity + excluded.quantity
             """, (user_id, fish_id, quality_level, int(unit_value), quantity))
-            conn.commit()
 
     def clear_fish_inventory(self, user_id: str, rarity: Optional[int] = None) -> None:
         with self._connection_manager.get_connection() as conn:
@@ -203,8 +205,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                             raise ValueError("装备状态已变化，请重试")
                 changed = conn.execute("""UPDATE users SET coins=COALESCE(coins,0)+?,
                     total_coins_earned=COALESCE(total_coins_earned,0)+?,
-                    premium_currency=COALESCE(premium_currency,0)+? WHERE user_id=?""",
-                    (coins, coins, premium, user_id)).rowcount
+                    premium_currency=COALESCE(premium_currency,0)+?,
+                    max_coins=MAX(COALESCE(max_coins,0),COALESCE(coins,0)+?) WHERE user_id=?""",
+                    (coins, coins, premium, coins, user_id)).rowcount
                 if changed != 1:
                     raise ValueError("找不到玩家资料")
                 fish_sold = sum(int(record["quantity"]) for record in records)
@@ -272,9 +275,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 raise # 向上抛出异常，让服务层处理
         return sold_value
 
-    def get_user_equipped_rod(self, user_id: str) -> Optional[UserRodInstance]:
+    def get_user_equipped_rod(self, user_id: str, *, conn=None) -> Optional[UserRodInstance]:
         """获取用户当前装备的钓竿实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_rods
@@ -283,9 +286,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             row = cursor.fetchone()
             return self._row_to_rod_instance(row) if row else None
 
-    def get_user_rod_instance_by_id(self, user_id: str, rod_instance_id: int) -> Optional[UserRodInstance]:
+    def get_user_rod_instance_by_id(self, user_id: str, rod_instance_id: int, *, conn=None) -> Optional[UserRodInstance]:
         """根据用户ID和钓竿实例ID获取特定的钓竿实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_rods
@@ -467,9 +470,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             conn.commit()
             return True
 
-    def get_user_accessory_instance_by_id(self, user_id: str, accessory_instance_id: int) -> Optional[UserAccessoryInstance]:
+    def get_user_accessory_instance_by_id(self, user_id: str, accessory_instance_id: int, *, conn=None) -> Optional[UserAccessoryInstance]:
         """根据用户ID和配件实例ID获取特定的配件实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_accessories
@@ -478,9 +481,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             row = cursor.fetchone()
             return self._row_to_accessory_instance(row) if row else None
 
-    def get_user_equipped_accessory(self, user_id: str) -> Optional[UserAccessoryInstance]:
+    def get_user_equipped_accessory(self, user_id: str, *, conn=None) -> Optional[UserAccessoryInstance]:
         """获取用户当前装备的配件实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_accessories
@@ -489,11 +492,11 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             row = cursor.fetchone()
             return self._row_to_accessory_instance(row) if row else None
 
-    def set_equipment_status(self, user_id: str, rod_instance_id: Optional[int] = None, accessory_instance_id: Optional[int] = None) -> None:
+    def set_equipment_status(self, user_id: str, rod_instance_id: Optional[int] = None, accessory_instance_id: Optional[int] = None, *, conn=None) -> None:
         """
         设置用户的装备状态。
         """
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             # 重置所有装备状态
             cursor.execute("""
@@ -515,7 +518,6 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                     WHERE accessory_instance_id = ? AND user_id = ? AND is_in_showcase = 0
                 """, (accessory_instance_id, user_id))
 
-            conn.commit()
 
 
     def get_user_disposable_baits(self, user_id: str) -> List[int]:
@@ -544,12 +546,12 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             """, (user_id,))
             return [row["title_id"] for row in cursor.fetchall()]
 
-    def get_random_bait(self, user_id: str) -> Optional[int]:
+    def get_random_bait(self, user_id: str, *, conn=None) -> Optional[int]:
         """
         从用户的诱饵库存中随机获取一个可用的诱饵ID。
         如果没有可用诱饵，则返回None。
         """
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT bait_id FROM user_bait_inventory
@@ -560,15 +562,15 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             return row["bait_id"] if row else None
 
     # --- Bait Inventory Methods ---
-    def get_user_bait_inventory(self, user_id: str) -> Dict[int, int]:
-        with self._connection_manager.get_connection() as conn:
+    def get_user_bait_inventory(self, user_id: str, *, conn=None) -> Dict[int, int]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT bait_id, quantity FROM user_bait_inventory WHERE user_id = ?", (user_id,))
             return {row["bait_id"]: row["quantity"] for row in cursor.fetchall()}
 
-    def update_bait_quantity(self, user_id: str, bait_id: int, delta: int) -> None:
+    def update_bait_quantity(self, user_id: str, bait_id: int, delta: int, *, conn=None) -> None:
         """更新用户诱饵库存中特定诱饵的数量（可增可减），并确保数量不小于0。"""
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO user_bait_inventory (user_id, bait_id, quantity)
@@ -577,11 +579,10 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             """, (user_id, bait_id, delta, delta))
             # 删除数量为0的行，保持数据整洁
             cursor.execute("DELETE FROM user_bait_inventory WHERE user_id = ? AND quantity <= 0", (user_id,))
-            conn.commit()
 
     # --- Item Inventory Methods ---
-    def get_user_item_inventory(self, user_id: str) -> Dict[int, int]:
-        with self._connection_manager.get_connection() as conn:
+    def get_user_item_inventory(self, user_id: str, *, conn=None) -> Dict[int, int]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT item_id, quantity FROM user_items WHERE user_id = ?", (user_id,))
             return {row["item_id"]: row["quantity"] for row in cursor.fetchall()}
@@ -590,13 +591,13 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         """为用户添加指定数量的道具。"""
         self.update_item_quantity(user_id, item_id, quantity)
 
-    def decrease_item_quantity(self, user_id: str, item_id: int, quantity: int) -> None:
+    def decrease_item_quantity(self, user_id: str, item_id: int, quantity: int, *, conn=None) -> None:
         """减少用户道具库存中特定道具的数量。"""
-        self.update_item_quantity(user_id, item_id, -quantity)
+        self.update_item_quantity(user_id, item_id, -quantity, conn=conn)
 
-    def update_item_quantity(self, user_id: str, item_id: int, delta: int) -> None:
+    def update_item_quantity(self, user_id: str, item_id: int, delta: int, *, conn=None) -> None:
         """更新用户道具库存中特定道具的数量（可增可减），并确保数量不小于0。"""
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -607,72 +608,67 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 (user_id, item_id, delta, delta),
             )
             cursor.execute("DELETE FROM user_items WHERE user_id = ? AND quantity <= 0", (user_id,))
-            conn.commit()
 
 
     # --- Rod Inventory Methods ---
-    def get_user_rod_instances(self, user_id: str) -> List[UserRodInstance]:
-        with self._connection_manager.get_connection() as conn:
+    def get_user_rod_instances(self, user_id: str, *, conn=None) -> List[UserRodInstance]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM user_rods WHERE user_id = ?", (user_id,))
             return [self._row_to_rod_instance(row) for row in cursor.fetchall()]
 
-    def  add_rod_instance(self, user_id: str, rod_id: int, durability: Optional[int], refine_level:int = 1) -> UserRodInstance:
-        with self._connection_manager.get_connection() as conn:
+    def  add_rod_instance(self, user_id: str, rod_id: int, durability: Optional[int], refine_level:int = 1, *, conn=None) -> UserRodInstance:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
-            now = datetime.now()
+            now = get_server_now()
             cursor.execute("""
                 INSERT INTO user_rods (user_id, rod_id, current_durability, obtained_at, refine_level, is_equipped, is_locked)
                 VALUES (?, ?, ?, ?, ?, 0, 0)
             """, (user_id, rod_id, durability, now, refine_level))
             instance_id = cursor.lastrowid
-            conn.commit()
             return UserRodInstance(
                 rod_instance_id=instance_id, user_id=user_id, rod_id=rod_id,
                 is_equipped=False, obtained_at=now, current_durability=durability, refine_level=refine_level, is_locked=False
             )
 
-    def delete_rod_instance(self, rod_instance_id: int) -> None:
-        with self._connection_manager.get_connection() as conn:
+    def delete_rod_instance(self, rod_instance_id: int, *, conn=None) -> None:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "DELETE FROM user_showcase WHERE item_type = 'rod' AND instance_id = ?",
                 (rod_instance_id,),
             )
             cursor.execute("DELETE FROM user_rods WHERE rod_instance_id = ?", (rod_instance_id,))
-            conn.commit()
 
     # --- Accessory Inventory Methods ---
-    def get_user_accessory_instances(self, user_id: str) -> List[UserAccessoryInstance]:
-        with self._connection_manager.get_connection() as conn:
+    def get_user_accessory_instances(self, user_id: str, *, conn=None) -> List[UserAccessoryInstance]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM user_accessories WHERE user_id = ?", (user_id,))
             return [self._row_to_accessory_instance(row) for row in cursor.fetchall()]
 
-    def add_accessory_instance(self, user_id: str, accessory_id: int, refine_level: int = 1) -> UserAccessoryInstance:
-        with self._connection_manager.get_connection() as conn:
+    def add_accessory_instance(self, user_id: str, accessory_id: int, refine_level: int = 1, *, conn=None) -> UserAccessoryInstance:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
-            now = datetime.now()
+            now = get_server_now()
             cursor.execute("""
                 INSERT INTO user_accessories (user_id, accessory_id, obtained_at, refine_level, is_equipped, is_locked)
                 VALUES (?, ?, ?, ?, 0, 0)
             """, (user_id, accessory_id, now, refine_level))
             instance_id = cursor.lastrowid
-            conn.commit()
             return UserAccessoryInstance(
                 accessory_instance_id=instance_id, user_id=user_id, accessory_id=accessory_id,
                 is_equipped=False, obtained_at=now, refine_level=refine_level, is_locked=False
             )
 
-    def delete_accessory_instance(self, accessory_instance_id: int) -> None:
-        with self._connection_manager.get_connection() as conn:
+    def delete_accessory_instance(self, accessory_instance_id: int, *, conn=None) -> None:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "DELETE FROM user_showcase WHERE item_type = 'accessory' AND instance_id = ?",
                 (accessory_instance_id,),
             )
             cursor.execute("DELETE FROM user_accessories WHERE accessory_instance_id = ?", (accessory_instance_id,))
-            conn.commit()
             
     def update_fish_quantity(
         self,
@@ -681,16 +677,17 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         delta: int,
         quality_level: int = 0,
         unit_value: Optional[int] = None,
+        *, conn=None,
     ) -> None:
         """更新鱼塘数量；未指定单价时按单价升序从多个批次扣除。"""
         if delta == 0:
             return
         if delta > 0:
-            self.add_fish_to_inventory(user_id, fish_id, delta, quality_level, unit_value)
+            self.add_fish_to_inventory(user_id, fish_id, delta, quality_level, unit_value, conn=conn)
             return
 
         remaining = -delta
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             if unit_value is not None:
                 cursor.execute("""
@@ -716,11 +713,10 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                     remaining -= deduct
 
             cursor.execute("DELETE FROM user_fish_inventory WHERE user_id = ? AND quantity <= 0", (user_id,))
-            conn.commit()
 
-    def get_zone_by_id(self, zone_id: int) -> FishingZone:
+    def get_zone_by_id(self, zone_id: int, *, conn=None) -> FishingZone:
         """根据ID获取钓鱼区域信息"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM fishing_zones WHERE id = ?", (zone_id,))
             row = cursor.fetchone()
@@ -744,11 +740,11 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                         # 空字符串或None都设为None
                         row_dict[key] = None
                 zone = FishingZone(**row_dict)
-                zone.specific_fish_ids = self.get_specific_fish_ids_for_zone(zone.id)
+                zone.specific_fish_ids = self.get_specific_fish_ids_for_zone(zone.id, conn=conn)
                 return zone
             else:
                 raise ValueError(f"钓鱼区域ID {zone_id} 不存在。")
-    def update_fishing_zone(self, zone: FishingZone) -> None:
+    def update_fishing_zone(self, zone: FishingZone, *, conn=None) -> None:
         """更新钓鱼区域信息（写新字段，同步回写旧字段）"""
         # 新字段兜底
         quota_per_cycle = zone.rare_fish_quota_per_cycle if zone.rare_fish_quota_per_cycle is not None else zone.daily_rare_fish_quota
@@ -761,7 +757,7 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             else:
                 last_reset_at_str = str(zone.rare_fish_quota_last_reset_at)
 
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE fishing_zones
@@ -783,11 +779,10 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 last_reset_at_str,
                 zone.id
             ))
-            conn.commit()
 
-    def get_all_zones(self) -> List[FishingZone]:
+    def get_all_zones(self, *, conn=None) -> List[FishingZone]:
         """获取所有钓鱼区域信息"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM fishing_zones")
             
@@ -814,9 +809,27 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                         row_dict[key] = None
                 zone = FishingZone(**row_dict)
                 # 加载限定鱼
-                zone.specific_fish_ids = self.get_specific_fish_ids_for_zone(zone.id)
+                zone.specific_fish_ids = self.get_specific_fish_ids_for_zone(zone.id, conn=conn)
                 zones.append(zone)
             return zones
+
+    def reset_fishing_zone_quotas(self, period_start):
+        """只重置新周期计数，不覆盖管理员配置或并发钓获。"""
+        from ..utils import DATETIME_FORMAT
+        reset_count = updated_count = 0
+        with self._connection_manager.write_transaction() as conn:
+            for zone in self.get_all_zones(conn=conn):
+                if zone.rare_fish_quota_last_reset_at == period_start:
+                    continue
+                quota = zone.rare_fish_quota_per_cycle
+                reset = quota > 0
+                conn.execute("""UPDATE fishing_zones SET rare_fish_quota_last_reset_at=?,
+                    rare_fish_caught_this_cycle=CASE WHEN ? THEN 0 ELSE rare_fish_caught_this_cycle END,
+                    rare_fish_caught_today=CASE WHEN ? THEN 0 ELSE rare_fish_caught_today END
+                    WHERE id=?""", (period_start.strftime(DATETIME_FORMAT), reset, reset, zone.id))
+                reset_count += int(reset)
+                updated_count += 1
+        return reset_count, updated_count
 
     def update_zone_configs(self, zone_id: int, configs: str) -> None:
         with self._connection_manager.get_connection() as conn:
@@ -896,8 +909,8 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             cursor.execute("DELETE FROM fishing_zones WHERE id = ?", (zone_id,))
             conn.commit()
 
-    def get_specific_fish_ids_for_zone(self, zone_id: int) -> List[int]:
-        with self._connection_manager.get_connection() as conn:
+    def get_specific_fish_ids_for_zone(self, zone_id: int, *, conn=None) -> List[int]:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT fish_id FROM zone_fish_mapping WHERE zone_id = ?", (zone_id,))
             return [row[0] for row in cursor.fetchall()]
@@ -917,16 +930,15 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                                    [(zone_id, fish_id) for fish_id in fish_ids])
             conn.commit()
 
-    def update_rod_instance(self, rod_instance: UserRodInstance):
+    def update_rod_instance(self, rod_instance: UserRodInstance, *, conn=None):
         """更新钓竿实例信息"""
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE user_rods
                 SET rod_id = ?, is_equipped = ?, current_durability = ?, refine_level = ?, is_locked = ?
                 WHERE rod_instance_id = ? AND user_id = ?
             """, (rod_instance.rod_id, rod_instance.is_equipped, rod_instance.current_durability, rod_instance.refine_level, rod_instance.is_locked, rod_instance.rod_instance_id, rod_instance.user_id))
-            conn.commit()
 
     @staticmethod
     def _record_achievement_refinement(cursor, user_id):
@@ -934,47 +946,50 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             VALUES (?, 'refine_success', 1) ON CONFLICT(user_id,metric)
             DO UPDATE SET value=value+1""", (user_id,))
 
-    def transfer_rod_instance_ownership(self, rod_instance_id: int, new_user_id: str) -> None:
-        """转移鱼竿实例所有权"""
-        with self._connection_manager.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # 确保目标用户存在（特别是系统用户如"MARKET"）
-            cursor.execute("SELECT 1 FROM users WHERE user_id = ?", (new_user_id,))
-            if cursor.fetchone() is None:
-                # 如果目标用户不存在，创建一个系统用户
-                if new_user_id == "MARKET":
-                    cursor.execute("""
-                        INSERT INTO users (user_id, nickname, coins, premium_currency, created_at)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (new_user_id, "[系统-市场托管]", 0, 0, datetime.now()))
-                    logger.info(f"自动创建系统用户: {new_user_id}")
-                else:
-                    raise ValueError(f"目标用户 {new_user_id} 不存在")
-            
-            cursor.execute(
-                "DELETE FROM user_showcase WHERE item_type = 'rod' AND instance_id = ?",
-                (rod_instance_id,),
-            )
-            cursor.execute("""
-                UPDATE user_rods
-                SET user_id = ?, is_equipped = 0, is_in_showcase = 0, is_locked = 0
-                WHERE rod_instance_id = ?
-            """, (new_user_id, rod_instance_id))
-            conn.commit()
+    def transfer_rod_instance_ownership(
+        self, rod_instance_id: int, new_user_id: str, *, expected_owner=None, conn=None,
+    ) -> None:
+        self._transfer_equipment("rod", rod_instance_id, new_user_id, expected_owner, conn)
 
-    def update_accessory_instance(self, accessory_instance: UserAccessoryInstance):
+    def _transfer_equipment(self, item_type, instance_id, new_user_id, expected_owner, conn):
+        table, id_column = (
+            ("user_rods", "rod_instance_id") if item_type == "rod"
+            else ("user_accessories", "accessory_instance_id")
+        )
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
+            if conn.execute("SELECT 1 FROM users WHERE user_id = ?", (new_user_id,)).fetchone() is None:
+                if new_user_id != "MARKET":
+                    raise ValueError(f"目标用户 {new_user_id} 不存在")
+                conn.execute(
+                    "INSERT INTO users (user_id, nickname, coins, premium_currency, created_at) VALUES (?, ?, 0, 0, ?)",
+                    (new_user_id, "[系统-市场托管]", get_server_now()),
+                )
+
+            sql = f"""UPDATE {table}
+                      SET user_id = ?, is_equipped = 0, is_in_showcase = 0, is_locked = 0
+                      WHERE {id_column} = ?"""
+            params = (new_user_id, instance_id)
+            if expected_owner is not None:
+                sql += " AND user_id = ?"
+                params += (expected_owner,)
+            if conn.execute(sql, params).rowcount != 1:
+                raise ValueError("装备不存在或托管所有权已变化")
+            conn.execute(
+                "DELETE FROM user_showcase WHERE item_type = ? AND instance_id = ?",
+                (item_type, instance_id),
+            )
+
+    def update_accessory_instance(self, accessory_instance: UserAccessoryInstance, *, conn=None):
         """更新配件实例信息"""
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE user_accessories
                 SET accessory_id = ?, is_equipped = ?, refine_level = ?, is_locked = ?
                 WHERE accessory_instance_id = ? AND user_id = ?
             """, (accessory_instance.accessory_id, accessory_instance.is_equipped, accessory_instance.refine_level, accessory_instance.is_locked, accessory_instance.accessory_instance_id, accessory_instance.user_id))
-            conn.commit()
 
-    def complete_refinement(self, user_id, instance, candidate, cost, item_type, old_level):
+    def complete_refinement(self, user_id, instance, candidate, cost, item_type, old_level, *, conn=None):
         """Commit the equipment, material, cost and success counter together."""
         if item_type not in ("rod", "accessory"):
             raise ValueError("无效的装备类型")
@@ -984,66 +999,36 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         instance_id, candidate_id = getattr(instance, key), getattr(candidate, key)
         if instance_id == candidate_id or cost < 0:
             raise ValueError("无效的精炼材料或费用")
-        with self._connection_manager.get_connection() as conn:
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                cur = conn.cursor()
-                cur.execute("UPDATE users SET coins=coins-? WHERE user_id=? AND coins>=?", (cost, user_id, cost))
-                if cur.rowcount != 1:
-                    raise ValueError("精炼金币不足或用户不存在")
-                if item_type == "rod":
-                    cur.execute("""UPDATE user_rods SET refine_level=?,current_durability=?
-                        WHERE rod_instance_id=? AND user_id=? AND refine_level=?""",
-                        (instance.refine_level, instance.current_durability, instance_id, user_id, old_level))
-                else:
-                    cur.execute("""UPDATE user_accessories SET refine_level=?
-                        WHERE accessory_instance_id=? AND user_id=? AND refine_level=?""",
-                        (instance.refine_level, instance_id, user_id, old_level))
-                if cur.rowcount != 1:
-                    raise ValueError("精炼装备状态已变化")
-                cur.execute("DELETE FROM user_showcase WHERE item_type=? AND instance_id=?", (item_type, candidate_id))
-                cur.execute("DELETE FROM {} WHERE {}=? AND user_id=? AND {}=?".format(table, key, template_key),
-                            (candidate_id, user_id, getattr(instance, template_key)))
-                if cur.rowcount != 1:
-                    raise ValueError("精炼材料状态已变化")
-                self._record_achievement_refinement(cur, user_id)
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+        with (nullcontext(conn) if conn is not None else self._connection_manager.write_transaction()) as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE users SET coins=coins-? WHERE user_id=? AND coins>=?", (cost, user_id, cost))
+            if cur.rowcount != 1:
+                raise ValueError("精炼金币不足或用户不存在")
+            if item_type == "rod":
+                cur.execute("""UPDATE user_rods SET refine_level=?,current_durability=?
+                    WHERE rod_instance_id=? AND user_id=? AND refine_level=? AND COALESCE(is_in_showcase,0)=0""",
+                    (instance.refine_level, instance.current_durability, instance_id, user_id, old_level))
+            else:
+                cur.execute("""UPDATE user_accessories SET refine_level=?
+                    WHERE accessory_instance_id=? AND user_id=? AND refine_level=? AND COALESCE(is_in_showcase,0)=0""",
+                    (instance.refine_level, instance_id, user_id, old_level))
+            if cur.rowcount != 1:
+                raise ValueError("精炼装备状态已变化")
+            cur.execute("DELETE FROM user_showcase WHERE item_type=? AND instance_id=?", (item_type, candidate_id))
+            cur.execute("DELETE FROM {} WHERE {}=? AND user_id=? AND {}=? AND is_equipped=0 AND is_locked=0 AND COALESCE(is_in_showcase,0)=0".format(table, key, template_key),
+                        (candidate_id, user_id, getattr(instance, template_key)))
+            if cur.rowcount != 1:
+                raise ValueError("精炼材料状态已变化")
+            self._record_achievement_refinement(cur, user_id)
 
-    def transfer_accessory_instance_ownership(self, accessory_instance_id: int, new_user_id: str) -> None:
-        """转移饰品实例所有权"""
-        with self._connection_manager.get_connection() as conn:
-            cursor = conn.cursor()
-            
-            # 确保目标用户存在（特别是系统用户如"MARKET"）
-            cursor.execute("SELECT 1 FROM users WHERE user_id = ?", (new_user_id,))
-            if cursor.fetchone() is None:
-                # 如果目标用户不存在，创建一个系统用户
-                if new_user_id == "MARKET":
-                    cursor.execute("""
-                        INSERT INTO users (user_id, nickname, coins, premium_currency, created_at)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (new_user_id, "[系统-市场托管]", 0, 0, datetime.now()))
-                    logger.info(f"自动创建系统用户: {new_user_id}")
-                else:
-                    raise ValueError(f"目标用户 {new_user_id} 不存在")
-            
-            cursor.execute(
-                "DELETE FROM user_showcase WHERE item_type = 'accessory' AND instance_id = ?",
-                (accessory_instance_id,),
-            )
-            cursor.execute("""
-                UPDATE user_accessories
-                SET user_id = ?, is_equipped = 0, is_in_showcase = 0, is_locked = 0
-                WHERE accessory_instance_id = ?
-            """, (new_user_id, accessory_instance_id))
-            conn.commit()
+    def transfer_accessory_instance_ownership(
+        self, accessory_instance_id: int, new_user_id: str, *, expected_owner=None, conn=None,
+    ) -> None:
+        self._transfer_equipment("accessory", accessory_instance_id, new_user_id, expected_owner, conn)
 
-    def get_same_rod_instances(self, user_id: int, rod_id: str) -> List[UserRodInstance]:
+    def get_same_rod_instances(self, user_id: int, rod_id: str, *, conn=None) -> List[UserRodInstance]:
         """获取用户所有相同类型的钓竿实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_rods
@@ -1051,9 +1036,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             """, (user_id, rod_id))
             return [self._row_to_rod_instance(row) for row in cursor.fetchall()]
 
-    def get_same_accessory_instances(self, user_id: int, accessory_id: str) -> List[UserAccessoryInstance]:
+    def get_same_accessory_instances(self, user_id: int, accessory_id: str, *, conn=None) -> List[UserAccessoryInstance]:
         """获取用户所有相同类型的配件实例"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM user_accessories
@@ -1062,9 +1047,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             return [self._row_to_accessory_instance(row) for row in cursor.fetchall()]
 
     # --- 水族箱相关方法 ---
-    def get_aquarium_inventory(self, user_id: str) -> List[UserAquariumItem]:
+    def get_aquarium_inventory(self, user_id: str, *, conn=None) -> List[UserAquariumItem]:
         """获取用户水族箱中的鱼"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT user_id, fish_id, quality_level, unit_value, quantity, added_at
@@ -1100,9 +1085,10 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         quantity: int = 1,
         quality_level: int = 0,
         unit_value: Optional[int] = None,
+        *, conn=None,
     ) -> None:
         """向用户水族箱添加鱼"""
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             if quantity <= 0:
                 return
@@ -1114,7 +1100,6 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 ON CONFLICT(user_id, fish_id, quality_level, unit_value) DO UPDATE SET
                     quantity = quantity + excluded.quantity
             """, (user_id, fish_id, quality_level, int(unit_value), quantity))
-            conn.commit()
 
     def remove_fish_from_aquarium(
         self,
@@ -1123,11 +1108,12 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         quantity: int = 1,
         quality_level: int = 0,
         unit_value: Optional[int] = None,
+        *, conn=None,
     ) -> None:
         """从用户水族箱移除鱼
         Raises InsufficientFishQuantityError if not enough fish to remove.
         """
-        with self._connection_manager.get_connection() as conn:
+        with write_connection(self._connection_manager.get_connection, conn) as conn:
             cursor = conn.cursor()
             if unit_value is not None:
                 cursor.execute("""
@@ -1169,7 +1155,6 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 DELETE FROM user_aquarium
                 WHERE user_id = ? AND fish_id = ? AND quality_level = ? AND quantity <= 0
             """, (user_id, fish_id, quality_level))
-            conn.commit()
 
     def update_aquarium_fish_quantity(
         self,
@@ -1178,12 +1163,13 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
         delta: int,
         quality_level: int = 0,
         unit_value: Optional[int] = None,
+        *, conn=None,
     ) -> None:
         """更新用户水族箱中鱼的数量"""
         if delta > 0:
-            self.add_fish_to_aquarium(user_id, fish_id, delta, quality_level, unit_value)
+            self.add_fish_to_aquarium(user_id, fish_id, delta, quality_level, unit_value, conn=conn)
         elif delta < 0:
-            self.remove_fish_from_aquarium(user_id, fish_id, -delta, quality_level, unit_value)
+            self.remove_fish_from_aquarium(user_id, fish_id, -delta, quality_level, unit_value, conn=conn)
 
     def clear_aquarium_inventory(self, user_id: str, rarity: Optional[int] = None) -> None:
         """清空用户水族箱"""
@@ -1200,9 +1186,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 """, (user_id, rarity))
             conn.commit()
 
-    def get_aquarium_total_count(self, user_id: str) -> int:
+    def get_aquarium_total_count(self, user_id: str, *, conn=None) -> int:
         """获取用户水族箱中鱼的总数量"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT SUM(quantity) FROM user_aquarium WHERE user_id = ?
@@ -1265,52 +1251,23 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                     results[fish_id] = 0
             return results
 
-    def deduct_fish_smart(self, user_id: str, fish_id: int, quantity: int, quality_level: int = 0) -> None:
-        """
-        智能扣除指定品质的鱼类：优先从鱼塘扣除，不足时从水族箱扣除。
-        """
-        with self._connection_manager.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("BEGIN TRANSACTION")
-            try:
-                # 1. 获取鱼塘中特定品质鱼的总数量（库存现在可能拆成多个单价批次）
-                cursor.execute("""
-                    SELECT COALESCE(SUM(quantity), 0) AS quantity
-                    FROM user_fish_inventory
-                    WHERE user_id = ? AND fish_id = ? AND quality_level = ?
-                """, (user_id, fish_id, quality_level))
-                pond_row = cursor.fetchone()
-                pond_count = pond_row['quantity'] if pond_row else 0
-                
-                remaining_qty = quantity
-                
-                # 2. 优先从鱼塘扣除
-                if pond_count > 0:
-                    deduct_from_pond = min(pond_count, remaining_qty)
-                    if deduct_from_pond > 0:
-                        # 未指定单价时按批次扣除，保持总数量正确。
-                        self.update_fish_quantity(user_id, fish_id, -deduct_from_pond, quality_level)
-                        remaining_qty -= deduct_from_pond
-                
-                # 3. 如果还需要更多，从水族箱扣除
-                if remaining_qty > 0:
-                    # 调用现有的 update_aquarium_fish_quantity 方法来处理扣除
-                    try:
-                        self.update_aquarium_fish_quantity(user_id, fish_id, -remaining_qty, quality_level)
-                    except InsufficientFishQuantityError:
-                        raise ValueError(
-                            f"逻辑错误：用户 {user_id} 的鱼类 {fish_id} (品质 {quality_level}) "
-                            f"总数不足以扣除 {quantity}，但在扣除阶段发现不足。"
-                        )
+    def deduct_fish_smart(self, user_id: str, fish_id: int, quantity: int, quality_level: int = 0, *, conn=None) -> None:
+        """Deduct fish from the pond first, then the aquarium, as one write."""
+        with (nullcontext(conn) if conn is not None else self._connection_manager.write_transaction()) as conn:
+            pond_count = conn.execute(
+                """SELECT COALESCE(SUM(quantity), 0) FROM user_fish_inventory
+                   WHERE user_id = ? AND fish_id = ? AND quality_level = ?""",
+                (user_id, fish_id, quality_level),
+            ).fetchone()[0]
+            from_pond = min(pond_count, quantity)
+            if from_pond > 0:
+                self.update_fish_quantity(user_id, fish_id, -from_pond, quality_level, conn=conn)
+            if quantity > from_pond:
+                self.remove_fish_from_aquarium(user_id, fish_id, quantity - from_pond, quality_level, conn=conn)
 
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-    def get_aquarium_upgrades(self) -> List[AquariumUpgrade]:
+    def get_aquarium_upgrades(self, *, conn=None) -> List[AquariumUpgrade]:
         """获取所有水族箱升级配置"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT upgrade_id, level, capacity, cost_coins, cost_premium, description, created_at
@@ -1319,9 +1276,9 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
             """)
             return [self._row_to_aquarium_upgrade(row) for row in cursor.fetchall()]
 
-    def get_aquarium_upgrade_by_level(self, level: int) -> Optional[AquariumUpgrade]:
+    def get_aquarium_upgrade_by_level(self, level: int, *, conn=None) -> Optional[AquariumUpgrade]:
         """根据等级获取水族箱升级配置"""
-        with self._connection_manager.get_connection() as conn:
+        with (nullcontext(conn) if conn is not None else self._connection_manager.get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT upgrade_id, level, capacity, cost_coins, cost_premium, description, created_at

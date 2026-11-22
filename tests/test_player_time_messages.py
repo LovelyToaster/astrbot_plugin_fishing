@@ -57,7 +57,7 @@ class PlayerTimeMessageTests(unittest.TestCase):
                                                timeout_seconds=timeout)
             service.item_template_repo.get_all_items = lambda: [
                 SimpleNamespace(item_id=1, name="逆转天平", effect_type="WOF_PROTECTION")]
-            service.inventory_repo.get_user_item_inventory = lambda _: {1: 1}
+            service.inventory_repo.get_user_item_inventory = lambda _, **kwargs: {1: 1}
             with patch(GAME_SERVICE_MODULE + ".get_now", return_value=now), \
                     patch(GAME_SERVICE_MODULE + ".random.random", return_value=1):
                 result = service.continue_wheel_of_fate("player")

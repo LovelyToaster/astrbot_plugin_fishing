@@ -52,7 +52,7 @@ class NineStarFishingTests(unittest.TestCase):
     def test_equipment_species_reroll_selects_higher_value_same_star(self):
         low, high = Fish(1, "便宜鱼", 3, 50, 10, 10), Fish(2, "贵鱼", 3, 100, 10, 10)
         service, _, _, _ = make_service(None, [low, high], [0, 0, 1, 0, 0, 0])
-        service.inventory_repo.get_user_equipped_rod = lambda _: SimpleNamespace(rod_id=1, refine_level=1)
+        service.inventory_repo.get_user_equipped_rod = lambda _, **kwargs: SimpleNamespace(rod_id=1, refine_level=1)
         service.item_template_repo.get_rod_by_id = lambda _: SimpleNamespace(
             rarity=9, bonus_fish_quality_modifier=1, bonus_fish_quantity_modifier=1,
             bonus_rare_fish_chance=0, bonus_species_reroll_chance=1)

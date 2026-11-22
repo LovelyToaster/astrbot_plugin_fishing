@@ -4,13 +4,48 @@ from datetime import datetime, date, timedelta, timezone
 from typing import List, Tuple, Any
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+GAME_TIMEZONE = timezone(timedelta(hours=8))
+SERVER_TIMEZONE = timezone(timedelta(hours=-8))
 
 # 获取当前的UTC+8时间
 def get_now() -> datetime:
-    return datetime.now(timezone(timedelta(hours=8)))
+    return datetime.now(GAME_TIMEZONE)
+
+def as_game_time(value, *, naive=False, source_timezone=GAME_TIMEZONE):
+    """换算到 UTC+8；无偏移值按调用方指定的原始时区解释。"""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=source_timezone)
+    else:
+        value = value.astimezone(GAME_TIMEZONE)
+    return value.replace(tzinfo=None) if naive else value
+
+
+def get_naive_now():
+    """UTC+8 业务字段需要无时区值时，仍从统一业务时钟取值。"""
+    return as_game_time(get_now(), naive=True)
+
+
+def as_server_time(value, *, naive=True):
+    """旧服务器无时区字段按已确认的 UTC-8 解释，保持其存储格式。"""
+    value = as_game_time(value, source_timezone=SERVER_TIMEZONE)
+    if value is None:
+        return None
+    value = value.astimezone(SERVER_TIMEZONE)
+    return value.replace(tzinfo=None) if naive else value
+
+
+def get_server_now():
+    return as_server_time(get_now())
+
 
 def get_today() -> date:
-    return get_now().date()
+    return as_game_time(get_now()).date()
 
 def format_remaining_time(seconds: float) -> str:
     """向上取整剩余冷却，避免尚未到期时显示为零。"""
@@ -27,24 +62,24 @@ def format_remaining_time(seconds: float) -> str:
     return "".join(parts)
 
 
-def get_last_reset_time(reset_hour: int = 0) -> datetime:
+def get_last_reset_time(reset_hour: int = 0, *, now=None) -> datetime:
     """
     获取最近一次刷新时间点
-    
+
     Args:
         reset_hour: 每日刷新的小时数（0-23），默认为0表示0点刷新
-    
+
     Returns:
         最近一次刷新的时间点（datetime对象）
-    
+
     Example:
         如果 reset_hour=6，当前时间是今天8点，返回今天6点
         如果 reset_hour=6，当前时间是今天5点，返回昨天6点
     """
-    now = get_now()
+    now = get_now() if now is None else now
     # 创建今天的刷新时间点
     today_reset = now.replace(hour=reset_hour, minute=0, second=0, microsecond=0)
-    
+
     # 如果当前时间已经过了今天的刷新时间点，返回今天的刷新时间点
     if now >= today_reset:
         return today_reset
@@ -84,7 +119,7 @@ def calculate_after_refine(before_value: float, refine_level: int, rarity: int =
     """
     计算经过精炼后的值
     根据装备稀有度使用不同的精炼加成比例
-    
+
     精炼加成比例：
     - 1-2★装备: 15%/级 (让低星装备有更多成长空间)
     - 3★装备: 15%/级
@@ -92,12 +127,12 @@ def calculate_after_refine(before_value: float, refine_level: int, rarity: int =
     - 5★装备: 8%/级
     - 6★装备: 5%/级
     - 7★+装备: 3%/级
-    
+
     Args:
         before_value: 精炼前的值
         refine_level: 精炼等级 (1-10)
         rarity: 装备稀有度 (如果不提供则使用默认10%)
-    
+
     Returns:
         精炼后的值
     """
@@ -116,11 +151,11 @@ def calculate_after_refine(before_value: float, refine_level: int, rarity: int =
             bonus_per_level = 0.05  # 5%/级
         else:  # 7星+
             bonus_per_level = 0.03  # 3%/级
-    
+
     # 计算总加成
     effective_refine_level = refine_level - 1 if refine_level <= 10 else 9
     total_bonus = bonus_per_level * effective_refine_level
-    
+
     # 应用加成
     if before_value < 1:
         return before_value * (1 + total_bonus)
@@ -163,14 +198,15 @@ def calculate_fish_unit_value(base_value: int, quality_level: int = 0, coins_cha
     return base_unit
 
 
-def get_user_coins_chance_by_repo(inventory_repo, item_template_repo, user_id: str) -> float:
+def get_user_coins_chance_by_repo(inventory_repo, item_template_repo, user_id: str, *, conn=None) -> float:
     """
     通过库存与模板仓储获取用户的金币加成比例（如 0.3 代表 +30%）。
     """
     if not inventory_repo or not item_template_repo or not user_id:
         return 0.0
     try:
-        equipped_acc = inventory_repo.get_user_equipped_accessory(user_id)
+        equipped_acc = (inventory_repo.get_user_equipped_accessory(user_id, conn=conn)
+                        if conn is not None else inventory_repo.get_user_equipped_accessory(user_id))
         if not equipped_acc:
             return 0.0
         acc_template = item_template_repo.get_accessory_by_id(equipped_acc.accessory_id)
@@ -186,4 +222,4 @@ def get_user_coins_chance_by_repo(inventory_repo, item_template_repo, user_id: s
         )
         return max(0.0, refined_coin_mod - 1.0)
     except Exception:
-        return 0.0
+        return 0.0

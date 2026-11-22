@@ -1,3 +1,5 @@
+from ..database.connections import open_database_connection
+from ..database.connection_manager import write_connection
 import sqlite3
 import json
 import threading
@@ -20,12 +22,26 @@ class SqliteStatisticsRepository:
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
+
+    def claim_report_delivery(self, period: str, slot: datetime) -> bool:
+        with self._get_connection() as conn:
+            return conn.execute(
+                """INSERT INTO scheduled_report_deliveries VALUES (?, ?, 'pending')
+                   ON CONFLICT (report_kind, scheduled_at) DO NOTHING""",
+                (period, slot.isoformat()),
+            ).rowcount == 1
+
+    def finish_report_delivery(self, period: str, slot: datetime, status: str) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """UPDATE scheduled_report_deliveries SET status = ?
+                   WHERE report_kind = ? AND scheduled_at = ? AND status = 'pending'""",
+                (status, period, slot.isoformat()),
+            )
 
     def add_log(
         self,
@@ -36,12 +52,13 @@ class SqliteStatisticsRepository:
         fish_count: int = 0,
         details: Optional[dict] = None,
         coin_amount: int = 0,
+        *, conn=None,
     ) -> None:
         """写入一条统计日志"""
         try:
             now = get_now()
-            with self._get_connection() as conn:
-                cursor = conn.cursor()
+            with write_connection(self._get_connection, conn) as active:
+                cursor = active.cursor()
                 cursor.execute(
                     """
                     INSERT INTO statistics_logs
@@ -59,8 +76,9 @@ class SqliteStatisticsRepository:
                         now.strftime(DATETIME_FORMAT),
                     ),
                 )
-                conn.commit()
         except Exception as e:
+            if conn is not None:
+                raise
             logger.error(f"[统计] 写入统计日志失败: {e} (action={action_type}, user={user_id})")
 
     def get_period_report(

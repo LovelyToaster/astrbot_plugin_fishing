@@ -1,8 +1,11 @@
 """
 红包业务逻辑服务层
 """
+from ..utils import get_server_now
 
 import random
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 
@@ -11,6 +14,7 @@ from astrbot.api import logger
 from ..domain.models import RedPacket, RedPacketRecord
 from ..repositories.sqlite_red_packet_repo import SqliteRedPacketRepository
 from ..repositories.sqlite_user_repo import SqliteUserRepository
+from .account_lock import locked_accounts
 
 
 class RedPacketService:
@@ -73,40 +77,32 @@ class RedPacketService:
             if total_amount < count:
                 return {"success": False, "message": f"❌ 拼手气红包总金额必须 ≥ 红包数量（每个至少1金币）"}
         
-        # 检查发送者余额
-        sender = self.user_repo.get_by_id(sender_id)
-        if not sender:
-            return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
-        
-        if not sender.can_afford(total_amount):
-            return {"success": False, "message": f"❌ 余额不足！需要 {total_amount:,} 金币，当前拥有 {sender.coins:,} 金币"}
-        
-        # 扣除发送者金币
-        sender.coins -= total_amount
-        self.user_repo.update(sender)
-        
-        # 创建红包
-        now = datetime.now()
-        expires_at = now + timedelta(hours=self.expire_hours)
-        
-        packet = RedPacket(
-            packet_id=0,  # 将由数据库自动生成
-            sender_id=sender_id,
-            group_id=group_id,
-            packet_type=packet_type,
-            total_amount=total_amount,
-            total_count=count,
-            remaining_amount=total_amount,
-            remaining_count=count,
-            password=password,
-            created_at=now,
-            expires_at=expires_at,
-            is_expired=False
-        )
-        
-        packet_id = self.red_packet_repo.create_red_packet(packet)
-        packet.packet_id = packet_id
-        
+        try:
+            with locked_accounts(sender_id), self.user_repo.write_transaction() as conn:
+                sender = self.user_repo.get_by_id(sender_id, conn=conn)
+                if not sender:
+                    return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
+                if not self.user_repo.apply_balance_delta(
+                    conn, sender_id, coins_delta=-total_amount, required_coins=total_amount,
+                ):
+                    return {
+                        "success": False,
+                        "message": f"❌ 余额不足！需要 {total_amount:,} 金币，当前拥有 {sender.coins:,} 金币",
+                    }
+                now = get_server_now()
+                packet = RedPacket(
+                    packet_id=0, sender_id=sender_id, group_id=group_id, packet_type=packet_type,
+                    total_amount=total_amount, total_count=count, remaining_amount=total_amount,
+                    remaining_count=count, password=password, created_at=now,
+                    expires_at=now + timedelta(hours=self.expire_hours), is_expired=False,
+                )
+                packet_id = self.red_packet_repo.create_red_packet(packet, conn=conn)
+        except sqlite3.Error:
+            logger.error("红包发送结算失败", exc_info=True)
+            return {"success": False, "message": "❌ 红包发送失败，请稍后重试"}
+
+        self.user_repo.record_balance_statistics(sender_id, -total_amount, source="user_balance_update")
+
         # 构建返回消息
         type_name = {
             'normal': '普通红包',
@@ -159,80 +155,80 @@ class RedPacketService:
             packet_id: 红包ID（可选，指定领取哪个红包）
             password: 口令（用于口令红包）
         """
-        # 先过期旧红包
-        self.red_packet_repo.expire_old_packets(datetime.now())
-        
-        # 如果指定了红包ID，直接获取该红包
-        if packet_id is not None:
-            packet = self.red_packet_repo.get_red_packet_by_id(packet_id)
-            if not packet:
-                return {"success": False, "message": f"❌ 红包 #{packet_id} 不存在"}
-            
-            if packet.group_id != group_id:
-                return {"success": False, "message": "❌ 该红包不属于当前群组"}
-            
-            if packet.is_expired:
-                return {"success": False, "message": "❌ 该红包已过期"}
-            
-            if packet.remaining_count == 0:
-                return {"success": False, "message": "❌ 该红包已被抢光"}
-            
-            # 口令红包验证
-            if packet.packet_type == 'password':
-                if not password or password != packet.password:
-                    return {"success": False, "message": f"❌ 口令错误！请使用：/领红包 {packet_id} {packet.password}"}
-        else:
-            # 没有指定ID，获取群组中的活跃红包
-            active_packets = self.red_packet_repo.get_active_red_packets_in_group(group_id)
-            
-            if not active_packets:
-                return {"success": False, "message": "❌ 当前没有可领取的红包"}
-            
-            # 如果提供了口令，优先匹配口令红包
-            if password:
-                password_packets = [p for p in active_packets if p.packet_type == 'password' and p.password == password]
-                if password_packets:
-                    packet = password_packets[0]
+        try:
+            with locked_accounts(user_id), self.user_repo.write_transaction() as conn:
+                # 先过期旧红包
+                now = get_server_now()
+                self.red_packet_repo.expire_old_packets(now, conn=conn)
+
+                # 如果指定了红包ID，直接获取该红包
+                if packet_id is not None:
+                    packet = self.red_packet_repo.get_red_packet_by_id(packet_id, conn=conn)
+                    if not packet:
+                        return {"success": False, "message": f"❌ 红包 #{packet_id} 不存在"}
+
+                    if packet.group_id != group_id:
+                        return {"success": False, "message": "❌ 该红包不属于当前群组"}
+
+                    if packet.is_expired:
+                        return {"success": False, "message": "❌ 该红包已过期"}
+
+                    if packet.remaining_count == 0:
+                        return {"success": False, "message": "❌ 该红包已被抢光"}
+
+                    # 口令红包验证
+                    if packet.packet_type == 'password':
+                        if not password or password != packet.password:
+                            return {"success": False, "message": f"❌ 口令错误！请使用：/领红包 {packet_id} {packet.password}"}
                 else:
-                    return {"success": False, "message": "❌ 口令错误或没有匹配的口令红包"}
-            else:
-                # 没有口令则领取最新的非口令红包
-                non_password_packets = [p for p in active_packets if p.packet_type != 'password']
-                if not non_password_packets:
-                    return {"success": False, "message": "❌ 当前只有口令红包，请使用：/领红包 [红包编号] [口令]"}
-                packet = non_password_packets[0]
-        
-        # 检查是否已领取
-        if self.red_packet_repo.has_user_claimed(packet.packet_id, user_id):
-            return {"success": False, "message": f"❌ 你已经领取过红包 #{packet.packet_id} 了"}
-        
-        # 计算领取金额
-        amount = self._calculate_claim_amount(packet)
-        
-        # 更新红包状态
-        packet.remaining_amount -= amount
-        packet.remaining_count -= 1
-        if packet.remaining_count == 0:
-            packet.is_expired = True
-        
-        self.red_packet_repo.update_red_packet(packet)
-        
-        # 创建领取记录
-        record = RedPacketRecord(
-            record_id=0,
-            packet_id=packet.packet_id,
-            user_id=user_id,
-            amount=amount,
-            claimed_at=datetime.now()
-        )
-        self.red_packet_repo.create_claim_record(record)
-        
-        # 给用户加金币
-        user = self.user_repo.get_by_id(user_id)
-        if user:
-            user.coins += amount
-            self.user_repo.update(user)
-        
+                    # 没有指定ID，获取群组中的活跃红包
+                    active_packets = self.red_packet_repo.get_active_red_packets_in_group(group_id, conn=conn)
+
+                    if not active_packets:
+                        return {"success": False, "message": "❌ 当前没有可领取的红包"}
+
+                    # 如果提供了口令，优先匹配口令红包
+                    if password:
+                        password_packets = [p for p in active_packets if p.packet_type == 'password' and p.password == password]
+                        if password_packets:
+                            packet = password_packets[0]
+                        else:
+                            return {"success": False, "message": "❌ 口令错误或没有匹配的口令红包"}
+                    else:
+                        # 没有口令则领取最新的非口令红包
+                        non_password_packets = [p for p in active_packets if p.packet_type != 'password']
+                        if not non_password_packets:
+                            return {"success": False, "message": "❌ 当前只有口令红包，请使用：/领红包 [红包编号] [口令]"}
+                        packet = non_password_packets[0]
+
+                # 检查是否已领取
+                if self.red_packet_repo.has_user_claimed(packet.packet_id, user_id, conn=conn):
+                    return {"success": False, "message": f"❌ 你已经领取过红包 #{packet.packet_id} 了"}
+
+                if not self.user_repo.get_by_id(user_id, conn=conn):
+                    return {"success": False, "message": "❌ 找不到玩家资料，请确认已注册"}
+
+                amount = self._calculate_claim_amount(packet)
+                if amount <= 0 or amount > packet.remaining_amount:
+                    return {"success": False, "message": "❌ 红包剩余金额异常，无法领取"}
+                if not self.user_repo.apply_balance_delta(conn, user_id, coins_delta=amount):
+                    return {"success": False, "message": "❌ 余额无法入账，请稍后重试"}
+
+                packet.remaining_amount -= amount
+                packet.remaining_count -= 1
+                if packet.remaining_count == 0:
+                    packet.is_expired = True
+                self.red_packet_repo.update_red_packet(packet, conn=conn)
+                self.red_packet_repo.create_claim_record(RedPacketRecord(
+                    record_id=0, packet_id=packet.packet_id, user_id=user_id,
+                    amount=amount, claimed_at=now,
+                ), conn=conn)
+        except sqlite3.Error:
+            logger.error("红包领取结算失败", exc_info=True)
+            return {"success": False, "message": "❌ 红包领取失败，请稍后重试"}
+
+        self.user_repo.record_balance_statistics(user_id, amount, source="user_balance_update")
+
         # 构建返回消息
         type_name = {
             'normal': '普通红包',
@@ -279,7 +275,7 @@ class RedPacketService:
             
             # 随机金额，至少1金币
             amount = random.randint(1, max_amount)
-            return amount
+            return min(amount, packet.remaining_amount - packet.remaining_count + 1)
         
         return 0
 
@@ -384,7 +380,7 @@ class RedPacketService:
                 message += f"├ 口令：{packet.password}\n"
             
             # 计算剩余时间
-            now = datetime.now()
+            now = get_server_now()
             time_left = packet.expires_at - now
             hours_left = time_left.total_seconds() / 3600
             
@@ -411,37 +407,38 @@ class RedPacketService:
             user_id: 操作者ID
             is_admin: 是否为管理员
         """
-        packet = self.red_packet_repo.get_red_packet_by_id(packet_id)
-        if not packet:
+        candidate = self.red_packet_repo.get_red_packet_by_id(packet_id)
+        if not candidate:
             return {"success": False, "message": "❌ 红包不存在"}
-        
-        # 权限检查：必须是发送者或管理员
-        if user_id != packet.sender_id and not is_admin:
-            return {"success": False, "message": "❌ 只有红包发送者或管理员才能撤回红包"}
-        
-        # 检查红包状态
-        if packet.is_expired:
-            return {"success": False, "message": "❌ 红包已过期，无法撤回"}
-        
-        if packet.remaining_count == 0:
-            return {"success": False, "message": "❌ 红包已全部领取完毕，无法撤回"}
-        
-        # 计算退还金额
-        refund_amount = packet.remaining_amount
-        claimed_count = packet.total_count - packet.remaining_count
-        
-        # 标记红包为已过期
-        packet.is_expired = True
-        packet.remaining_count = 0
-        packet.remaining_amount = 0
-        self.red_packet_repo.update_red_packet(packet)
-        
-        # 退还金额给发送者
-        sender = self.user_repo.get_by_id(packet.sender_id)
-        if sender:
-            sender.coins += refund_amount
-            self.user_repo.update(sender)
-        
+
+        try:
+            with locked_accounts(candidate.sender_id), self.user_repo.write_transaction() as conn:
+                packet = self.red_packet_repo.get_red_packet_by_id(packet_id, conn=conn)
+                if (not packet or packet.sender_id != candidate.sender_id
+                        or packet.created_at != candidate.created_at):
+                    return {"success": False, "message": "❌ 红包已变化，请重试"}
+                if user_id != packet.sender_id and not is_admin:
+                    return {"success": False, "message": "❌ 只有红包发送者或管理员才能撤回红包"}
+                if packet.is_expired or packet.expires_at < get_server_now():
+                    return {"success": False, "message": "❌ 红包已过期，无法撤回"}
+                if packet.remaining_count == 0:
+                    return {"success": False, "message": "❌ 红包已全部领取完毕，无法撤回"}
+
+                refund_amount = packet.remaining_amount
+                claimed_count = packet.total_count - packet.remaining_count
+                if not self.user_repo.apply_balance_delta(conn, packet.sender_id, coins_delta=refund_amount):
+                    return {"success": False, "message": "❌ 退款无法入账，请稍后重试"}
+
+                packet.is_expired = True
+                packet.remaining_count = 0
+                packet.remaining_amount = 0
+                self.red_packet_repo.update_red_packet(packet, conn=conn)
+        except sqlite3.Error:
+            logger.error("红包退款结算失败", exc_info=True)
+            return {"success": False, "message": "❌ 红包撤回失败，请稍后重试"}
+
+        self.user_repo.record_balance_statistics(packet.sender_id, refund_amount, source="user_balance_update")
+
         type_name = {
             'normal': '普通红包',
             'lucky': '拼手气红包',
@@ -463,90 +460,58 @@ class RedPacketService:
         }
 
     def clean_group_red_packets(self, group_id: str) -> Dict[str, Any]:
-        """
-        清理指定群组的红包（撤回未领完的，删除所有记录）
-        
-        Args:
-            group_id: 群组ID
-        """
-        # 1. 先撤回所有未领完的红包并退款
-        refund_count, refund_amount, packets_info = self.red_packet_repo.revoke_group_red_packets(group_id)
-        
-        # 退款给发送者
-        refund_details = {}
-        for packet_id, sender_id, amount in packets_info:
-            sender = self.user_repo.get_by_id(sender_id)
-            if sender:
-                sender.coins += amount
-                self.user_repo.update(sender)
-                refund_details[sender_id] = refund_details.get(sender_id, 0) + amount
-        
-        # 2. 删除所有红包记录
-        deleted_count = self.red_packet_repo.delete_group_red_packets(group_id)
-        
-        message = f"✅ 群组红包清理完成！\n"
-        message += f"📦 退还红包：{refund_count} 个\n"
-        message += f"💰 退还总额：{refund_amount:,} 金币\n"
-        message += f"🗑️ 删除记录：{deleted_count} 个\n"
-        
-        if refund_details:
-            message += f"\n💵 退款明细：\n"
-            for sender_id, amount in list(refund_details.items())[:5]:
-                sender = self.user_repo.get_by_id(sender_id)
-                name = sender.nickname if sender and sender.nickname else sender_id
-                message += f"  • {name}：{amount:,} 金币\n"
-            if len(refund_details) > 5:
-                message += f"  • ... 还有 {len(refund_details) - 5} 人\n"
-        
-        logger.info(f"清理了群 {group_id} 的 {deleted_count} 个红包记录，退还 {refund_amount} 金币")
-        
-        return {
-            "success": True,
-            "message": message,
-            "deleted_count": deleted_count,
-            "refund_amount": refund_amount
-        }
+        return self._clean_red_packets(group_id)
 
     def clean_all_red_packets(self) -> Dict[str, Any]:
-        """
-        清理所有红包（撤回未领完的，删除所有记录）
-        """
-        # 1. 先撤回所有未领完的红包并退款
-        refund_count, refund_amount, packets_info = self.red_packet_repo.revoke_all_red_packets()
-        
-        # 退款给发送者
-        refund_details = {}
-        for packet_id, sender_id, amount in packets_info:
-            sender = self.user_repo.get_by_id(sender_id)
-            if sender:
-                sender.coins += amount
-                self.user_repo.update(sender)
-                refund_details[sender_id] = refund_details.get(sender_id, 0) + amount
-        
-        # 2. 删除所有红包记录
-        deleted_count = self.red_packet_repo.delete_all_red_packets()
-        
-        message = f"✅ 全局红包清理完成！\n"
+        return self._clean_red_packets(None)
+
+    def _clean_red_packets(self, group_id) -> Dict[str, Any]:
+        repo = self.red_packet_repo
+        refund_details = defaultdict(int)
+        refund_count = 0
+        try:
+            candidates = {sender for sender, _ in repo.get_refundable_packets(group_id)}
+            with locked_accounts(*candidates), self.user_repo.write_transaction() as conn:
+                refundable = repo.get_refundable_packets(group_id, conn=conn)
+                if any(sender not in candidates for sender, _ in refundable):
+                    return {"success": False, "message": "❌ 红包列表已变化，请重试"}
+                for sender, amount in refundable:
+                    if self.user_repo.get_by_id(sender, conn=conn):
+                        refund_details[sender] += amount
+                        refund_count += 1
+                for sender, amount in refund_details.items():
+                    if not self.user_repo.apply_balance_delta(conn, sender, coins_delta=amount):
+                        raise sqlite3.IntegrityError(f"红包退款无法入账 ({sender})")
+                if group_id is None:
+                    deleted_count = repo.delete_all_red_packets(conn=conn)
+                else:
+                    deleted_count = repo.delete_group_red_packets(group_id, conn=conn)
+        except sqlite3.Error:
+            logger.error("红包清理结算失败", exc_info=True)
+            return {"success": False, "message": "❌ 红包清理失败，请稍后重试"}
+
+        for sender, amount in refund_details.items():
+            self.user_repo.record_balance_statistics(sender, amount, source="user_balance_update")
+        refund_amount = sum(refund_details.values())
+        scope = "全局" if group_id is None else "群组"
+        message = f"✅ {scope}红包清理完成！\n"
         message += f"📦 退还红包：{refund_count} 个\n"
         message += f"💰 退还总额：{refund_amount:,} 金币\n"
         message += f"🗑️ 删除记录：{deleted_count} 个\n"
-        
+
         if refund_details:
-            message += f"\n💵 退款明细：\n"
-            for sender_id, amount in list(refund_details.items())[:10]:
+            limit = 10 if group_id is None else 5
+            message += "\n💵 退款明细：\n"
+            for sender_id, amount in list(refund_details.items())[:limit]:
                 sender = self.user_repo.get_by_id(sender_id)
                 name = sender.nickname if sender and sender.nickname else sender_id
                 message += f"  • {name}：{amount:,} 金币\n"
-            if len(refund_details) > 10:
-                message += f"  • ... 还有 {len(refund_details) - 10} 人\n"
-        
-        logger.info(f"清理了所有 {deleted_count} 个红包记录，退还 {refund_amount} 金币")
-        
+            if len(refund_details) > limit:
+                message += f"  • ... 还有 {len(refund_details) - limit} 人\n"
+
         return {
-            "success": True,
-            "message": message,
-            "deleted_count": deleted_count,
-            "refund_amount": refund_amount
+            "success": True, "message": message,
+            "deleted_count": deleted_count, "refund_amount": refund_amount,
         }
 
     def cleanup_expired_packets(self) -> int:

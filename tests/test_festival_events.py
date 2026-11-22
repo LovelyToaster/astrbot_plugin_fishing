@@ -1,4 +1,5 @@
 import importlib
+from copy import copy
 import json
 import os
 import sys
@@ -334,18 +335,25 @@ class FestivalEventsSystemTests(unittest.TestCase):
             importlib.import_module('core.database.migrations.075_add_daily_activity').up(conn.cursor())
         self.user_repo.daily_activity_enabled = True
         user = self.user_repo.get_by_id('u_player_1')
+        before = copy(user)
         user.coins += 50
-        self.user_repo.update_with_game_event(user, 'wipe')
-        self.user_repo.update_with_checkin(user, date(2026, 11, 5))
+        user.last_wipe_bomb_date = datetime.now().date().isoformat()
+        with self.user_repo.write_transaction() as conn:
+            self.user_repo.settle_wipe_bomb(conn, before, user, completed=True)
+        with self.user_repo.write_transaction() as conn:
+            self.log_repo.add_check_in(user.user_id, date(2026, 11, 5), conn=conn)
+            self.user_repo.settle_checkin(conn, user, checkin_date=date(2026, 11, 5))
         with sqlite3.connect(self.db_path) as conn:
             self.assertEqual(conn.execute("SELECT value FROM achievement_counters WHERE user_id='u_player_1' AND metric='wipe_completed'").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT value FROM daily_activity_progress WHERE user_id='u_player_1' AND metric='wipe'").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT value FROM daily_activity_progress WHERE user_id='u_player_1' AND metric='signin'").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT coins FROM users WHERE user_id='u_player_1'").fetchone()[0], 2050)
             conn.execute("CREATE TRIGGER fail_activity BEFORE INSERT ON achievement_counters BEGIN SELECT RAISE(ABORT, 'test'); END")
+        before = copy(user)
         user.coins += 100
         with self.assertRaises(sqlite3.IntegrityError):
-            self.user_repo.update_with_game_event(user, 'wipe')
+            with self.user_repo.write_transaction() as conn:
+                self.user_repo.settle_wipe_bomb(conn, before, user, completed=True)
         with sqlite3.connect(self.db_path) as conn:
             self.assertEqual(conn.execute("SELECT coins FROM users WHERE user_id='u_player_1'").fetchone()[0], 2050)
             self.assertEqual(conn.execute("SELECT value FROM achievement_counters WHERE user_id='u_player_1' AND metric='wipe_completed'").fetchone()[0], 1)
@@ -388,7 +396,7 @@ class FestivalEventsSystemTests(unittest.TestCase):
 
         def open_bag(user):
             user.coins += 3
-            self.user_repo.update(user)
+            self.user_repo.update_player_fields(user.user_id, {"coins": user.coins})
             return 3
 
         with patch.object(self.inv_repo, "get_user_rod_instances", return_value=[]), \

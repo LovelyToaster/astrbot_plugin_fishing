@@ -130,7 +130,10 @@ class ShowcaseService:
                 rod_instance_id=user.equipped_rod_instance_id,
                 accessory_instance_id=user.equipped_accessory_instance_id,
             )
-            self.user_repo.update(user)
+            self.user_repo.update_player_fields(user_id, {
+                "equipped_rod_instance_id": user.equipped_rod_instance_id,
+                "equipped_accessory_instance_id": user.equipped_accessory_instance_id,
+            })
 
         if not self.inventory_repo.add_to_showcase(
             user_id, item_type, instance_id, target_slot
@@ -178,7 +181,7 @@ class ShowcaseService:
             return {"success": False, "message": "个性签名不能超过30个字！"}
 
         user.showcase_signature = value or self.DEFAULT_SIGNATURE
-        self.user_repo.update(user)
+        self.user_repo.update_player_fields(user_id, {"showcase_signature": user.showcase_signature})
         return {
             "success": True,
             "message": f"展示柜个性签名更新成功：『{user.showcase_signature}』",

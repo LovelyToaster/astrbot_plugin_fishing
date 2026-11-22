@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from astrbot.api import logger
 from ..domain.models import FestivalEvent, FestivalAchievementSpec, Fish
 from ..repositories.sqlite_festival_repo import SqliteFestivalRepository
-from ..utils import get_now
+from ..utils import get_now, as_game_time
 
 
 class FestivalEventService:
@@ -41,17 +41,14 @@ class FestivalEventService:
             self._cache_ts = 0.0
 
     def _now(self, now: Optional[datetime] = None) -> datetime:
-        if now is not None:
-            return now.replace(tzinfo=None) if now.tzinfo else now
-        current = get_now()
-        return current.replace(tzinfo=None) if current.tzinfo else current
+        return as_game_time(now if now is not None else get_now(), naive=True)
 
     # ==========================================================
     # 活动查询与判定
     # ==========================================================
 
     def get_all_events(self) -> List[FestivalEvent]:
-        now_ts = time.time()
+        now_ts = time.monotonic()
         with self._lock:
             if self._events_cache is not None and (now_ts - self._cache_ts) < self._cache_ttl:
                 return list(self._events_cache)

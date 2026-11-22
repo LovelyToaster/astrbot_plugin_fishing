@@ -1,6 +1,9 @@
+from ..database.time_values import server_time_sql
 """
 借贷系统数据仓储层
 """
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 
 import sqlite3
 import threading
@@ -9,6 +12,7 @@ from typing import Optional, List
 
 from astrbot.api import logger
 
+from ..database.connection_manager import write_connection, write_transaction
 from ..domain.loan_models import Loan
 
 
@@ -20,17 +24,15 @@ class SqliteLoanRepository:
         self._local = threading.local()
 
     def _get_connection(self) -> sqlite3.Connection:
+        # TIMESTAMP 列保留字符串，由领域映射解析 ISO 时间。
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            # 不使用 detect_types：loans 表列类型为 TIMESTAMP，
-            # Python 内置 convert_timestamp 解析器极度脆弱，
-            # 任何非 "YYYY-MM-DD HH:MM:SS" 格式都会崩溃。
-            # 改为在 _row_to_loan → _parse_datetime 中手动解析。
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path)
             self._local.connection = conn
         return conn
+
+    def write_transaction(self):
+        return write_transaction(self._get_connection())
 
     def _row_to_loan(self, row: sqlite3.Row) -> Optional[Loan]:
         """将数据库行转换为Loan对象"""
@@ -59,7 +61,7 @@ class SqliteLoanRepository:
         if dt_val is None:
             return None
         if isinstance(dt_val, datetime):
-            return dt_val
+            return as_server_time(dt_val, naive=True)
         if isinstance(dt_val, (str, bytes)):
             val = dt_val.decode('utf-8') if isinstance(dt_val, bytes) else dt_val
             val = val.strip()
@@ -79,35 +81,35 @@ class SqliteLoanRepository:
                     continue
             # 最后尝试 fromisoformat（兼容带时区的格式）
             try:
-                return datetime.fromisoformat(dt_val if isinstance(dt_val, str) else val)
+                return as_server_time(dt_val if isinstance(dt_val, str) else val, naive=True)
             except (ValueError, TypeError):
                 pass
             logger.warning(f"无法解析日期时间值: {dt_val!r}")
         return None
 
-    def create_loan(self, loan: Loan) -> int:
+    def create_loan(self, loan: Loan, *, conn=None) -> int:
         """创建借条"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        
-        now = datetime.now()
-        cursor.execute("""
-            INSERT INTO loans (
-                lender_id, borrower_id, principal, interest_rate,
-                borrowed_at, due_amount, repaid_amount, status,
-                due_date, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            loan.lender_id, loan.borrower_id, loan.principal, loan.interest_rate,
-            loan.borrowed_at or now, loan.due_amount, loan.repaid_amount, loan.status,
-            loan.due_date, now, now
-        ))
-        conn.commit()
-        return cursor.lastrowid
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
 
-    def get_loan_by_id(self, loan_id: int) -> Optional[Loan]:
+            now = get_server_now()
+            cursor.execute("""
+                INSERT INTO loans (
+                    lender_id, borrower_id, principal, interest_rate,
+                    borrowed_at, due_amount, repaid_amount, status,
+                    due_date, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                loan.lender_id, loan.borrower_id, loan.principal, loan.interest_rate,
+                loan.borrowed_at or now, loan.due_amount, loan.repaid_amount, loan.status,
+                loan.due_date, now, now
+            ))
+            return cursor.lastrowid
+
+    def get_loan_by_id(self, loan_id: int, *, conn=None) -> Optional[Loan]:
         """根据ID获取借条"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM loans WHERE loan_id = ?", (loan_id,))
         row = cursor.fetchone()
@@ -123,6 +125,26 @@ class SqliteLoanRepository:
             ORDER BY borrowed_at DESC
         """, (lender_id, borrower_id))
         return [self._row_to_loan(row) for row in cursor.fetchall()]
+
+    def get_repayable_loans(self, borrower_id, *, lender_id=None, include_overdue=True, conn=None):
+        if conn is None:
+            conn = self._get_connection()
+        status = "status IN ('active', 'overdue')" if include_overdue else "status = 'active'"
+        sql = f"SELECT * FROM loans WHERE borrower_id = ? AND {status}"
+        params = (borrower_id,)
+        if lender_id is not None:
+            sql += " AND lender_id = ?"
+            params += (lender_id,)
+        return [
+            self._row_to_loan(row) for row in conn.execute(sql + " ORDER BY borrowed_at, loan_id", params)
+        ]
+
+    def activate_loan(self, conn, loan_id, borrowed_at):
+        return conn.execute(
+            """UPDATE loans SET status = 'active', borrowed_at = ?, updated_at = ?
+               WHERE loan_id = ? AND status = 'pending'""",
+            (borrowed_at, borrowed_at, loan_id),
+        ).rowcount == 1
 
     def get_loans_by_lender(self, lender_id: str, status: Optional[str] = None) -> List[Loan]:
         """获取某人作为放贷人的所有借条"""
@@ -164,19 +186,18 @@ class SqliteLoanRepository:
         
         return [self._row_to_loan(row) for row in cursor.fetchall()]
 
-    def update_loan_repayment(self, loan_id: int, repaid_amount: int, status: str) -> bool:
+    def update_loan_repayment(self, loan_id: int, repaid_amount: int, status: str, *, conn=None) -> bool:
         """更新还款金额和状态"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            UPDATE loans
-            SET repaid_amount = ?, status = ?, updated_at = ?
-            WHERE loan_id = ?
-        """, (repaid_amount, status, datetime.now(), loan_id))
-        
-        conn.commit()
-        return cursor.rowcount > 0
+        with write_connection(self._get_connection, conn) as conn:
+            cursor = conn.cursor()
+
+            cursor.execute("""
+                UPDATE loans
+                SET repaid_amount = ?, status = ?, updated_at = ?
+                WHERE loan_id = ?
+            """, (repaid_amount, status, get_server_now(), loan_id))
+
+            return cursor.rowcount > 0
 
     def get_all_active_loans(self) -> List[Loan]:
         """获取所有进行中的借条"""
@@ -193,18 +214,19 @@ class SqliteLoanRepository:
         """获取所有逾期的系统借款"""
         conn = self._get_connection()
         cursor = conn.cursor()
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT * FROM loans
             WHERE lender_id = 'SYSTEM' 
             AND status = 'active'
             AND due_date IS NOT NULL
-            AND due_date < ?
-        """, (datetime.now(),))
+            AND {server_time_sql("due_date")} < julianday(?)
+        """, (as_server_time(get_server_now(), naive=False).isoformat(),))
         return [self._row_to_loan(row) for row in cursor.fetchall()]
     
-    def get_active_system_loan(self, borrower_id: str) -> Optional[Loan]:
+    def get_active_system_loan(self, borrower_id: str, *, conn=None) -> Optional[Loan]:
         """获取用户当前进行中的系统借款（一次只能有一笔）"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM loans
@@ -215,17 +237,17 @@ class SqliteLoanRepository:
         row = cursor.fetchone()
         return self._row_to_loan(row)
     
-    def has_overdue_system_loan(self, borrower_id: str) -> bool:
+    def has_overdue_system_loan(self, borrower_id: str, *, conn=None) -> bool:
         """检查用户是否有逾期的系统借款"""
-        conn = self._get_connection()
+        if conn is None:
+            conn = self._get_connection()
         cursor = conn.cursor()
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT COUNT(*) FROM loans
             WHERE lender_id = 'SYSTEM' 
             AND borrower_id = ?
             AND status IN ('active', 'overdue')
-            AND due_date IS NOT NULL
-            AND due_date < ?
-        """, (borrower_id, datetime.now()))
+            AND (status = 'overdue' OR {server_time_sql("due_date")} < julianday(?))
+        """, (borrower_id, as_server_time(get_server_now(), naive=False).isoformat()))
         count = cursor.fetchone()[0]
         return count > 0

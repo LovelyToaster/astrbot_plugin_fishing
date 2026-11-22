@@ -1,4 +1,6 @@
 """Atomic persistence and settlement for deep-sea adventure sessions."""
+from ..utils import get_server_now, as_server_time
+from ..database.connections import open_database_connection
 
 import json
 import sqlite3
@@ -43,7 +45,7 @@ def _positive_int(value: Any, field: str) -> int:
 
 
 def _now_text() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return get_server_now().isoformat(timespec="seconds")
 
 
 def _encode_state(state: Dict[str, Any]) -> str:
@@ -67,11 +69,8 @@ class SqliteDeepSeaRepository:
 
     @contextmanager
     def transaction(self, user_id: str):
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = open_database_connection(self.db_path)
         try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("BEGIN IMMEDIATE")
             tx = _DeepSeaTransaction(conn, str(user_id), self.daily_activity_enabled)
             try:

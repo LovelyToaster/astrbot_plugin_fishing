@@ -11,7 +11,8 @@ class RareFishBoostEffect(AbstractItemEffect):
     effect_type = "RARE_FISH_BOOST"
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         duration_seconds = payload.get("duration_seconds", 600)
         multiplier = payload.get("multiplier", 1.5)
@@ -19,7 +20,8 @@ class RareFishBoostEffect(AbstractItemEffect):
         total_duration_seconds = duration_seconds * quantity
 
         existing_buff = self.buff_repo.get_active_by_user_and_type(
-            user.user_id, "RARE_FISH_BOOST"
+            user.user_id, "RARE_FISH_BOOST",
+            conn=conn,
         )
 
         now = get_now().replace(tzinfo=None)
@@ -31,7 +33,7 @@ class RareFishBoostEffect(AbstractItemEffect):
             existing_buff.expires_at = new_expires_at
             # 更新 payload（如果需要）
             existing_buff.payload = json.dumps({"multiplier": multiplier})
-            self.buff_repo.update(existing_buff)
+            self.buff_repo.update(existing_buff, conn=conn)
             
             total_remaining_seconds = (new_expires_at - now).total_seconds()
             total_remaining_minutes = int(total_remaining_seconds / 60)
@@ -50,7 +52,7 @@ class RareFishBoostEffect(AbstractItemEffect):
                 started_at=now,
                 expires_at=new_expires_at,
             )
-            self.buff_repo.add(new_buff)
+            self.buff_repo.add(new_buff, conn=conn)
             
             total_minutes = total_duration_seconds // 60
             return {

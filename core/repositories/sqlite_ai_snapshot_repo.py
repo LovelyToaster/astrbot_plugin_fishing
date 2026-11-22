@@ -5,6 +5,7 @@ AI 决策快照仓储的 SQLite 实现 (SqliteAIDecisionSnapshotRepository)
 用于记录 AI 每次决策的目标特征、预测概率与执行结果，
 为离线训练脚本提供干净的训练数据。
 """
+from ..database.connections import open_database_connection
 
 import sqlite3
 import threading
@@ -22,13 +23,8 @@ class SqliteAIDecisionSnapshotRepository(AbstractAIDecisionSnapshotRepository):
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                self.db_path,
-                detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
+        if conn is None or conn.closed:
+            conn = open_database_connection(self.db_path, detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES)
             self._local.connection = conn
         return conn
 

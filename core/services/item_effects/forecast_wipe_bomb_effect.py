@@ -20,7 +20,8 @@ class ForecastWipeBombEffect(AbstractItemEffect):
         self.game_mechanics_service = game_mechanics_service
 
     def apply(
-        self, user: User, item_template: Item, payload: Dict[str, Any], quantity: int = 1
+        self, user: User, item_template: Item, payload: Dict[str, Any],
+        quantity: int = 1, *, conn=None, postcommit_actions=None,
     ) -> Dict[str, Any]:
         if quantity > 1:
             return {
@@ -28,7 +29,7 @@ class ForecastWipeBombEffect(AbstractItemEffect):
                 "message": f"【{item_template.name}】不支持批量使用，请一次使用一个。"
             }
         # 直接调用现有的预测服务
-        result = self.game_mechanics_service.forecast_wipe_bomb(user.user_id)
+        result = self.game_mechanics_service.forecast_wipe_bomb(user.user_id, conn=conn)
         
         # forecast_wipe_bomb 已经返回了包含 success 和 message 的字典，直接透传即可
         return result
