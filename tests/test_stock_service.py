@@ -193,7 +193,8 @@ class StockServiceTests(unittest.TestCase):
         self.assertIn("挂买",handler.handle(["帮助"], *args))
         self.assertIn("查看渔业集团的价格走势",handler.quote_shortcuts(""))
         self.assertIn("/股市 买 BANK 1",handler.quote_shortcuts("BANK"))
-        self.assertIn("私聊",handler.handle(["持仓"],"u","u","group",False,False))
+        self.assertEqual(handler.handle(["持仓"],"u","u","group",False,False), "暂无股票持仓。")
+        self.assertIn("私聊",handler.handle(["订单"],"u","u","group",False,False))
 
     def test_market_buy_limit_matches_preview(self):
         self.tick()

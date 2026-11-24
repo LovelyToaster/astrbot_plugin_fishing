@@ -31,7 +31,7 @@ HELP = (
     "确认挂单后，买单冻结金币，卖单冻结股数。整点检查限价，订单可能部分成交，有效期 72 小时。\n"
     "/股市 撤单 S1042　用自己的订单号撤销未成交部分，剩余冻结自动释放\n\n"
     "【查资产和消息】\n"
-    "私聊 /股市 持仓　查看成本、市值、盈亏和可卖股数\n"
+    "/股市 持仓　查看成本、市值、盈亏和可卖股数\n"
     "私聊 /股市 订单　查看订单号、成交进度、冻结和到期时间\n"
     "/消息　查看离线成交、到期退款和分红通知\n"
     "/成就　进入「经济」分类查看股票成就"
@@ -89,7 +89,7 @@ class StockHandlers:
         return (
             "看完行情，可以这样操作\n"
             "/股市 FISH　查看渔业集团的价格走势，FISH 可换成图上的股票代码\n"
-            "/股市 持仓　私聊查看你的股票、成本和盈亏\n"
+            "/股市 持仓　查看你的股票、成本和盈亏\n"
             "/股市 帮助　查看开户、买卖和挂单示例"
         )
 
@@ -108,7 +108,7 @@ class StockHandlers:
         if not parts or action.upper() in LISTINGS:
             return self.quotes(action.upper(), user_id)
         if action in ("持仓", "订单"):
-            if not private:
+            if action == "订单" and not private:
                 return "请在私聊使用 /股市 " + action + " 查看个人数据。"
             return self.portfolio(user_id, action == "订单")
         if action in ("确认", "取消") and len(parts) == 2:
