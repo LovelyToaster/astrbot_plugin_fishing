@@ -413,8 +413,31 @@ class StockService:
         with self.db.write_transaction() as conn:
             return self._save_preview(conn, user_id, sender, session, request, now)
 
+    def max_market_buy(self, conn, user_id, symbol, now):
+        stock, _ = self._stock(conn, symbol)
+        low, high = 0, max(1, stock["shares"] // 20)
+        while low < high:
+            quantity = (low + high + 1) // 2
+            try:
+                self._preview(conn, user_id, ("buy", symbol, quantity, None), now)
+            except StockError:
+                high = quantity - 1
+            else:
+                low = quantity
+        return low
+
     def _save_preview(self, conn, user_id, sender, session, request, now):
-        preview = self._preview(conn, user_id, request, now)
+        try:
+            preview = self._preview(conn, user_id, request, now)
+        except StockError as exc:
+            action, symbol, quantity, _ = request
+            if action != "buy" or not isinstance(quantity, int) or quantity < 1:
+                raise
+            if str(exc) in ("超过该股票的持仓上限。", "超过该股票的当日成交额度。",
+                            "金币不足以支付本笔成交。", "请输入有效的股数。") or str(exc).startswith("当前可买"):
+                maximum = self.max_market_buy(conn, user_id, symbol, now)
+                raise StockError(f"{exc}\n当前最多可市价买入 {maximum} 股。") from exc
+            raise
         code = token_hex(5).upper()
         conn.execute("INSERT INTO stock_confirmations VALUES(?,?,?,?,?,?,?,NULL)",
                      (code, sender, session, user_id, now+60, json.dumps(request), json.dumps(preview)))

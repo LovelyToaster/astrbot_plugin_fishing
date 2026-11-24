@@ -20,7 +20,7 @@ HELP = (
     "/股市 排行　查看资产和本周收益率排行\n\n"
     "【开户与市价交易】\n"
     "/股市 开户　查看开户费并确认开通，已有交易所账户可直接使用\n"
-    "/股市 买 FISH 10　预览买入 10 股\n"
+    "/股市 买 FISH 1　预览买入 1 股；个股行情会显示你当前最多可买多少\n"
     "/股市 卖 FISH 5　预览卖出 5 股\n"
     "/股市 卖 FISH 全部　预览卖出该股全部可卖股数\n"
     "市价预览会列出预计单价、费用和实扣或到账金额。请在原会话内 1 分钟内回复 "
@@ -106,7 +106,7 @@ class StockHandlers:
         if action in ("帮助", "help"):
             return HELP
         if not parts or action.upper() in LISTINGS:
-            return self.quotes(action.upper())
+            return self.quotes(action.upper(), user_id)
         if action in ("持仓", "订单"):
             if not private:
                 return "请在私聊使用 /股市 " + action + " 查看个人数据。"
@@ -166,7 +166,7 @@ class StockHandlers:
         code = result["code"]
         return f"{details}\n1 分钟内发送 /股市 确认 {code}\n取消 /股市 取消 {code}"
 
-    def quotes(self, symbol):
+    def quotes(self, symbol, user_id=None):
         with self.service.db.get_connection() as conn:
             market = self.service._market(conn)
             if market is None:
@@ -221,8 +221,13 @@ class StockHandlers:
                                      f"小时波动率 {pstdev(returns):.2%}")
                     if any(new["hour"]-old["hour"]>1 for new,old in zip(rows,rows[1:])):
                         lines.append("历史行情有停机断档。")
-                if ready and not market["paused"]:
-                    lines.append(f"/股市 买 {symbol} 10   /股市 订单")
+                if ready and not market["paused"] and user_id is not None:
+                    maximum = self.service.max_market_buy(
+                        conn, user_id, symbol, int(self.service.clock().timestamp()),
+                    )
+                    lines.append(f"你当前最多可市价买入 {maximum} 股")
+                    if maximum:
+                        lines.append(f"/股市 买 {symbol} 1   /股市 订单")
             return "\n".join(lines)
 
     def portfolio(self, user_id, orders):

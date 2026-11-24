@@ -195,6 +195,19 @@ class StockServiceTests(unittest.TestCase):
         self.assertIn("/股市 买 BANK 1",handler.quote_shortcuts("BANK"))
         self.assertIn("私聊",handler.handle(["持仓"],"u","u","group",False,False))
 
+    def test_market_buy_limit_matches_preview(self):
+        self.tick()
+        self.submit("open")
+        now = int(self.now.timestamp())
+        with self.db.get_connection() as conn:
+            maximum = self.service.max_market_buy(conn, "u", "FISH", now)
+        self.assertGreater(maximum, 0)
+        with self.assertRaisesRegex(StockError, f"当前最多可市价买入 {maximum} 股"):
+            self.service.preview("u", "u", "private", ["buy", "FISH", maximum + 1, None])
+        self.submit("buy", "FISH", maximum)
+        with self.db.get_connection() as conn:
+            self.assertEqual(self.service.max_market_buy(conn, "u", "FISH", now), 0)
+
     def test_stock_achievements_reward_realtime_and_historical_progress_once(self):
         repo = SqliteAchievementRepository(self.db.db_path)
         self.addCleanup(lambda: repo._local.connection.close())
