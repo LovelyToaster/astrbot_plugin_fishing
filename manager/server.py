@@ -872,6 +872,10 @@ async def delete_user(user_id):
 @login_required
 async def manage_exchange():
     try:
+        stock_service = current_app.config.get("STOCK_SERVICE")
+        transition = stock_service.transition_status() if stock_service else None
+        if transition and transition["cutover"] is not None:
+            return redirect(url_for("admin_bp.manage_stock"))
         exchange_service = current_app.config["EXCHANGE_SERVICE"]
         
         # 获取当前价格
@@ -895,6 +899,23 @@ async def manage_exchange():
         logger.error(traceback.format_exc())
         await flash(f"页面加载失败: {str(e)}", "danger")
         return redirect(url_for("admin_bp.index"))
+
+@admin_bp.route("/stock")
+@login_required
+async def manage_stock():
+    service = current_app.config.get("STOCK_SERVICE")
+    if service is None:
+        return redirect(url_for("admin_bp.index"))
+    with service.db.get_connection() as conn:
+        status = service._market(conn)
+        quotes = conn.execute(
+            "SELECT symbol,shares,reserve,json_extract(state,'$.price') AS price FROM stocks ORDER BY symbol"
+        ).fetchall()
+        orders = conn.execute("SELECT COUNT(*) FROM stock_orders WHERE status='open'").fetchone()[0]
+        pending = conn.execute("SELECT COUNT(*) FROM stock_dividends WHERE paid=0").fetchone()[0]
+    return await render_template(
+        "stock.html", status=status, quotes=quotes, orders=orders, pending=pending,
+    )
 
 @admin_bp.route("/exchange/update_prices", methods=["POST"])
 @login_required

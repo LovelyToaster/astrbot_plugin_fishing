@@ -454,6 +454,8 @@ async def view_notifications(plugin: "FishingPlugin", event: AstrMessageEvent):
                 f"（占 {details.get('steal_percentage', 0):.1f}%），总价值 {details.get('total_value', 0)} 金币\n"
                 f"   捕获：{summary}"
             )
+        elif noti["type"] == "stock_order":
+            desc = details.get("message", "股票结算已处理。")
         elif noti["type"] == "achievement":
             names = "、".join(item.get("name", "未知成就") for item in details.get("items", []))
             desc = f"完成「{names}」，获得 {details.get('amount', 0)} 高级货币"

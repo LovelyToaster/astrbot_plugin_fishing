@@ -1,0 +1,20 @@
+{% extends "layout.html" %}
+{% block content %}
+<h2>股票市场</h2>
+{% if status %}
+<p>报价整点编号 {{ status.hour }} ·
+  {% if status.paused %}交易暂停{% elif status.ready %}交易中{% else %}结算中{% endif %}
+</p>
+<p>待成交订单 {{ orders }} · 待支付分红 {{ pending }}</p>
+<table class="table">
+  <thead><tr><th>股票</th><th>报价</th><th>流通股</th><th>做市准备金</th></tr></thead>
+  <tbody>
+  {% for quote in quotes %}
+    <tr><td>{{ quote.symbol }}</td><td>{{ quote.price }}</td><td>{{ quote.shares }}</td><td>{{ quote.reserve }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>股票市场尚未上市。</p>
+{% endif %}
+{% endblock %}

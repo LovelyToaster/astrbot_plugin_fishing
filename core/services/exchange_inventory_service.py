@@ -1,5 +1,6 @@
 from ..utils import get_server_now, as_server_time
 from .account_lock import account_action
+from .stock.legacy_settlement import legacy_buy_stopped
 from datetime import datetime, timedelta
 from importlib import import_module
 from typing import Dict, List, Any, Optional
@@ -92,6 +93,8 @@ class ExchangeInventoryService:
 
     def _purchase_commodity(self, user_id: str, commodity_id: str, quantity: int, current_price: int, *, conn) -> Dict[str, Any]:
         """购买大宗商品"""
+        if legacy_buy_stopped(conn):
+            return {"success": False, "message": "旧商品已停止买入。"}
         if quantity <= 0 or current_price < 0:
             return {"success": False, "message": "数量必须大于0，价格不能为负数"}
         # 检查用户是否存在

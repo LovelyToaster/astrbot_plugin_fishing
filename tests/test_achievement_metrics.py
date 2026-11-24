@@ -92,9 +92,9 @@ class AchievementMetricsTests(unittest.TestCase):
 
     def test_new_definitions_have_unique_ids_and_expected_rewards(self):
         definitions = all_milestones()
-        self.assertEqual(len(definitions), 78)
-        self.assertEqual(len({item.id for item in definitions}), 78)
-        self.assertEqual(sum(item.premium_reward for item in definitions), 600)
+        self.assertEqual(len(definitions), 85)
+        self.assertEqual(len({item.id for item in definitions}), 85)
+        self.assertEqual(sum(item.premium_reward for item in definitions), 630)
 
     def test_new_lifetime_series_use_their_existing_metric_thresholds(self):
         definitions = {item.id: item for item in all_milestones()}
@@ -120,9 +120,9 @@ class AchievementMetricsTests(unittest.TestCase):
             sys.modules['astrbot.api'] = api
         from core.services.achievement_service import AchievementService, LEGACY_PREMIUM_REWARDS
         service = AchievementService(None, None, None, None, None)
-        self.assertEqual(len(service.achievements), 97)
+        self.assertEqual(len(service.achievements), 104)
         self.assertEqual(sum(LEGACY_PREMIUM_REWARDS.values()) + sum(
-            item.premium_reward for item in all_milestones()), 670)
+            item.premium_reward for item in all_milestones()), 700)
         self.assertNotIn(29, [item.id for item in service.achievements])
 
     def test_legacy_and_new_milestones_are_backfilled_once(self):

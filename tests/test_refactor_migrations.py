@@ -62,7 +62,7 @@ class RefactorMigrationTests(unittest.TestCase):
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 79)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 81)
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 

@@ -1,4 +1,5 @@
 from ..utils import get_server_now, as_server_time
+from .stock.legacy_settlement import legacy_buy_stopped
 from typing import Dict, Any, Optional
 from datetime import datetime, timedelta
 import sqlite3
@@ -236,6 +237,8 @@ class MarketService:
         try:
             with self.user_repo.write_transaction() as conn:
                 seller = self.user_repo.get_by_id(user_id, conn=conn)
+                if item_type == "commodity" and legacy_buy_stopped(conn):
+                    return {"success": False, "message": "旧商品已停止上架。"}
                 if not seller:
                     return {"success": False, "message": "找不到玩家资料，请确认已注册"}
                 if not seller.can_afford(tax_cost):
@@ -389,6 +392,8 @@ class MarketService:
                     return {"success": False, "message": "该商品不存在或已被购买"}
                 if listing.price != candidate.price:
                     return {"success": False, "message": "商品价格已变化，请查看后重试"}
+                if listing.item_type == "commodity" and legacy_buy_stopped(conn):
+                    return {"success": False, "message": "旧商品已停止买入。"}
                 now = get_server_now()
                 if self._listing_due(listing, now):
                     return {"success": False, "message": "该挂单已过期，无法购买"}

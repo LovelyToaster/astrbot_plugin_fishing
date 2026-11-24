@@ -191,6 +191,7 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
             state = json.loads(row["state_json"])
             sites += len(set(state.get("visited", [])) - {"0,2"})
         return {
+            **self._stock_metrics(conn, user_id),
             "fish_species": stats[0],
             "max_fish_kg": stats[1] / 1000,
             "checkin_days": checkins,
@@ -207,6 +208,21 @@ class SqliteAchievementRepository(AbstractAchievementRepository):
             "counters": counters,
             "caught_fish_counts": caught_fish_counts,
         }
+
+    @staticmethod
+    def _stock_metrics(conn, user_id):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='stock_trades' AND type='table'").fetchone():
+            return {}
+        row = conn.execute(
+            """SELECT
+                (SELECT COUNT(DISTINCT symbol) FROM stock_trades WHERE user_id=?1 AND side='buy'),
+                EXISTS(SELECT 1 FROM stock_trades WHERE user_id=?1 AND side='sell'),
+                EXISTS(SELECT 1 FROM stock_orders WHERE user_id=?1 AND status='filled'),
+                (SELECT COUNT(DISTINCT hour) FROM stock_dividends WHERE user_id=?1 AND paid=1 AND amount>0)
+            """, (user_id,),
+        ).fetchone()
+        return dict(zip(("stock_bought_symbols", "stock_first_sale", "stock_filled_order",
+                         "stock_dividend_hours"), row))
 
     def complete_and_reward(
         self,

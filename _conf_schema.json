@@ -448,6 +448,32 @@
       }
     }
   },
+  "stock": {
+    "description": "股票市场",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用股票市场",
+        "type": "bool",
+        "default": false
+      },
+      "account_fee": {
+        "description": "股票开户费",
+        "type": "int",
+        "default": 100000
+      },
+      "allowed_user_ids": {
+        "description": "股票灰度交易账号（逗号分隔，留空为全部）",
+        "type": "string",
+        "default": ""
+      },
+      "maker_reserve_ratio": {
+        "description": "上市准备金占初始流通市值的比例",
+        "type": "float",
+        "default": 0.25
+      }
+    }
+  },
   "exchange": {
     "description": "交易所配置",
     "type": "object",

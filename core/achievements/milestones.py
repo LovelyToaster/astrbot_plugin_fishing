@@ -53,4 +53,13 @@ def all_milestones():
                          "daily_activity_completed", target, reward)
                for index, (target, reward) in enumerate(
                    zip([7, 30, 100, 365], [1, 3, 5, 10]))]
+    result += [
+        Milestone(178, "股票初体验", "首次买入一只股票并成交。", "经济", "stock_bought_symbols", 1, 2),
+        Milestone(179, "有买有卖", "首次卖出股票并成交。", "经济", "stock_first_sale", 1, 2),
+        Milestone(180, "限价成交", "完成一笔限价单的全部成交。", "经济", "stock_filled_order", 1, 3),
+        Milestone(181, "多元配置 I", "累计买入 3 只不同的股票。", "经济", "stock_bought_symbols", 3, 4),
+        Milestone(182, "多元配置 II", "累计买入全部 7 只股票。", "经济", "stock_bought_symbols", 7, 8),
+        Milestone(183, "股息入账 I", "首次收到股票分红。", "经济", "stock_dividend_hours", 1, 3),
+        Milestone(184, "股息入账 II", "在 3 个不同整点收到股票分红。", "经济", "stock_dividend_hours", 3, 8),
+    ]
     return result

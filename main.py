@@ -57,6 +57,7 @@ from .core.services.game_mechanics_service import GameMechanicsService
 from .core.services.effect_manager import EffectManager
 from .core.services.fishing_zone_service import FishingZoneService
 from .core.services.exchange_service import ExchangeService
+from .core.services.stock.service import StockError, StockService
 from .core.services.sicbo_service import SicboService
 from .core.services.red_packet_service import RedPacketService
 from .core.services.loan_service import LoanService
@@ -115,6 +116,7 @@ from .handlers import (
 from .handlers.fishing_handlers import FishingHandlers
 from .handlers.aquarium_handlers import AquariumHandlers
 from .handlers.exchange_handlers import ExchangeHandlers
+from .handlers.stock_handlers import StockHandlers
 from .handlers.loan_handlers import LoanHandlers
 from .handlers.bank_handlers import BankHandlers
 from .handlers.cat_handlers import CatHandlers
@@ -549,6 +551,19 @@ class FishingPlugin(Star):
         
         # 初始化交易所服务
         self.exchange_service = ExchangeService(self.user_repo, self.exchange_repo, self.game_config, self.log_repo, self.market_service)
+        stock_config = config.get("stock") or {}
+        self.stock_service = StockService(
+            self.db_manager, self.user_repo, self.log_repo,
+            account_fee=stock_config.get("account_fee", exchange_config.get("account_fee", 100000)),
+            allowed_users=stock_config.get("allowed_user_ids", "").split(","),
+            game_version=getattr(self.update_notice_service, "current_version", ""),
+            reserve_ratio=stock_config.get("maker_reserve_ratio", 0.25),
+            achievement_callback=self.achievement_service._process_user_achievements,
+        )
+        stock_requested = stock_config.get("enabled", False)
+        self.stock_enabled = bool(stock_requested and self.stock_service.enable_if_no_legacy_assets())
+        if stock_requested and not self.stock_enabled:
+            logger.warning("存在旧商品库存或集市挂单，股票市场尚未切换。")
         
         # 初始化骰宝服务
         self._scheduler = TaskScheduler()
@@ -634,6 +649,7 @@ class FishingPlugin(Star):
         
         # 初始化交易所处理器
         self.exchange_handlers = ExchangeHandlers(self)
+        self.stock_handlers = StockHandlers(self)
         
         # 初始化借贷处理器
         self.loan_handlers = LoanHandlers(self.loan_service, self.user_service)
@@ -683,9 +699,13 @@ class FishingPlugin(Star):
         
         self._scheduler.register_sync_calendar(
             "exchange_prices", self.exchange_service.price_service.current_price_slot,
-            self.exchange_service.price_service.run_price_window,
+            self._run_legacy_exchange_window,
             clock=get_server_now, retry_delay=60,
         )
+        if self.stock_enabled:
+            self._scheduler.register_sync_calendar(
+                "stock_prices", self.stock_service.due, self.stock_service.run_window,
+            )
         self._scheduler.register_sync_calendar(
             "bank_current_interest", self.bank_service.latest_interest_boundary,
             self.bank_service.run_interest_period,
@@ -2527,10 +2547,46 @@ class FishingPlugin(Star):
 
     # =========== 交易所 ==========
 
+    def _run_legacy_exchange_window(self, slot, should_stop):
+        transition = self.stock_service.transition_status()
+        if transition is None or transition["cutover"] is None:
+            self.exchange_service.price_service.run_price_window(slot, should_stop)
+
+    @filter.command("股市", alias={"股票"})
+    async def stock_market(self, event: AstrMessageEvent):
+        args = event.message_str.split()[1:]
+        if args in (["管理", "停买旧商品"], ["管理", "切换旧商品"], ["管理", "立即切换旧商品"]):
+            if not event.is_admin():
+                yield event.plain_result("仅管理员可操作。")
+                return
+            try:
+                if args[-1] == "停买旧商品":
+                    await self._scheduler.run_sync(self.stock_service.stop_legacy_buys, str(event.get_sender_id()))
+                    yield event.plain_result("旧商品已停买。旧仓卖出和下架仍可用，满 24 小时后方可切换。")
+                else:
+                    count, total = await self._scheduler.run_sync(
+                        self.stock_service.cutover, str(event.get_sender_id()), self.data_dir,
+                        args[-1] == "立即切换旧商品",
+                    )
+                    yield event.plain_result(f"已折现 {count} 条旧仓记录，共 {total:,} 金币。")
+            except (StockError, ValueError) as exc:
+                yield event.plain_result(str(exc))
+            return
+        async for reply in self.stock_handlers.dispatch(event, args):
+            yield reply
+
     @filter.command("交易所")
     @_hextech_prompt_after_command
     async def exchange_main(self, event: AstrMessageEvent):
         """查看交易所信息和进行交易。用法：交易所 [买入/卖出] [商品] [数量]"""
+        transition = self.stock_service.transition_status()
+        if transition is not None and transition["cutover"] is not None:
+            if len(event.message_str.split()) > 1:
+                yield event.plain_result("旧商品已结算。使用 /股市 帮助查看股票交易。")
+            else:
+                async for reply in self.stock_handlers.dispatch(event, []):
+                    yield reply
+            return
         async for r in self.exchange_handlers.exchange_main(event):
             yield r
 
@@ -2538,6 +2594,11 @@ class FishingPlugin(Star):
     @_hextech_prompt_after_command
     async def view_inventory(self, event: AstrMessageEvent):
         """查看你在交易所的持仓情况"""
+        transition = self.stock_service.transition_status()
+        if transition is not None and transition["cutover"] is not None:
+            async for reply in self.stock_handlers.dispatch(event, ["持仓"]):
+                yield reply
+            return
         async for r in self.exchange_handlers.view_inventory(event):
             yield r
 
@@ -2545,6 +2606,10 @@ class FishingPlugin(Star):
     @_hextech_prompt_after_command
     async def clear_inventory(self, event: AstrMessageEvent):
         """清空交易所持仓，将所有商品按当前价格卖出"""
+        transition = self.stock_service.transition_status()
+        if transition is not None and transition["cutover"] is not None:
+            yield event.plain_result("旧商品已结算。用 /股市 卖 股票代码 全部 查看卖出预览。")
+            return
         async for r in self.exchange_handlers.clear_inventory(event):
             yield r
 

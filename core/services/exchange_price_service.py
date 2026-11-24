@@ -1,4 +1,5 @@
 from ..utils import get_server_now, as_server_time
+from .stock.legacy_settlement import legacy_cutover_done
 import random
 from datetime import datetime, timedelta, time as dt_time
 from typing import Dict, List, Any, Optional
@@ -167,6 +168,8 @@ class ExchangePriceService:
         """手动更新价格（管理员）"""
         try:
             with self.exchange_repo.write_transaction() as conn:
+                if legacy_cutover_done(conn):
+                    return {"success": False, "message": "旧商品已结算。"}
                 logger.info("管理员手动触发价格更新...")
                 # 为本次批量更新生成统一的批次时间，确保多商品在同一时间点对齐
                 batch_now = get_server_now()
@@ -233,6 +236,8 @@ class ExchangePriceService:
         """重置价格到初始值（管理员）"""
         try:
             with self.exchange_repo.write_transaction() as conn:
+                if legacy_cutover_done(conn):
+                    return {"success": False, "message": "旧商品已结算。"}
                 # 统一批次时间，确保写入的 time 一致
                 batch_now = get_server_now()
                 today_str = batch_now.strftime("%Y-%m-%d")
@@ -343,6 +348,8 @@ class ExchangePriceService:
     def run_price_window(self, slot: datetime, should_stop):
         repo = self.exchange_repo
         with repo.write_transaction() as conn:
+            if legacy_cutover_done(conn):
+                return
             now = get_server_now()
             if should_stop() or self.current_price_slot(now) != slot:
                 return

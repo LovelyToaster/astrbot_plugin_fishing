@@ -98,6 +98,8 @@ async def fishing_help(self: "FishingPlugin", event: AstrMessageEvent):
     output_path = os.path.join(self.tmp_dir, "fishing_help.png")
     await async_save_image(image, output_path, compress_level=1)
     yield event.image_result(output_path)
+    if getattr(self, "stock_enabled", False):
+        yield event.plain_result("股票市场：/股市 看行情，/股市 帮助 查看交易指令。")
 
 async def transfer_coins(self: "FishingPlugin", event: AstrMessageEvent):
     """转账金币"""
