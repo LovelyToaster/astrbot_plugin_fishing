@@ -248,6 +248,22 @@ class SqliteUserRepository(AbstractUserRepository):
                 "UPDATE users SET nickname = ? WHERE user_id = ?", (nickname, user_id)
             ).rowcount == 1
 
+    def sync_platform_nickname(self, user_id: str, nickname: str) -> None:
+        conn = self._get_connection()
+        row = conn.execute(
+            "SELECT nickname FROM users WHERE user_id = ? AND is_ai = 0 AND is_system = 0",
+            (user_id,),
+        ).fetchone()
+        if row is None or row["nickname"] == nickname:
+            return
+
+        with self.write_transaction() as conn:
+            conn.execute(
+                "UPDATE users SET nickname = ? WHERE user_id = ? "
+                "AND is_ai = 0 AND is_system = 0 AND nickname IS ?",
+                (nickname, user_id, row["nickname"]),
+            )
+
     def update_player_fields(self, user_id: str, fields: Dict[str, Any], *, conn=None) -> bool:
         allowed = {
             "nickname", "coins", "premium_currency", "total_fishing_count",

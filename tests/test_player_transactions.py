@@ -71,6 +71,19 @@ class PlayerTransactionTests(unittest.TestCase):
     def balances(self):
         return tuple(self.repo.get_by_id(key).coins for key in ("sender", "receiver", "other"))
 
+    def test_platform_nickname_sync_only_updates_existing_human_profile(self):
+        with self.conn:
+            self.conn.execute("UPDATE users SET is_ai = 1 WHERE user_id = 'other'")
+        self.repo.sync_platform_nickname("sender", "新 QQ 昵称")
+        with patch.object(self.repo, "write_transaction", side_effect=AssertionError("unexpected write")):
+            self.repo.sync_platform_nickname("sender", "新 QQ 昵称")
+            self.repo.sync_platform_nickname("missing", "陌生人")
+            self.repo.sync_platform_nickname("other", "AI 外部昵称")
+        self.assertEqual(self.repo.get_by_id("sender").nickname, "新 QQ 昵称")
+        self.assertEqual(self.repo.get_by_id("other").nickname, "other")
+        self.assertIsNone(self.repo.get_by_id("missing"))
+        self.assertEqual(self.balances(), (100, 20, 20))
+
     def test_transfer_commits_both_balances_and_tax(self):
         self.assertTrue(self.service.transfer_coins("sender", "receiver", 40)["success"])
         self.assertEqual(self.balances(), (58, 60, 20))

@@ -12,6 +12,15 @@ if TYPE_CHECKING:
     from ..main import FishingPlugin
 
 
+async def sync_qq_nickname(self: "FishingPlugin", event: AstrMessageEvent, sender_id: str):
+    nickname = event.get_sender_name()
+    if not isinstance(nickname, str):
+        return
+    nickname = nickname.strip()
+    if nickname and nickname != sender_id:
+        await run_in_thread(self.user_repo.sync_platform_nickname, sender_id, nickname)
+
+
 async def register_user(self: "FishingPlugin", event: AstrMessageEvent):
     """注册用户命令"""
     user_id = self._get_effective_user_id(event)

@@ -168,10 +168,16 @@ class UpdateNoticeTests(unittest.IsolatedAsyncioTestCase):
                         and node.name == "notify_internal_update")
         self.assertTrue(any("ALL" in ast.unparse(item) for item in listener.decorator_list))
         listener.decorator_list = []
+        synchronized = []
+
+        async def sync_qq_nickname(owner, event, sender_id):
+            synchronized.append(sender_id)
+
         namespace = {
             "AstrMessageEvent": object,
             "Comp": SimpleNamespace(At=lambda **kw: ("at", kw["qq"]), Plain=lambda text: ("plain", text)),
             "logger": SimpleNamespace(warning=lambda text: None),
+            "common_handlers": SimpleNamespace(sync_qq_nickname=sync_qq_nickname),
         }
         exec(compile(ast.Module(body=[listener], type_ignores=[]), "listener", "exec"), namespace)
         self.upgrade()
@@ -182,13 +188,17 @@ class UpdateNoticeTests(unittest.IsolatedAsyncioTestCase):
             get_sender_id=lambda: "p", get_self_id=lambda: "bot",
             get_group_id=lambda: "group", is_stopped=lambda: False,
             chain_result=lambda chain: chain, send=send,
+            platform_meta=SimpleNamespace(platform_name="aiocqhttp"),
         )
         owner = SimpleNamespace(update_notice_service=self.service)
         await namespace["notify_internal_update"](owner, event)
         self.assertEqual(messages[0][0], ("at", "p"))
+        self.assertEqual(synchronized, ["p"])
         event.get_group_id = lambda: "other-group"
+        event.platform_meta.platform_name = "other"
         await namespace["notify_internal_update"](owner, event)
         self.assertEqual(len(messages), 1)
+        self.assertEqual(synchronized, ["p"])
         self.upgrade("1.0.2")
         owner.update_notice_service = self.service
         event.get_group_id = lambda: ""

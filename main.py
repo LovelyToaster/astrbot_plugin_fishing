@@ -1424,9 +1424,14 @@ class FishingPlugin(Star):
         sender_id = str(event.get_sender_id())
         if sender_id == str(event.get_self_id()):
             return
+        platform = str(getattr(getattr(event, "platform_meta", None), "platform_name", ""))
+        if platform in ("aiocqhttp", "qqofficial"):
+            try:
+                await common_handlers.sync_qq_nickname(self, event, sender_id)
+            except Exception as exc:
+                logger.warning(f"QQ 昵称同步失败: {exc}")
         if event.get_group_id():
             try:
-                platform = str(getattr(event.platform_meta, "platform_name", ""))
                 self.achievement_repo.save_achievement_session(
                     sender_id, platform, str(event.unified_msg_origin), sender_id)
                 await self._send_achievement_notice(sender_id)
