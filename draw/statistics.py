@@ -22,9 +22,9 @@ def format_number(number):
     if isinstance(number, str):
         # 已是格式化后的字符串（如成功率），直接返回
         return number
-    if number < 10000:
+    if abs(number) < 10000:
         return str(number)
-    return format_large_number(number)
+    return ("-" if number < 0 else "") + format_large_number(abs(number))
 
 
 def draw_user_statistics_image(data: Dict[str, Any], output_path: str) -> None:

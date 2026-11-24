@@ -29,10 +29,16 @@ from core.repositories.sqlite_statistics_repo import SqliteStatisticsRepository
 from core.repositories.sqlite_user_repo import SqliteUserRepository
 from core.domain.models import User
 from core.services.statistics_service import get_period_range
-from draw.statistics import draw_period_report_image, draw_period_report_image_async
+from draw.statistics import draw_period_report_image, draw_period_report_image_async, format_number
 
 
 class PeriodStatisticsTests(unittest.TestCase):
+    def test_coin_format_preserves_negative_sign_and_magnitude(self):
+        for value, expected in ((-81703563, "-81.7M"), (-10000, "-10K"),
+                                (-9999, "-9999"), (81703563, "81.7M")):
+            with self.subTest(value=value):
+                self.assertEqual(format_number(value), expected)
+
     def test_scheduled_report_delivery_survives_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "reports.db")
@@ -122,8 +128,8 @@ class PeriodStatisticsTests(unittest.TestCase):
             "coins_net": {
                 "nickname": "甲",
                 "earned": 1000,
-                "spent": 300,
-                "amount": 700,
+                "spent": 81704563,
+                "amount": -81703563,
             },
             "fishing": {"nickname": "甲", "count": 4, "value": 400},
             "steal": None,
