@@ -239,7 +239,6 @@ class DeepSeaHandlerTests(unittest.TestCase):
         self.assertEqual(fields["oxygen_cost_up"]["default"], 8)
         self.assertEqual(fields["oxygen_supply_amount"]["default"], 20)
         self.assertEqual(fields["base_reward_ratio"]["default"], 0.2)
-        self.assertEqual(fields["max_moves"]["default"], 20)
         for legacy_key in ("rounds_shallow", "rounds_deep", "rounds_abyss", "gold_cap_multiplier"):
             self.assertIn("仅旧局", fields[legacy_key]["description"])
         for name, field in fields.items():
@@ -260,7 +259,6 @@ class DeepSeaHandlerTests(unittest.TestCase):
             ("deep_sea_oxygen_cost_up", "oxygen_cost_up"),
             ("deep_sea_oxygen_supply_amount", "oxygen_supply_amount"),
             ("deep_sea_base_reward_ratio", "base_reward_ratio"),
-            ("deep_sea_max_moves", "max_moves"),
         ):
             self.assertIn(
                 f'"{service_key}": deep_sea_config.get("{config_key}",',

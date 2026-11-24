@@ -353,7 +353,6 @@ class FishingPlugin(Star):
             "deep_sea_oxygen_cost_up": deep_sea_config.get("oxygen_cost_up", 8),
             "deep_sea_oxygen_supply_amount": deep_sea_config.get("oxygen_supply_amount", 20),
             "deep_sea_base_reward_ratio": deep_sea_config.get("base_reward_ratio", 0.2),
-            "deep_sea_max_moves": deep_sea_config.get("max_moves", 20),
             "daily_reset_hour": game_global_config.get("daily_reset_hour", 0),
             "rare_fish_pool_refresh_interval_hours": game_global_config.get("rare_fish_pool_refresh_interval_hours", 1),
             "user": {

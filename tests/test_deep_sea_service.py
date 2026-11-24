@@ -572,9 +572,8 @@ class DeepSeaServiceTests(unittest.TestCase):
 
     def test_lobby_does_not_claim_unreachable_break_even_count(self):
         self.v3_service.config["deep_sea_base_reward_ratio"] = 0.01
-        self.v3_service.config["deep_sea_max_moves"] = 20
         lobby = self.v3_service.get_lobby("u1")
-        self.assertIn("需探索100个新地点才能覆盖门票，已超过本局20次移动上限", lobby)
+        self.assertIn("需探索100个新地点才能覆盖门票，本局最多可探索24个新地点", lobby)
 
     def test_v3_zero_move_retreat_refunds_fee_without_rewards_or_attempt_refund(self):
         before = self.user()

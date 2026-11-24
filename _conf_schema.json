@@ -249,14 +249,6 @@
         "default": 0.2,
         "min": 0.01,
         "max": 1.0
-      },
-      "max_moves": {
-        "description": "单局最多有效移动次数",
-        "type": "int",
-        "hint": "方向移动的服务端安全上限。",
-        "default": 20,
-        "min": 1,
-        "max": 100
       }
     }
   },

@@ -484,7 +484,8 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
                 "message": "该方向直到地图边界均已探索。本次未移动，不消耗氧气和行动次数。",
                 "event": None, "rewards": {}}
     target_key = _key(*info["position"])
-    if new_state["actions"] >= int(new_state.get("max_actions", MAX_MOVES)):
+    skips_visited = int(state.get("movement_version", 1)) >= 2
+    if not skips_visited and new_state["actions"] >= int(new_state.get("max_actions", MAX_MOVES)):
         new_state["status"] = "returned"
         return {"success": False, "state": new_state, "message": "已达到本局移动上限，自动返航。", "event": None, "rewards": {}, "auto_return": True}
     cost = info["oxygen_cost"]
@@ -495,7 +496,7 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
     binding = {"direction": direction, "position": info["position"],
                "origin": list(state["position"]), "oxygen_cost": cost,
                "skipped": info.get("skipped", 0)}
-    if int(state.get("movement_version", 1)) >= 2:
+    if skips_visited:
         confirmed = confirmed and state.get("pending_target") == binding
     if info["requires_confirmation"] and target_key not in set(new_state.get("visited", [])) and not confirmed:
         new_state["pending_target"] = binding
@@ -552,10 +553,9 @@ def move(state: Mapping[str, Any], direction: str, catalogs: Tuple[Iterable[Any]
         rescued = rescue(new_state)
         new_state = rescued["state"]
         rescue_loss = rescued["actual_loss"]
-    elif (int(new_state.get("movement_version", 1)) >= 2
-          and len(set(new_state["visited"])) == len(new_state["cells"])):
+    elif skips_visited and len(set(new_state["visited"])) == len(new_state["cells"]):
         new_state["status"] = "completed"
-    elif new_state["actions"] >= int(new_state["max_actions"]):
+    elif not skips_visited and new_state["actions"] >= int(new_state["max_actions"]):
         new_state["status"] = "returned"
     warning = "🚨 氧气不足！剩余{}，请寻找补给或 /回头结算。\n".format(new_state["oxygen"]) if 0 < int(new_state["oxygen"]) < 20 else ""
     message = "🛟 氧气耗尽，救援队已将你带回。" if auto_rescue else warning + "{}｜氧气{} (-{})".format(rewards["message"], new_state["oxygen"], cost)

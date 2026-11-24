@@ -94,7 +94,6 @@ class DeepSeaService:
             "oxygen_cost_up": integer("deep_sea_oxygen_cost_up", 8),
             "oxygen_supply_amount": integer("deep_sea_oxygen_supply_amount", 20),
             "base_reward_ratio": ratio,
-            "max_moves": min(20, max(1, integer("deep_sea_max_moves", 20, 1))),
         }
 
     def _daily_usage(self, user: Any, today: str) -> Tuple[int, int]:
@@ -105,7 +104,6 @@ class DeepSeaService:
         state = rules.create_map(
             zone,
             session_id=uuid.uuid4().hex,
-            max_moves=cfg["max_moves"],
             entry_fee=zone_config["fee"],
         )
         state["config"].update({
@@ -119,6 +117,7 @@ class DeepSeaService:
         state.update({
             "user_id": str(user_id),
             "movement_version": 2,
+            "max_actions": len(state["cells"]) - 1,
             "entry_fee": zone_config["fee"],
             "started_at": get_now().isoformat(timespec="seconds"),
             "version": 0,
@@ -158,16 +157,21 @@ class DeepSeaService:
             - int(state.get("entry_fee", 0))
         )
 
-    def _break_even_hint(self, ratio: Any = None, max_moves: Any = None) -> str:
+    @staticmethod
+    def _exploration_limit(state: Dict[str, Any]) -> int:
+        if int(state.get("movement_version", 1)) >= 2:
+            return len(state["cells"]) - 1
+        return int(state.get("max_actions", rules.MAX_MOVES))
+
+    def _break_even_hint(self, ratio: Any = None, max_sites: Optional[int] = None) -> str:
         if ratio is None:
             ratio = self._rule_config()["base_reward_ratio"]
-        if max_moves is None:
-            max_moves = self._rule_config()["max_moves"]
+        if max_sites is None:
+            max_sites = rules.MAP_SIZE ** 2 - 1
         ratio_decimal = Decimal(str(ratio))
         sites = int((Decimal(1) / ratio_decimal).to_integral_value(rounding=ROUND_CEILING))
-        max_moves = int(max_moves)
-        if sites > max_moves:
-            return "需探索{}个新地点才能覆盖门票，已超过本局{}次移动上限。".format(sites, max_moves)
+        if sites > max_sites:
+            return "需探索{}个新地点才能覆盖门票，本局最多可探索{}个新地点。".format(sites, max_sites)
         return "探索{}个新地点可覆盖门票。".format(sites)
 
     def _preview_line(self, state: Dict[str, Any]) -> str:
@@ -245,7 +249,7 @@ class DeepSeaService:
         if int(state.get("rules_version", 0)) == 3:
             ratio = (state.get("config") or {}).get("base_reward_ratio", 0.2)
             text += "\n\n基础打捞比例：{:.0%}，{}".format(
-                float(ratio), self._break_even_hint(ratio, state.get("max_actions", 20)))
+                float(ratio), self._break_even_hint(ratio, self._exploration_limit(state)))
             buffs = state.get("buffs") or []
             if buffs:
                 text += "\n被动效果：" + "、".join(self._buff_display_name(buff) for buff in buffs)
@@ -283,8 +287,8 @@ class DeepSeaService:
                 snapshot["premium_chance"]))
         return "\n".join(lines)
 
-    @staticmethod
-    def _public_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    @classmethod
+    def _public_state(cls, state: Dict[str, Any]) -> Dict[str, Any]:
         """Return a public snapshot without undiscovered map cells or seeds."""
         keys = (
             "session_id", "user_id", "rules_version", "movement_version", "zone", "entry_fee", "position",
@@ -293,6 +297,8 @@ class DeepSeaService:
             "buffs", "sonar_revealed", "hextech_snapshot", "hextech_runtime",
         )
         result = {key: state[key] for key in keys if key in state and key != "pending_settlement"}
+        if int(state.get("movement_version", 1)) >= 2:
+            result["max_actions"] = cls._exploration_limit(state)
         pending = state.get("pending_settlement")
         if isinstance(pending, dict):
             result["pending_settlement"] = {
@@ -417,7 +423,7 @@ class DeepSeaService:
                             "基础打捞按新地点的门票比例{:.0%}累计；{}回头时显示本局净金币。"
                         ).format(
                             float(active_ratio),
-                            self._break_even_hint(active_ratio, active.get("max_actions", 20)),
+                            self._break_even_hint(active_ratio, self._exploration_limit(active)),
                         )
                     lines.append(self._format_active_hint(active))
         except Exception as exc:
@@ -487,7 +493,7 @@ class DeepSeaService:
             ).format(
                 note, zone, started["entry_fee"], started["oxygen"],
                 self._hextech_hint(started), start_ratio,
-                self._break_even_hint(start_ratio, started.get("max_actions", 20)),
+                self._break_even_hint(start_ratio, self._exploration_limit(started)),
                 self._preview_line(started),
             ),
             "adventure": self._public_state(started),
@@ -495,7 +501,8 @@ class DeepSeaService:
 
     def _settlement_message(self, state: Dict[str, Any], settlement: Dict[str, Any], kind: str) -> str:
         counts = self._cargo_counts(state)
-        labels = {"returned": "🏃 回头结算", "rescued": "🛟 氧气耗尽，救援结算", "completed": "🏆 探险结束"}
+        labels = {"returned": "🏃 回头结算", "rescued": "🛟 氧气耗尽，救援结算",
+                  "completed": "🏆 探险结束（已探索全部地点）"}
         refund = int(settlement.get("entry_fee_refund", 0))
         text = "{}\n\n门票：{}金币\n基础打捞：+{}金币\n额外金币：+{}\n净金币：{:+}".format(
             labels.get(kind, "🌊 探险结算"), settlement["entry_fee"],
@@ -623,7 +630,9 @@ class DeepSeaService:
                     kind = None
                 if kind:
                     outcome = self._settle(tx, next_state, kind)
-                    body = self._step_summary(result)
+                    body = self._step_summary(result) if result["success"] else result["message"]
+                    if result["success"] and result.get("auto_return"):
+                        body += "\n已达到旧版移动上限，自动返航。"
                     alert = self._oxygen_alert(next_state)
                     if not result.get("auto_rescue"):
                         cost = result.get("oxygen_cost", 0)

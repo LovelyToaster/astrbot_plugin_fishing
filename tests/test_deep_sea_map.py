@@ -316,9 +316,23 @@ class StraightMovementTests(unittest.TestCase):
     def test_last_new_cell_completes_without_extra_event(self):
         state = self.state()
         state["visited"] = [key for key in state["cells"] if key != "1,2"]
+        state["actions"] = 23
         result = rules.move(state, "下潜")
         self.assertTrue(result["auto_complete"])
         self.assertEqual(result["state"]["status"], "completed")
+
+    def test_existing_skip_visited_session_can_move_past_old_limit(self):
+        state = self.state()
+        other_sites = [key for key in state["cells"] if key not in ("0,2", "1,2")]
+        for actions in (19, 20):
+            with self.subTest(actions=actions):
+                state["actions"] = actions
+                state["visited"] = ["0,2"] + other_sites[:actions]
+                result = rules.move(state, "下潜")
+                self.assertTrue(result["success"])
+                self.assertEqual(result["state"]["status"], "active")
+                self.assertEqual(result["state"]["actions"], actions + 1)
+                self.assertGreater(result["state"]["oxygen"], 0)
 
     def test_old_session_still_moves_one_cell_and_pays_full_cost(self):
         state = self.state()
