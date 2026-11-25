@@ -23,8 +23,8 @@ HELP = (
     "/股市 买 FISH 1　预览买入 1 股；个股行情会显示你当前最多可买多少\n"
     "/股市 卖 FISH 5　预览卖出 5 股\n"
     "/股市 卖 FISH 全部　预览卖出该股全部可卖股数\n"
-    "市价预览会列出预计单价、费用和实扣或到账金额。请在原会话内 1 分钟内回复 "
-    "/股市 确认 确认码，或发送 /股市 取消 确认码。报价变化时会发新预览。\n\n"
+    "市价预览会列出预计单价、费用和实扣或到账金额。1 分钟内在原会话发送 "
+    "/股市 确认 或 /股市 取消，操作你在这里的最新预览。报价变化时，请按新预览提示确认。\n\n"
     "【限价挂单】\n"
     "/股市 挂买 FISH 10 25000　报价不高于 25,000 金币时，最多买 10 股\n"
     "/股市 挂卖 FISH 5 28000　报价不低于 28,000 金币时，最多卖 5 股\n"
@@ -111,9 +111,10 @@ class StockHandlers:
             if action == "订单" and not private:
                 return "请在私聊使用 /股市 " + action + " 查看个人数据。"
             return self.portfolio(user_id, action == "订单")
-        if action in ("确认", "取消") and len(parts) == 2:
+        if action in ("确认", "取消") and len(parts) <= 2:
             return self.render(self.service.confirm(
-                user_id, sender, session, parts[1].upper(), cancel=action == "取消",
+                user_id, sender, session, parts[1].upper() if len(parts) == 2 else None,
+                cancel=action == "取消",
             ))
         if action == "撤单" and len(parts) == 2:
             raw = parts[1].upper()
@@ -164,7 +165,9 @@ class StockHandlers:
             else:
                 details += f"\n冻结 {result['quantity']} 股 · 72 小时有效"
         code = result["code"]
-        return f"{details}\n1 分钟内发送 /股市 确认 {code}\n取消 /股市 取消 {code}"
+        if result.get("requires_code"):
+            return f"交易条件已更新，请核对新预览。\n{details}\n1 分钟内发送 /股市 确认 {code}\n取消 /股市 取消"
+        return f"{details}\n1 分钟内发送 /股市 确认\n取消 /股市 取消\n指定这笔预览 /股市 确认 {code}"
 
     def quotes(self, symbol, user_id=None):
         with self.service.db.get_connection() as conn:

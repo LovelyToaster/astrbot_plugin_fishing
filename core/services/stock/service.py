@@ -426,7 +426,7 @@ class StockService:
                 low = quantity
         return low
 
-    def _save_preview(self, conn, user_id, sender, session, request, now):
+    def _save_preview(self, conn, user_id, sender, session, request, now, *, refreshed=False):
         try:
             preview = self._preview(conn, user_id, request, now)
         except StockError as exc:
@@ -438,21 +438,30 @@ class StockService:
                 maximum = self.max_market_buy(conn, user_id, symbol, now)
                 raise StockError(f"{exc}\n当前最多可市价买入 {maximum} 股。") from exc
             raise
+        if refreshed:
+            preview["requires_code"] = True
         code = token_hex(5).upper()
         conn.execute("INSERT INTO stock_confirmations VALUES(?,?,?,?,?,?,?,NULL)",
                      (code, sender, session, user_id, now+60, json.dumps(request), json.dumps(preview)))
         return {**preview, "code": code, "action": request[0], "symbol": request[1]}
 
     @account_action
-    def confirm(self, user_id, sender, session, code, cancel=False):
+    def confirm(self, user_id, sender, session, code=None, cancel=False):
         now = int(self.clock().timestamp())
         with self.db.write_transaction() as conn:
-            row = conn.execute(
-                "SELECT * FROM stock_confirmations WHERE code=? AND sender=? AND session=? AND user_id=?",
-                (code, sender, session, user_id),
-            ).fetchone()
+            if code is None:
+                row = conn.execute(
+                    "SELECT * FROM stock_confirmations WHERE sender=? AND session=? AND user_id=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (sender, session, user_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM stock_confirmations WHERE code=? AND sender=? AND session=? AND user_id=?",
+                    (code, sender, session, user_id),
+                ).fetchone()
             if row is None:
-                raise StockError("确认码无效。")
+                raise StockError("当前会话没有交易预览。" if code is None else "确认码无效。")
             if row["result"] is not None:
                 return json.loads(row["result"])
             if row["expires"] <= now:
@@ -461,12 +470,17 @@ class StockService:
             if cancel:
                 result = {"message": "已取消预览。"}
             else:
+                previous = json.loads(row["preview"])
+                requires_code = previous.pop("requires_code", False)
+                if requires_code and code is None:
+                    return {**previous, "requires_code": True, "code": row["code"],
+                            "action": request[0], "symbol": request[1]}
                 current = self._preview(conn, user_id, request, now)
-                if current != json.loads(row["preview"]):
-                    result = self._save_preview(conn, user_id, sender, session, request, now)
+                if current != previous:
+                    result = self._save_preview(conn, user_id, sender, session, request, now, refreshed=True)
                 else:
                     result = self._execute(conn, user_id, request, current, now)
-            conn.execute("UPDATE stock_confirmations SET result=? WHERE code=?", (json.dumps(result), code))
+            conn.execute("UPDATE stock_confirmations SET result=? WHERE code=?", (json.dumps(result), row["code"]))
         if result.get("delta"):
             self.users.record_balance_statistics(user_id, result["delta"], source="stock_trade")
         if "trade_id" in result:

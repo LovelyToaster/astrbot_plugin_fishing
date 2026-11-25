@@ -196,6 +196,33 @@ class StockServiceTests(unittest.TestCase):
         self.assertEqual(handler.handle(["持仓"],"u","u","group",False,False), "暂无股票持仓。")
         self.assertIn("私聊",handler.handle(["订单"],"u","u","group",False,False))
 
+    def test_code_optional_confirmation_uses_latest_preview_in_this_session(self):
+        self.tick()
+        self.submit("open")
+        self.service.preview("u", "u", "group", ["buy", "FISH", 1, None])
+        latest = self.service.preview("u", "u", "group", ["buy", "BANK", 1, None])
+        with self.assertRaisesRegex(StockError, "没有交易预览"):
+            self.service.confirm("u", "u", "private-other")
+        result = self.service.confirm("u", "u", "group")
+        self.assertIn("BANK", result["message"])
+        self.assertEqual(self.service.confirm("u", "u", "group"), result)
+        self.assertEqual(self.service.confirm("u", "u", "group", latest["code"]), result)
+        self.assertEqual(self.fetch("SELECT COUNT(*) FROM stock_trades"), 1)
+
+    def test_refreshed_preview_requires_new_code(self):
+        self.tick()
+        self.submit("open")
+        self.now += timedelta(minutes=59, seconds=50)
+        self.service.preview("u", "u", "group", ["buy", "FISH", 1, None])
+        self.now += timedelta(seconds=10)
+        self.tick()
+        refreshed = self.service.confirm("u", "u", "group")
+        self.assertTrue(refreshed["requires_code"])
+        self.assertEqual(self.service.confirm("u", "u", "group"), refreshed)
+        self.assertEqual(self.fetch("SELECT COUNT(*) FROM stock_trades"), 0)
+        self.service.confirm("u", "u", "group", refreshed["code"])
+        self.assertEqual(self.fetch("SELECT COUNT(*) FROM stock_trades"), 1)
+
     def test_market_buy_limit_matches_preview(self):
         self.tick()
         self.submit("open")
