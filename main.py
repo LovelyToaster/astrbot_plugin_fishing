@@ -26,7 +26,6 @@ from .core.repositories.sqlite_shop_repo import SqliteShopRepository
 from .core.repositories.sqlite_log_repo import SqliteLogRepository
 from .core.repositories.sqlite_achievement_repo import SqliteAchievementRepository
 from .core.repositories.sqlite_user_buff_repo import SqliteUserBuffRepository
-from .core.repositories.sqlite_exchange_repo import SqliteExchangeRepository
 from .core.repositories.sqlite_red_packet_repo import SqliteRedPacketRepository
 from .core.repositories.sqlite_loan_repo import SqliteLoanRepository
 from .core.repositories.sqlite_bank_repo import SqliteBankRepository
@@ -56,7 +55,6 @@ from .core.services.daily_activity_service import DailyActivityService
 from .core.services.game_mechanics_service import GameMechanicsService
 from .core.services.effect_manager import EffectManager
 from .core.services.fishing_zone_service import FishingZoneService
-from .core.services.exchange_service import ExchangeService
 from .core.services.stock.service import StockError, StockService
 from .core.services.sicbo_service import SicboService
 from .core.services.red_packet_service import RedPacketService
@@ -115,7 +113,6 @@ from .handlers import (
 )
 from .handlers.fishing_handlers import FishingHandlers
 from .handlers.aquarium_handlers import AquariumHandlers
-from .handlers.exchange_handlers import ExchangeHandlers
 from .handlers.stock_handlers import StockHandlers
 from .handlers.loan_handlers import LoanHandlers
 from .handlers.bank_handlers import BankHandlers
@@ -299,27 +296,6 @@ class FishingPlugin(Star):
         loan_config = config.get("loan", {})  # 新增借贷配置
         avatar_config = config.get("avatar_config", {})
         
-        # 直接从框架获取 exchange 配置（不重建）
-        exchange_config = config.get("exchange", {})
-        if not exchange_config:
-            # 如果框架返回空字典，说明嵌套配置不被支持，手动构建默认值
-            logger.warning("[CONFIG] Exchange config is empty, using defaults")
-            exchange_config = {
-                "account_fee": 100000,
-                "capacity": 1000,
-                "tax_rate": 0.05,
-                "volatility": {"dried_fish": 0.08, "fish_roe": 0.12, "fish_oil": 0.10},
-                "event_chance": 0.1,
-                "max_change_rate": 0.2,
-                "min_price": 1,
-                "max_price": 1000000,
-                "sentiment_weights": {"panic": 0.1, "pessimistic": 0.2, "neutral": 0.4, "optimistic": 0.2, "euphoric": 0.1},
-                "merge_window_minutes": 30,
-                "initial_prices": {"dried_fish": 6000, "fish_roe": 12000, "fish_oil": 10000}
-            }
-        else:
-            logger.info(f"[CONFIG] Exchange capacity loaded: {exchange_config.get('capacity', 'NOT SET')}")
-        
         self.game_config = {
             "fishing": {
                 "cost": config.get("fish_cost", 10), 
@@ -410,7 +386,6 @@ class FishingPlugin(Star):
                 "server_url": avatar_config.get("server_url"),
                 "access_token": avatar_config.get("access_token"),
             },
-            "exchange": exchange_config,  # 直接使用框架的配置
             "sicbo": config.get("sicbo", {}),  # 骰宝配置
             "blackjack": config.get("blackjack", {}),  # 21点配置
             "slot": config.get("slot", {}),  # 拉杆机配置
@@ -446,7 +421,6 @@ class FishingPlugin(Star):
         self.user_repo.daily_activity_enabled = self.daily_activity_enabled
         self.inventory_repo.daily_activity_enabled = self.daily_activity_enabled
         self.buff_repo = SqliteUserBuffRepository(db_path)
-        self.exchange_repo = SqliteExchangeRepository(db_path)
         self.bank_repo = SqliteBankRepository(db_path)
         self.cat_repo = SQLiteCatRepository(self.db_manager)
 
@@ -485,9 +459,8 @@ class FishingPlugin(Star):
             statistics_repo=self.statistics_repo,
         )
         self.shop_service = ShopService(self.item_template_repo, self.inventory_repo, self.user_repo, self.shop_repo, self.game_config)
-        # MarketService 依赖 exchange_repo
         self.market_service = MarketService(self.market_repo, self.inventory_repo, self.user_repo, self.log_repo,
-                                           self.item_template_repo, self.exchange_repo, self.game_config)
+                                           self.item_template_repo, self.game_config)
         self.festival_repo = SqliteFestivalRepository(db_path)
         self.achievement_service = AchievementService(self.achievement_repo, self.user_repo, self.inventory_repo,
                                                      self.item_template_repo, self.log_repo)
@@ -548,12 +521,10 @@ class FishingPlugin(Star):
             self.item_template_repo
         )
         
-        # 初始化交易所服务
-        self.exchange_service = ExchangeService(self.user_repo, self.exchange_repo, self.game_config, self.log_repo, self.market_service)
         stock_config = config.get("stock") or {}
         self.stock_service = StockService(
             self.db_manager, self.user_repo, self.log_repo,
-            account_fee=stock_config.get("account_fee", exchange_config.get("account_fee", 100000)),
+            account_fee=stock_config.get("account_fee", (config.get("exchange") or {}).get("account_fee", 100000)),
             allowed_users=stock_config.get("allowed_user_ids", "").split(","),
             game_version=getattr(self.update_notice_service, "current_version", ""),
             reserve_ratio=stock_config.get("maker_reserve_ratio", 0.25),
@@ -646,8 +617,6 @@ class FishingPlugin(Star):
         # 初始化统计服务
         self.statistics_service = StatisticsService(self.statistics_repo, self.user_repo)
         
-        # 初始化交易所处理器
-        self.exchange_handlers = ExchangeHandlers(self)
         self.stock_handlers = StockHandlers(self)
         
         # 初始化借贷处理器
@@ -696,11 +665,6 @@ class FishingPlugin(Star):
 
         # --- 4. 启动后台任务 ---
         
-        self._scheduler.register_sync_calendar(
-            "exchange_prices", self.exchange_service.price_service.current_price_slot,
-            self._run_legacy_exchange_window,
-            clock=get_server_now, retry_delay=60,
-        )
         if self.stock_enabled:
             self._scheduler.register_sync_calendar(
                 "stock_prices", self.stock_service.due, self.stock_service.run_window,
@@ -2549,13 +2513,6 @@ class FishingPlugin(Star):
         async for r in self.bank_handlers.deposit_records(event):
             yield r
 
-    # =========== 交易所 ==========
-
-    def _run_legacy_exchange_window(self, slot, should_stop):
-        transition = self.stock_service.transition_status()
-        if transition is None or transition["cutover"] is None:
-            self.exchange_service.price_service.run_price_window(slot, should_stop)
-
     @filter.command("股市", alias={"股票"})
     async def stock_market(self, event: AstrMessageEvent):
         args = event.message_str.split()[1:]
@@ -2566,13 +2523,13 @@ class FishingPlugin(Star):
             try:
                 if args[-1] == "停买旧商品":
                     await self._scheduler.run_sync(self.stock_service.stop_legacy_buys, str(event.get_sender_id()))
-                    yield event.plain_result("旧商品已停买。旧仓卖出和下架仍可用，满 24 小时后方可切换。")
+                    yield event.plain_result("已记录停买时间，满 24 小时后可执行切换。")
                 else:
                     count, total = await self._scheduler.run_sync(
                         self.stock_service.cutover, str(event.get_sender_id()), self.data_dir,
                         args[-1] == "立即切换旧商品",
                     )
-                    yield event.plain_result(f"已折现 {count} 条旧仓记录，共 {total:,} 金币。")
+                    yield event.plain_result(f"已折现 {count} 条旧仓记录，共 {total:,} 金币。若股市已在配置中启用，请重载插件。")
             except (StockError, ValueError) as exc:
                 yield event.plain_result(str(exc))
             return
@@ -2581,41 +2538,23 @@ class FishingPlugin(Star):
 
     @filter.command("交易所")
     @_hextech_prompt_after_command
-    async def exchange_main(self, event: AstrMessageEvent):
-        """查看交易所信息和进行交易。用法：交易所 [买入/卖出] [商品] [数量]"""
-        transition = self.stock_service.transition_status()
-        if transition is not None and transition["cutover"] is not None:
-            if len(event.message_str.split()) > 1:
-                yield event.plain_result("旧商品已结算。使用 /股市 帮助查看股票交易。")
-            else:
-                async for reply in self.stock_handlers.dispatch(event, []):
-                    yield reply
+    async def legacy_exchange_command(self, event: AstrMessageEvent):
+        if len(event.message_str.split()) > 1:
+            yield event.plain_result("旧商品交易已关闭。使用 /股市 帮助查看股票交易。")
             return
-        async for r in self.exchange_handlers.exchange_main(event):
-            yield r
+        async for reply in self.stock_handlers.dispatch(event, []):
+            yield reply
 
     @filter.command("持仓")
     @_hextech_prompt_after_command
     async def view_inventory(self, event: AstrMessageEvent):
-        """查看你在交易所的持仓情况"""
-        transition = self.stock_service.transition_status()
-        if transition is not None and transition["cutover"] is not None:
-            async for reply in self.stock_handlers.dispatch(event, ["持仓"]):
-                yield reply
-            return
-        async for r in self.exchange_handlers.view_inventory(event):
-            yield r
+        async for reply in self.stock_handlers.dispatch(event, ["持仓"]):
+            yield reply
 
     @filter.command("清仓")
     @_hextech_prompt_after_command
     async def clear_inventory(self, event: AstrMessageEvent):
-        """清空交易所持仓，将所有商品按当前价格卖出"""
-        transition = self.stock_service.transition_status()
-        if transition is not None and transition["cutover"] is not None:
-            yield event.plain_result("旧商品已结算。用 /股市 卖 股票代码 全部 查看卖出预览。")
-            return
-        async for r in self.exchange_handlers.clear_inventory(event):
-            yield r
+        yield event.plain_result("用 /股市 卖 股票代码 全部 查看卖出预览。")
 
     # =========== 管理后台 ==========
 

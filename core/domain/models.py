@@ -157,43 +157,6 @@ class UserGachaUp:
     updated_at: Optional[str] = None
 
 @dataclass
-class Commodity:
-    """代表一种大宗商品的模板信息"""
-    commodity_id: str  # e.g., 'dried_fish', 'fish_roe', 'fish_oil'
-    name: str
-    description: str
-
-
-# ---------------------------------
-# 交易所实体 (Exchange Entities)
-# ---------------------------------
-
-@dataclass
-class Exchange:
-    """代表交易所的商品价格记录"""
-    date: str  # YYYY-MM-DD
-    time: str  # HH:MM:SS
-    commodity_id: str
-    price: int
-    update_type: str = "auto"  # 'auto' 或 'manual'
-    created_at: str = ""  # ISO格式时间戳
-
-@dataclass
-class UserCommodity:
-    """代表用户持有的一个具体的大宗商品实例"""
-    instance_id: int
-    user_id: str
-    commodity_id: str
-    quantity: int
-    purchase_price: int
-    purchased_at: datetime
-    expires_at: datetime
-
-# ---------------------------------
-# 用户数据实体 (User Data Entities)
-# ---------------------------------
-
-@dataclass
 class UserRodInstance:
     """代表用户拥有的一个具体的鱼竿实例"""
     rod_instance_id: int
@@ -252,7 +215,7 @@ class User:
     showcase_capacity: int = 10  # 展示柜容量
     showcase_signature: str = "快来参观我的展示柜吧！"  # 展示柜个性签名
     fishing_zone_id: int = 1  # 默认钓鱼区域ID
-    exchange_account_status: bool = False # 交易所账户状态
+    exchange_account_status: bool = False # 股市账户状态（沿用旧存档字段）
 
     makeup_count_month: Optional[int] = None  # 补签计数月份（YYYYMM格式）
     makeup_count: int = 0  # 当月已补签次数
@@ -402,7 +365,6 @@ class MarketListing:
     item_instance_id: Optional[int] = None  # 实例ID，用于显示短码
     refine_level: int = 1
     quality_level: int = 0  # 品质等级（仅对鱼类有效，0=普通，1=高品质）
-    expires_at: Optional[datetime] = None  # 腐败日期，主要用于大宗商品
     is_anonymous: bool = False  # 是否为匿名上架
     unit_value: Optional[int] = None  # 鱼类在上架时的结算单价
 

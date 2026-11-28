@@ -1,7 +1,6 @@
 from ..utils import get_server_now, as_server_time
-from .stock.legacy_settlement import legacy_buy_stopped
 from typing import Dict, Any, Optional
-from datetime import datetime, timedelta
+from datetime import timedelta
 import sqlite3
 
 from astrbot.api import logger
@@ -12,9 +11,8 @@ from ..repositories.abstract_repository import (
     AbstractUserRepository,
     AbstractLogRepository,
     AbstractItemTemplateRepository,
-    AbstractExchangeRepository,
 )
-from ..domain.models import MarketListing, TaxRecord, UserCommodity
+from ..domain.models import MarketListing, TaxRecord
 from .account_lock import account_action, locked_accounts
 
 
@@ -29,7 +27,6 @@ class MarketService:
         user_repo: AbstractUserRepository,
         log_repo: AbstractLogRepository,
         item_template_repo: AbstractItemTemplateRepository,
-        exchange_repo: AbstractExchangeRepository,
         config: Dict[str, Any]
     ):
         self.market_repo = market_repo
@@ -37,7 +34,6 @@ class MarketService:
         self.user_repo = user_repo
         self.log_repo = log_repo
         self.item_template_repo = item_template_repo
-        self.exchange_repo = exchange_repo
         self.config = config
         
         # 确保虚拟市场用户存在（用于托管上架的装备）
@@ -63,7 +59,7 @@ class MarketService:
             logger.info("创建虚拟市场用户(MARKET)用于托管上架装备")
 
     def cleanup_expired_listings(self):
-        """Return old listings and discard spoiled commodities."""
+        """返还上架超过五天的物品。"""
         listings, _ = self.market_repo.get_all_listings()
         now = get_server_now()
         for listing in listings:
@@ -85,14 +81,12 @@ class MarketService:
             accessories = [item for item in listings if item.item_type == "accessory"]
             items = [item for item in listings if item.item_type == "item"]
             fish = [item for item in listings if item.item_type == "fish"]
-            commodities = [item for item in listings if item.item_type == "commodity"]
             return {
                 "success": True,
                 "rods": rods,
                 "accessories": accessories,
                 "items": items,
                 "fish": fish,
-                "commodities": commodities
             }
         except Exception as e:
             return {"success": False, "message": f"获取市场列表失败: {e}"}
@@ -118,7 +112,6 @@ class MarketService:
             "item_name": rod_template.name if rod_template else None,
             "item_description": rod_template.description if rod_template else None,
             "item_refine_level": item_to_list.refine_level,
-            "expires_at": None
         }
 
     def _validate_accessory_listing(self, user_id: str, item_instance_id: int, *, conn) -> Dict[str, Any]:
@@ -142,7 +135,6 @@ class MarketService:
             "item_name": accessory_template.name if accessory_template else None,
             "item_description": accessory_template.description if accessory_template else None,
             "item_refine_level": item_to_list.refine_level,
-            "expires_at": None
         }
 
     def _validate_item_listing(self, user_id: str, item_instance_id: int, quantity: int, *, conn) -> Dict[str, Any]:
@@ -163,7 +155,6 @@ class MarketService:
             "item_name": item_template.name if item_template else None,
             "item_description": item_template.description if item_template else None,
             "item_refine_level": 1,
-            "expires_at": None
         }
 
     def _validate_fish_listing(self, user_id: str, item_instance_id: int, quantity: int, quality_level: int, *, conn) -> Dict[str, Any]:
@@ -190,34 +181,7 @@ class MarketService:
             "item_name": fish_template.name if fish_template else None,
             "item_description": fish_template.description if fish_template else None,
             "item_refine_level": 1,
-            "expires_at": None,
             "unit_value": fish_item.unit_value,
-        }
-
-    def _validate_commodity_listing(self, user_id: str, item_instance_id: int, quantity: int, *, conn) -> Dict[str, Any]:
-        """验证大宗商品上架"""
-        user_commodity = self.exchange_repo.get_user_commodity_by_instance_id(item_instance_id, conn=conn)
-        if not user_commodity or user_commodity.user_id != user_id:
-            return {"success": False, "message": "大宗商品不存在或不属于你"}
-        if user_commodity.quantity < quantity:
-            return {"success": False, "message": f"数量不足，你只有 {user_commodity.quantity} 份"}
-        
-        commodity_template = self.exchange_repo.get_commodity_by_id(user_commodity.commodity_id, conn=conn)
-        item_template_id = user_commodity.commodity_id
-        
-        if self._commodity_expired(user_commodity.expires_at, get_server_now()):
-            return {"success": False, "message": "大宗商品已腐败，无法上架"}
-        if not commodity_template:
-            return {"success": False, "message": "大宗商品模板不存在"}
-
-        return {
-            "success": True,
-            "item_template_id": item_template_id,
-            "item_name": commodity_template.name,
-            "item_description": commodity_template.description,
-            "item_refine_level": 1,
-            "expires_at": user_commodity.expires_at,
-            "remaining_quantity": user_commodity.quantity - quantity
         }
 
     @account_action
@@ -237,8 +201,6 @@ class MarketService:
         try:
             with self.user_repo.write_transaction() as conn:
                 seller = self.user_repo.get_by_id(user_id, conn=conn)
-                if item_type == "commodity" and legacy_buy_stopped(conn):
-                    return {"success": False, "message": "旧商品已停止上架。"}
                 if not seller:
                     return {"success": False, "message": "找不到玩家资料，请确认已注册"}
                 if not seller.can_afford(tax_cost):
@@ -249,7 +211,6 @@ class MarketService:
                     "accessory": (self._validate_accessory_listing, ()),
                     "item": (self._validate_item_listing, (quantity,)),
                     "fish": (self._validate_fish_listing, (quantity, quality_level)),
-                    "commodity": (self._validate_commodity_listing, (quantity,)),
                 }
                 if item_type not in validators:
                     return {"success": False, "message": "该类型的物品无法上架"}
@@ -265,11 +226,11 @@ class MarketService:
                     item_instance_id=item_instance_id if item_type not in ("item", "fish") else None,
                     quantity=quantity, item_name=details["item_name"],
                     item_description=details["item_description"], price=price, listed_at=now,
-                    expires_at=details["expires_at"], refine_level=details["item_refine_level"],
+                    refine_level=details["item_refine_level"],
                     quality_level=quality_level if item_type == "fish" else 0,
                     is_anonymous=is_anonymous, unit_value=details.get("unit_value"),
                 )
-                self._take_listing_asset(listing, details.get("remaining_quantity", 0), conn)
+                self._take_listing_asset(listing, conn)
                 if tax_cost and not self.user_repo.apply_balance_delta(
                     conn, user_id, coins_delta=-tax_cost, required_coins=tax_cost,
                 ):
@@ -291,7 +252,7 @@ class MarketService:
             "message": f"成功将【{listing.item_name}】上架市场{quantity_text}，总价 {price} 金币 (手续费: {tax_cost} 金币)",
         }
 
-    def _take_listing_asset(self, listing, remaining_commodity, conn):
+    def _take_listing_asset(self, listing, conn):
         owner = listing.user_id
         if listing.item_type == "rod":
             self.inventory_repo.transfer_rod_instance_ownership(
@@ -307,19 +268,13 @@ class MarketService:
             self.inventory_repo.update_fish_quantity(
                 owner, listing.item_id, -listing.quantity, listing.quality_level, listing.unit_value, conn=conn,
             )
-        elif remaining_commodity:
-            self.exchange_repo.update_user_commodity_quantity(
-                listing.item_instance_id, remaining_commodity, conn=conn,
-            )
-        else:
-            self.exchange_repo.delete_user_commodity(listing.item_instance_id, conn=conn)
 
     def get_market_id_by_instance_id(self, item_type: str, instance_id: int) -> Optional[int]:
         """
         根据实例ID查找市场ID
         
         Args:
-            item_type: 物品类型 ("rod", "accessory", "commodity")
+            item_type: 物品类型 ("rod", "accessory")
             instance_id: 实例ID
             
         Returns:
@@ -392,8 +347,6 @@ class MarketService:
                     return {"success": False, "message": "该商品不存在或已被购买"}
                 if listing.price != candidate.price:
                     return {"success": False, "message": "商品价格已变化，请查看后重试"}
-                if listing.item_type == "commodity" and legacy_buy_stopped(conn):
-                    return {"success": False, "message": "旧商品已停止买入。"}
                 now = get_server_now()
                 if self._listing_due(listing, now):
                     return {"success": False, "message": "该挂单已过期，无法购买"}
@@ -402,8 +355,6 @@ class MarketService:
                     return {"success": False, "message": "找不到买家的玩家资料"}
                 if not self.user_repo.get_by_id(listing.user_id, conn=conn):
                     return {"success": False, "message": "卖家信息丢失，交易无法进行"}
-                if listing.item_type == "commodity" and not buyer.exchange_account_status:
-                    return {"success": False, "message": "你需要先开通交易所账户才能购买大宗商品"}
                 if listing.price <= 0:
                     raise ValueError("挂单价格无效")
 
@@ -413,7 +364,7 @@ class MarketService:
                     return {"success": False, "message": f"金币不足，需要 {listing.price} 金币"}
                 if not self.user_repo.apply_balance_delta(conn, listing.user_id, coins_delta=listing.price):
                     raise ValueError("卖家余额无法入账")
-                self._deliver_listing_asset(listing, buyer_id, conn, returning=False)
+                self._deliver_listing_asset(listing, buyer_id, conn)
                 self.market_repo.remove_listing(market_id, conn=conn)
         except (sqlite3.Error, ValueError):
             logger.error(f"市场购买失败 ({market_id})", exc_info=True)
@@ -428,7 +379,7 @@ class MarketService:
             message += "\n🐠 请前往水族箱查收你的鱼类！"
         return {"success": True, "message": message}
 
-    def _deliver_listing_asset(self, listing, user_id, conn, *, returning):
+    def _deliver_listing_asset(self, listing, user_id, conn):
         if listing.item_type == "rod":
             self.inventory_repo.transfer_rod_instance_ownership(
                 listing.item_instance_id, user_id, expected_owner="MARKET", conn=conn,
@@ -443,35 +394,12 @@ class MarketService:
             self.inventory_repo.add_fish_to_aquarium(
                 user_id, listing.item_id, listing.quantity, listing.quality_level, listing.unit_value, conn=conn,
             )
-        elif listing.item_type == "commodity":
-            if returning:
-                capacity = self.config.get("exchange", {}).get("capacity", 1000)
-                owned = self.exchange_repo.get_user_commodities(user_id, conn=conn)
-                if sum(item.quantity for item in owned) + listing.quantity > capacity:
-                    raise ValueError("卖家交易所容量不足，无法返还物品")
-            now = get_server_now()
-            self.exchange_repo.add_user_commodity(UserCommodity(
-                instance_id=0, user_id=user_id, commodity_id=listing.item_id, quantity=listing.quantity,
-                purchase_price=0 if returning else listing.price, purchased_at=now,
-                expires_at=listing.expires_at or now + timedelta(days=3),
-            ), conn=conn)
         else:
             raise ValueError(f"不支持的物品类型: {listing.item_type}")
 
     @staticmethod
-    def _local_naive(value):
-        return as_server_time(value)
-
-    @classmethod
-    def _commodity_expired(cls, expires_at, now):
-        return expires_at is not None and cls._local_naive(expires_at) <= now
-
-    @classmethod
-    def _listing_due(cls, listing, now):
-        return (
-            (listing.item_type == "commodity" and cls._commodity_expired(listing.expires_at, now))
-            or (listing.listed_at is not None and cls._local_naive(listing.listed_at) < now - timedelta(days=5))
-        )
+    def _listing_due(listing, now):
+        return listing.listed_at is not None and as_server_time(listing.listed_at) < now - timedelta(days=5)
 
     def _delist(self, market_id, *, owner_id=None, due_only=False):
         try:
@@ -490,19 +418,16 @@ class MarketService:
                     return {"success": False, "message": "该挂单尚未过期"}
 
                 seller = self.user_repo.get_by_id(listing.user_id, conn=conn)
-                expired = listing.item_type == "commodity" and self._commodity_expired(listing.expires_at, now)
-                if seller and not expired:
-                    self._deliver_listing_asset(listing, listing.user_id, conn, returning=True)
-                elif owner_id is not None and not seller:
+                if seller:
+                    self._deliver_listing_asset(listing, listing.user_id, conn)
+                elif owner_id is not None:
                     return {"success": False, "message": "找不到玩家资料，请确认已注册"}
                 self.market_repo.remove_listing(market_id, conn=conn)
         except (sqlite3.Error, ValueError) as exc:
             logger.error(f"市场下架失败 ({market_id})", exc_info=True)
             return {"success": False, "message": f"下架失败: {exc}"}
 
-        if expired:
-            message = "商品已下架（大宗商品已腐败）"
-        elif not seller:
+        if not seller:
             message = "商品已下架（卖家不存在，物品已清除）"
         elif owner_id is None:
             message = f"商品已下架，已返还给卖家 {seller.nickname}"
@@ -583,7 +508,6 @@ class MarketService:
                 "accessory_count": len([i for i in all_listings if i.item_type == "accessory"]),
                 "item_count": sum(i.quantity for i in all_listings if i.item_type == "item"),
                 "fish_count": sum(i.quantity for i in all_listings if i.item_type == "fish"),
-                "commodity_count": sum(i.quantity for i in all_listings if i.item_type == "commodity")
             }
             
             return {

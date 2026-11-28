@@ -3,7 +3,7 @@ from ..database.connections import open_database_connection
 import sqlite3
 from contextlib import nullcontext
 import threading
-from typing import Optional, List, Tuple, Any
+from typing import Optional, List, Any
 from datetime import datetime
 
 from astrbot.api import logger
@@ -46,40 +46,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                 logger.warning(f"Failed to parse listed_at: {data['listed_at']}. Falling back to current time.")
                 data['listed_at'] = get_server_now()
         
-        # 确保 expires_at 是 datetime 对象或 None
-        if 'expires_at' in data and isinstance(data['expires_at'], str):
-            try:
-                data['expires_at'] = datetime.fromisoformat(data['expires_at'].replace('Z', '+00:00'))
-            except (ValueError, AttributeError):
-                data['expires_at'] = None
-        
         return MarketListing(**data)
-
-    def _row_to_listing(self, row: Tuple) -> MarketListing:
-        (
-            market_id, user_id, seller_nickname, item_type, item_id, item_instance_id,
-            item_name, item_description, quantity, price, listed_at_str, refine_level, is_anonymous, expires_at_str
-        ) = row
-        unit_value = row[14] if len(row) > 14 else None
-        
-        return MarketListing(
-            market_id=market_id,
-            user_id=user_id,
-            seller_nickname=seller_nickname,
-            item_type=item_type,
-            item_id=item_id,
-            item_instance_id=item_instance_id,
-            item_name=item_name,
-            item_description=item_description,
-            quantity=quantity,
-            price=price,
-            listed_at=datetime.fromisoformat(listed_at_str),
-            refine_level=refine_level,
-            is_anonymous=bool(is_anonymous),
-            expires_at=datetime.fromisoformat(expires_at_str) if expires_at_str else None,
-            unit_value=unit_value,
-        )
-
 
     def get_listing_by_id(self, market_id: int, *, conn=None) -> Optional[MarketListing]:
         """获取单个市场商品"""
@@ -116,7 +83,6 @@ class SqliteMarketRepository(AbstractMarketRepository):
                         WHEN m.item_type = 'accessory' THEN a.name
                         WHEN m.item_type = 'item' THEN i.name
                         WHEN m.item_type = 'fish' THEN f.name
-                        WHEN m.item_type = 'commodity' THEN c.name
                         ELSE '未知物品'
                     END AS item_name,
                     CASE
@@ -124,18 +90,15 @@ class SqliteMarketRepository(AbstractMarketRepository):
                         WHEN m.item_type = 'accessory' THEN a.description
                         WHEN m.item_type = 'item' THEN i.description
                         WHEN m.item_type = 'fish' THEN f.description
-                        WHEN m.item_type = 'commodity' THEN c.description
                         ELSE ''
-                    END AS item_description,
-                    m.expires_at
+                    END AS item_description
                 FROM market m
                 LEFT JOIN users u ON m.user_id = u.user_id
                 LEFT JOIN rods r ON m.item_type = 'rod' AND m.item_id = r.rod_id
                 LEFT JOIN accessories a ON m.item_type = 'accessory' AND m.item_id = a.accessory_id
                 LEFT JOIN items i ON m.item_type = 'item' AND m.item_id = i.item_id
                 LEFT JOIN fish f ON m.item_type = 'fish' AND m.item_id = f.fish_id
-                LEFT JOIN commodities c ON m.item_type = 'commodity' AND m.item_id = c.commodity_id
-                WHERE m.market_id = ?
+                WHERE m.market_id = ? AND m.item_type <> 'commodity'
             """
             
             cursor.execute(query, (market_id,))
@@ -163,7 +126,8 @@ class SqliteMarketRepository(AbstractMarketRepository):
             select_unit_value = "m.unit_value" if "unit_value" in cols else "NULL AS unit_value"
             
             # 构建WHERE条件
-            where_conditions = []
+            # 旧商品挂单由折现事务处理，集市仅展示可交易物品。
+            where_conditions = ["m.item_type <> 'commodity'"]
             params = []
             
             if item_type:
@@ -185,14 +149,13 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     (m.item_type = 'accessory' AND a.name LIKE ?) OR
                     (m.item_type = 'item' AND i.name LIKE ?) OR
                     (m.item_type = 'fish' AND f.name LIKE ?) OR
-                    (m.item_type = 'commodity' AND c.name LIKE ?) OR
                     u.nickname LIKE ?
                 )"""
                 where_conditions.append(search_condition)
                 search_param = f"%{search}%"
-                params.extend([search_param, search_param, search_param, search_param, search_param, search_param])
+                params.extend([search_param] * 5)
             
-            where_clause = " AND ".join(where_conditions) if where_conditions else "1=1"
+            where_clause = " AND ".join(where_conditions)
             
             # 首先获取总数
             count_query = f"""
@@ -203,7 +166,6 @@ class SqliteMarketRepository(AbstractMarketRepository):
                 LEFT JOIN accessories a ON m.item_type = 'accessory' AND m.item_id = a.accessory_id
                 LEFT JOIN items i ON m.item_type = 'item' AND m.item_id = i.item_id
                 LEFT JOIN fish f ON m.item_type = 'fish' AND m.item_id = f.fish_id
-                LEFT JOIN commodities c ON m.item_type = 'commodity' AND m.item_id = c.commodity_id
                 WHERE {where_clause}
             """
             cursor.execute(count_query, params)
@@ -230,7 +192,6 @@ class SqliteMarketRepository(AbstractMarketRepository):
                         WHEN m.item_type = 'accessory' THEN a.name
                         WHEN m.item_type = 'item' THEN i.name
                         WHEN m.item_type = 'fish' THEN f.name
-                        WHEN m.item_type = 'commodity' THEN c.name
                         ELSE '未知物品'
                     END AS item_name,
                     CASE
@@ -238,17 +199,14 @@ class SqliteMarketRepository(AbstractMarketRepository):
                         WHEN m.item_type = 'accessory' THEN a.description
                         WHEN m.item_type = 'item' THEN i.description
                         WHEN m.item_type = 'fish' THEN f.description
-                        WHEN m.item_type = 'commodity' THEN c.description
                         ELSE ''
-                    END AS item_description,
-                    m.expires_at
+                    END AS item_description
                 FROM market m
                 JOIN users u ON m.user_id = u.user_id
                 LEFT JOIN rods r ON m.item_type = 'rod' AND m.item_id = r.rod_id
                 LEFT JOIN accessories a ON m.item_type = 'accessory' AND m.item_id = a.accessory_id
                 LEFT JOIN items i ON m.item_type = 'item' AND m.item_id = i.item_id
                 LEFT JOIN fish f ON m.item_type = 'fish' AND m.item_id = f.fish_id
-                LEFT JOIN commodities c ON m.item_type = 'commodity' AND m.item_id = c.commodity_id
                 WHERE {where_clause}
                 ORDER BY m.listed_at DESC
             """
@@ -278,8 +236,8 @@ class SqliteMarketRepository(AbstractMarketRepository):
             if "is_anonymous" in cols and "item_instance_id" in cols and "quality_level" in cols and "unit_value" in cols:
                 # 新版本：包含所有字段
                 cursor.execute("""
-                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous, item_instance_id, quality_level, unit_value, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous, item_instance_id, quality_level, unit_value)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     listing.user_id,
                     listing.item_type,
@@ -293,14 +251,13 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.is_anonymous,
                     listing.item_instance_id,
                     getattr(listing, 'quality_level', 0),
-                    getattr(listing, 'unit_value', None),
-                    listing.expires_at
+                    getattr(listing, 'unit_value', None)
                 ))
             elif "is_anonymous" in cols and "item_instance_id" in cols:
                 # 包含is_anonymous和item_instance_id，但不包含quality_level
                 cursor.execute("""
-                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous, item_instance_id, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous, item_instance_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     listing.user_id,
                     listing.item_type,
@@ -312,14 +269,13 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.listed_at or get_server_now(),
                     listing.refine_level,
                     listing.is_anonymous,
-                    listing.item_instance_id,
-                    listing.expires_at
+                    listing.item_instance_id
                 ))
             elif "is_anonymous" in cols:
                 # 只有is_anonymous字段
                 cursor.execute("""
-                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, is_anonymous)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     listing.user_id,
                     listing.item_type,
@@ -330,14 +286,13 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.price,
                     listing.listed_at or get_server_now(),
                     listing.refine_level,
-                    listing.is_anonymous,
-                    listing.expires_at
+                    listing.is_anonymous
                 ))
             elif "item_instance_id" in cols:
                 # 只有item_instance_id字段
                 cursor.execute("""
-                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, item_instance_id, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, item_instance_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     listing.user_id,
                     listing.item_type,
@@ -348,14 +303,13 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.price,
                     listing.listed_at or get_server_now(),
                     listing.refine_level,
-                    listing.item_instance_id,
-                    listing.expires_at
+                    listing.item_instance_id
                 ))
             else:
                 # 旧版本：不包含新字段
                 cursor.execute("""
-                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO market (user_id, item_type, item_id, item_name, item_description, quantity, price, listed_at, refine_level)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     listing.user_id,
                     listing.item_type,
@@ -365,8 +319,7 @@ class SqliteMarketRepository(AbstractMarketRepository):
                     listing.quantity,
                     listing.price,
                     listing.listed_at or get_server_now(),
-                    listing.refine_level,
-                    listing.expires_at
+                    listing.refine_level
                 ))
 
     def remove_listing(self, market_id: int, *, conn=None) -> None:

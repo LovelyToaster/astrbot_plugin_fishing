@@ -274,14 +274,11 @@ def draw_help_image():
         ("鱼类图鉴", "查看已解锁的\n鱼类图鉴"),
     ]
 
-    exchange = [
-        ("交易所", "查看市场状态\n和价格"),
-        ("交易所 开户", "开通交易所账户"),
-        ("交易所 买入 [商品] [数量]", "购买大宗商品"),
-        ("交易所 卖出 [商品] [数量]", "卖出大宗商品"),
-        ("交易所 帮助", "查看交易所\n详细帮助"),
-        ("持仓", "查看我的\n库存详情"),
-        ("清仓", "卖出所有库存"),
+    stock = [
+        ("股市", "查看股票行情"),
+        ("股市 开户", "查看开户费用"),
+        ("股市 持仓", "查看股票持仓"),
+        ("股市 帮助", "查看交易指令"),
     ]
 
     bank = [
@@ -349,7 +346,7 @@ def draw_help_image():
     y0_est += section_delta(len(slot), 3)
     y0_est += section_delta(len(gambling_records), 3)
     y0_est += section_delta(len(social), 2)
-    y0_est += section_delta(len(exchange), 2)
+    y0_est += section_delta(len(stock), 2)
     y0_est += section_delta(len(bank), 3)
     y0_est += section_delta(len(admin), 2)
     y0_est += section_delta(len(loan), 2)
@@ -400,7 +397,7 @@ def draw_help_image():
     y0 = draw_section("🎰 拉杆机游戏", slot, y0, cols=3)
     y0 = draw_section("📊 读博记录", gambling_records, y0, cols=3)
     y0 = draw_section("👥 社交功能", social, y0, cols=2)
-    y0 = draw_section("📈 大宗商品交易所", exchange, y0, cols=2)
+    y0 = draw_section("📈 股票市场", stock, y0, cols=2)
     y0 = draw_section("🏦 银行系统", bank, y0, cols=3)
     y0 = draw_section("⚙️ 管理后台（管理员）", admin, y0, cols=2)
     y0 = draw_section("💵 借贷系统", loan, y0, cols=2)

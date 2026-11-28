@@ -70,20 +70,3 @@ def preview_legacy_settlement(conn, cutoff):
             raise ValueError(f"{identity} 缺少可用报价或折现金额越界")
         result.append(Settlement(source, source_id, user_id, commodity, quantity, price, expired))
     return result
-
-
-def legacy_buy_stopped(conn):
-    return _transition(conn, "")
-
-
-def legacy_cutover_done(conn):
-    return _transition(conn, " AND cutover IS NOT NULL")
-
-
-def _transition(conn, condition):
-    installed = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_transition'"
-    ).fetchone()
-    return installed is not None and conn.execute(
-        "SELECT 1 FROM stock_transition WHERE id=1" + condition
-    ).fetchone() is not None

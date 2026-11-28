@@ -83,7 +83,6 @@ class FishingHandlers:
         self.item_template_repo = plugin.item_template_repo
         self.achievement_service = plugin.achievement_service
         self.aquarium_service = plugin.aquarium_service
-        self.exchange_service = plugin.exchange_service
         self.festival_event_service = getattr(plugin, "festival_event_service", None)
 
     def _get_fishing_cost(self, user):

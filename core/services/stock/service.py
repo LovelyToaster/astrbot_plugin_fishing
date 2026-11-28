@@ -62,10 +62,6 @@ class StockService:
     def _market(conn):
         return conn.execute("SELECT * FROM stock_market WHERE id=1").fetchone()
 
-    def transition_status(self):
-        with self.db.get_connection() as conn:
-            return conn.execute("SELECT stopped,cutover FROM stock_transition WHERE id=1").fetchone()
-
     def enable_if_no_legacy_assets(self):
         now = int(self.clock().timestamp())
         with self.db.write_transaction() as conn:

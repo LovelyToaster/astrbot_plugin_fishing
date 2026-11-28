@@ -19,8 +19,7 @@ if "astrbot.api" not in sys.modules:
     api.logger = logging.getLogger(__name__)
     astrbot.api = sys.modules["astrbot.api"] = api
 
-from core.domain.models import Exchange, FishingRecord, GachaPool, GachaPoolItem, Item, Rod, User
-from core.repositories.sqlite_exchange_repo import SqliteExchangeRepository
+from core.domain.models import FishingRecord, GachaPool, GachaPoolItem, Item, Rod, User
 from core.repositories.sqlite_gacha_repo import SqliteGachaRepository
 from core.repositories.sqlite_bank_repo import SqliteBankRepository
 from core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
@@ -34,7 +33,6 @@ from core.services.gacha_service import GachaService
 from core.services.loan_service import LoanService
 from core.services.market_service import MarketService
 from core.services.bank_service import BankService
-from core.services.exchange_price_service import ExchangePriceService
 from core.services.fishing_service import FishingService
 from core.services.user_service import UserService
 from core.services.red_packet_service import RedPacketService
@@ -899,28 +897,21 @@ class PlayerTransactionTests(unittest.TestCase):
             );
             CREATE TABLE user_showcase (item_type TEXT, instance_id INTEGER);
             CREATE TABLE accessories (accessory_id INTEGER PRIMARY KEY, name TEXT, description TEXT);
-            CREATE TABLE commodities (commodity_id TEXT PRIMARY KEY, name TEXT, description TEXT);
             CREATE TABLE user_items (
                 user_id TEXT, item_id INTEGER, quantity INTEGER, PRIMARY KEY(user_id, item_id)
             );
-            CREATE TABLE user_commodities (
-                instance_id INTEGER PRIMARY KEY, user_id TEXT, commodity_id TEXT, quantity INTEGER,
-                purchase_price INTEGER, purchased_at TEXT, expires_at TEXT
-            );
             INSERT INTO items VALUES (1, '道具', NULL);
             INSERT INTO rods VALUES (1, '竿', NULL);
-            INSERT INTO commodities VALUES ('fish_roe', '鱼卵', NULL);
             INSERT INTO user_items VALUES ('sender', 1, 3);
         """)
         market = SqliteMarketRepository(self.repo.db_path)
         self.addCleanup(market.db_manager.close_connection)
         inventory = SqliteInventoryRepository(self.repo.db_path)
-        exchange = SqliteExchangeRepository(self.repo.db_path)
         templates = types.SimpleNamespace(
             get_item_by_id=lambda _: Item(1, "道具", 1),
             get_rod_by_id=lambda _: Rod(1, "竿", 1, "shop"),
         )
-        return MarketService(market, inventory, self.repo, self.service.log_repo, templates, exchange, {})
+        return MarketService(market, inventory, self.repo, self.service.log_repo, templates, {})
 
     def test_equipment_sale_and_equip_roll_back_inventory_and_player_state(self):
         from core.services.inventory_service import InventoryService
@@ -970,30 +961,6 @@ class PlayerTransactionTests(unittest.TestCase):
         self.assertTrue(service.upgrade_fish_pond("sender")["success"])
         self.assertEqual(self.balances()[0], 70)
         self.assertEqual(self.repo.get_by_id("sender").fish_pond_capacity, capacity + 10)
-
-    def test_exchange_purchase_and_sale_roll_back_assets_when_inventory_or_tax_fails(self):
-        from core.services.exchange_inventory_service import ExchangeInventoryService
-        market = self._market_service()
-        service = ExchangeInventoryService(self.repo, market.exchange_repo,
-                    {"exchange": {"tax_rate": 0.5}}, self.service.log_repo)
-        self.conn.execute("""CREATE TRIGGER reject_purchase BEFORE INSERT ON user_commodities
-            BEGIN SELECT RAISE(ABORT, 'injected exchange purchase failure'); END""")
-        self.assertFalse(service.purchase_commodity("sender", "fish_roe", 2, 10)["success"])
-        self.assertEqual(self.balances()[0], 100)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM user_commodities").fetchone()[0], 0)
-        self.conn.execute("DROP TRIGGER reject_purchase")
-        self.assertTrue(service.purchase_commodity("sender", "fish_roe", 2, 10)["success"])
-        self.assertEqual(self.balances()[0], 80)
-        self.conn.execute("""CREATE TRIGGER reject_commodity_tax BEFORE INSERT ON taxes
-            BEGIN SELECT RAISE(ABORT, 'injected exchange tax failure'); END""")
-        self.assertFalse(service.sell_commodity("sender", "fish_roe", 2, 15)["success"])
-        self.assertEqual(self.balances()[0], 80)
-        self.assertEqual(self.conn.execute("SELECT quantity FROM user_commodities").fetchone()[0], 2)
-        self.conn.execute("DROP TRIGGER reject_commodity_tax")
-        self.assertTrue(service.sell_commodity("sender", "fish_roe", 2, 15)["success"])
-        self.assertEqual(self.balances()[0], 105)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM user_commodities").fetchone()[0], 0)
-        self.assertEqual(self.conn.execute("SELECT tax_amount FROM taxes").fetchone()[0], 5)
 
     def test_zone_quota_reset_is_atomic_and_does_not_replay_current_period(self):
         service = self._fishing_service()
@@ -1103,19 +1070,29 @@ class PlayerTransactionTests(unittest.TestCase):
         self.assertEqual(self.balances(), (198, 20, 20))
         self.assertEqual(self.conn.execute("SELECT quantity FROM user_items WHERE user_id='receiver'").fetchone()[0], 2)
 
-    def test_partial_commodity_listing_keeps_remaining_lot_and_delist_returns_listed_quantity(self):
+    def test_retired_commodity_listing_is_reserved_for_legacy_settlement(self):
         service = self._market_service()
-        now = get_server_now()
+        listed_at = (get_server_now() - timedelta(days=10)).isoformat()
         with self.conn:
-            self.conn.execute(
-                "INSERT INTO user_commodities VALUES (1, 'sender', 'fish_roe', 5, 100, ?, ?)",
-                (now.isoformat(), (now + timedelta(days=2)).isoformat()),
-            )
-        self.assertTrue(service.put_item_on_sale("sender", "commodity", 1, 100, quantity=2)["success"])
-        listing_id = self.conn.execute("SELECT market_id FROM market").fetchone()[0]
-        self.assertEqual(self.conn.execute("SELECT quantity FROM user_commodities").fetchone()[0], 3)
-        self.assertTrue(service.remove_market_item_by_admin(listing_id)["success"])
-        self.assertEqual(self.conn.execute("SELECT SUM(quantity) FROM user_commodities").fetchone()[0], 5)
+            listing_id = self.conn.execute(
+                "INSERT INTO market (user_id, item_type, item_id, quantity, price, listed_at) "
+                "VALUES ('sender', 'commodity', 'fish_roe', 2, 10, ?)",
+                (listed_at,),
+            ).lastrowid
+
+        self.assertTrue(service.put_item_on_sale("sender", "item", 1, 20)["success"])
+        listings, total = service.market_repo.get_all_listings(search="道具")
+        self.assertEqual(total, 1)
+        self.assertEqual([listing.item_type for listing in listings], ["item"])
+        self.assertEqual(service.market_repo.get_all_listings(item_type="commodity"), ([], 0))
+        self.assertIsNone(service.market_repo.get_listing_by_id(listing_id))
+        self.assertFalse(service.buy_market_item("receiver", listing_id)["success"])
+        self.assertFalse(service.remove_market_item_by_admin(listing_id)["success"])
+        service.cleanup_expired_listings()
+        self.assertEqual(
+            self.conn.execute("SELECT quantity FROM market WHERE market_id=?", (listing_id,)).fetchone()[0],
+            2,
+        )
 
     def test_market_gear_has_one_buyer_and_preserves_instance_attributes(self):
         service = self._market_service()
@@ -1320,37 +1297,6 @@ class PlayerTransactionTests(unittest.TestCase):
         self.assertTrue(service.repay_all_loans("receiver")[0])
         self.assertEqual(service.loan_repo.get_active_system_loan("receiver").repaid_amount, 80)
         self.assertEqual(service.loan_repo.get_loan_by_id(personal.loan_id).repaid_amount, 0)
-
-    def test_exchange_auto_batch_recovers_partial_legacy_slot_without_duplicate(self):
-        self.conn.execute("""
-            CREATE TABLE exchange_prices (
-                date TEXT, time TEXT, commodity_id TEXT, price INTEGER,
-                update_type TEXT, created_at TEXT
-            )
-        """)
-        repo = SqliteExchangeRepository(self.repo.db_path)
-        self.addCleanup(repo._get_connection().close)
-        service = ExchangePriceService(repo, {"exchange": {"update_timing": "00:00"}})
-        slot = service.current_price_slot(get_server_now())
-        date = slot.strftime("%Y-%m-%d")
-        repo.add_exchange_price(Exchange(date, "00:00:00", "dried_fish", 200, "auto", slot.isoformat()))
-        self.conn.execute("""
-            CREATE TRIGGER reject_price BEFORE INSERT ON exchange_prices
-            WHEN NEW.commodity_id = 'fish_oil'
-            BEGIN SELECT RAISE(ABORT, 'injected price failure'); END
-        """)
-        with self.assertRaises(sqlite3.IntegrityError):
-            service.run_price_window(slot, lambda: False)
-        self.assertEqual([price.commodity_id for price in repo.get_prices_for_date(date)], ["dried_fish"])
-        self.assertFalse(service.reset_prices_to_initial()["success"])
-        self.assertEqual([price.commodity_id for price in repo.get_prices_for_date(date)], ["dried_fish"])
-
-        self.conn.execute("DROP TRIGGER reject_price")
-        service.run_price_window(slot, lambda: False)
-        service.run_price_window(slot, lambda: False)
-        prices = repo.get_prices_for_date(date)
-        self.assertCountEqual([price.commodity_id for price in prices], service.commodities.keys())
-        self.assertEqual(next(p.price for p in prices if p.commodity_id == "dried_fish"), 200)
 
     def test_draw_rolls_back_when_award_history_or_pity_fails(self):
         self.conn.executescript("""
