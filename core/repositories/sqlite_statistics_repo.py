@@ -118,19 +118,38 @@ class SqliteStatisticsRepository:
                     "AND u.user_id IS NOT NULL "
                     "AND COALESCE(u.is_system, 0) = 0"
                 )
+                # 原子卖鱼结算引入了 sold_premium。更早的卖鱼日志已通过
+                # user_repo.update 记录金币收入，直接使用 sold_value 会重复计入。
+                earned_amount = """
+                    CASE
+                        WHEN sl.action_type = 'coin_earn' AND sl.coin_amount > 0
+                            THEN sl.coin_amount
+                        WHEN sl.action_type = 'sell_fish' AND sl.success = 1 THEN
+                            CASE
+                                WHEN sl.coin_amount > 0 THEN sl.coin_amount
+                                WHEN sl.coin_amount = 0 AND json_valid(sl.details) THEN
+                                    CASE WHEN json_type(sl.details, '$.sold_premium') = 'integer'
+                                           AND json_type(sl.details, '$.sold_value') = 'integer'
+                                        THEN MAX(0, json_extract(sl.details, '$.sold_value'))
+                                        ELSE 0 END
+                                ELSE 0
+                            END
+                        ELSE 0
+                    END
+                """
 
                 earned = top_row(
                     conn,
                     f"""
                     SELECT sl.user_id, COALESCE(u.nickname, sl.user_id) AS nickname,
-                           SUM(sl.coin_amount) AS amount
+                           SUM({earned_amount}) AS amount
                     FROM statistics_logs sl
                     LEFT JOIN users u ON u.user_id = sl.user_id
-                    WHERE sl.action_type = 'coin_earn'
-                      AND sl.coin_amount > 0
+                    WHERE sl.action_type IN ('coin_earn', 'sell_fish')
                       AND sl.created_at >= ? AND sl.created_at <= ?
                       {user_filter}
                     GROUP BY sl.user_id
+                    HAVING amount > 0
                     ORDER BY amount DESC, sl.user_id ASC
                     LIMIT ?
                     """,
@@ -157,29 +176,24 @@ class SqliteStatisticsRepository:
                     conn,
                     f"""
                     SELECT sl.user_id, COALESCE(u.nickname, sl.user_id) AS nickname,
-                           COALESCE(SUM(CASE
-                               WHEN sl.action_type = 'coin_earn' AND sl.coin_amount > 0
-                                   THEN sl.coin_amount
-                               ELSE 0
-                           END), 0) AS earned,
+                           SUM({earned_amount}) AS earned,
                            COALESCE(SUM(CASE
                                WHEN sl.action_type = 'coin_spend' AND sl.coin_amount < 0
                                    THEN ABS(sl.coin_amount)
                                ELSE 0
                            END), 0) AS spent,
-                           COALESCE(SUM(CASE
-                               WHEN sl.action_type = 'coin_earn' AND sl.coin_amount > 0
-                                   THEN sl.coin_amount
+                           SUM(({earned_amount}) + CASE
                                WHEN sl.action_type = 'coin_spend' AND sl.coin_amount < 0
                                    THEN sl.coin_amount
                                ELSE 0
-                           END), 0) AS amount
+                           END) AS amount
                     FROM statistics_logs sl
                     LEFT JOIN users u ON u.user_id = sl.user_id
-                    WHERE sl.action_type IN ('coin_earn', 'coin_spend')
+                    WHERE sl.action_type IN ('coin_earn', 'coin_spend', 'sell_fish')
                       AND sl.created_at >= ? AND sl.created_at <= ?
                       {user_filter}
                     GROUP BY sl.user_id
+                    HAVING earned > 0 OR spent > 0
                     ORDER BY amount DESC, sl.user_id ASC
                     LIMIT ?
                     """,
@@ -224,7 +238,7 @@ class SqliteStatisticsRepository:
                 totals = conn.execute(
                     f"""
                     SELECT
-                        COALESCE(SUM(CASE WHEN action_type = 'coin_earn' AND coin_amount > 0 THEN coin_amount ELSE 0 END), 0) AS coins_earned,
+                        COALESCE(SUM({earned_amount}), 0) AS coins_earned,
                         COALESCE(SUM(CASE WHEN action_type = 'coin_spend' AND coin_amount < 0 THEN ABS(coin_amount) ELSE 0 END), 0) AS coins_spent,
                         COALESCE(SUM(CASE WHEN action_type = 'fish' AND success = 1 THEN fish_count ELSE 0 END), 0) AS fish_count,
                         COALESCE(SUM(CASE WHEN action_type = 'steal' AND success = 1 THEN fish_count ELSE 0 END), 0) AS steal_count,

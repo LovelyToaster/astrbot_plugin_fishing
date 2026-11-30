@@ -361,31 +361,17 @@ class InventoryService:
             return {"success": False, "message": "❌ 你没有多余的鱼可以卖出"}
 
         sold_value = total_coins_value
-        fish_count_sold = total_fish_count
         self.inventory_repo.settle_fish_sale(
-            user_id, festival_sold_records, sold_value, total_premium_value
+            user_id, festival_sold_records, sold_value, total_premium_value,
+            statistics_repo=self.statistics_repo,
+            sale_details={
+                "keep_one": keep_one,
+                "normal_count": sold_details["普通"],
+                "high_quality_count": sold_details["✨高品质"],
+            },
         )
 
         self._notify_festival_fish_sold(user_id, festival_sold_records)
-
-        # 写入卖鱼统计日志
-        if self.statistics_repo and fish_count_sold > 0:
-            try:
-                self.statistics_repo.add_log(
-                    user_id=user_id,
-                    action_type="sell_fish",
-                    success=True,
-                    fish_count=fish_count_sold,
-                    details={
-                        "keep_one": keep_one,
-                        "sold_value": sold_value,
-                        "sold_premium": total_premium_value,
-                        "normal_count": sold_details["普通"],
-                        "high_quality_count": sold_details["✨高品质"],
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"[统计] 写入卖鱼统计日志失败: {e}")
 
         # 构建详细消息
         gain_text = self._format_currency_gain(sold_value, total_premium_value)
@@ -456,29 +442,16 @@ class InventoryService:
             return {"success": False, "message": "❌ 没有可卖出的鱼"}
 
         self.inventory_repo.settle_fish_sale(
-            user_id, festival_sold_records, total_coins_value, total_premium_value
+            user_id, festival_sold_records, total_coins_value, total_premium_value,
+            statistics_repo=self.statistics_repo,
+            sale_details={
+                "rarity": rarity,
+                "normal_count": sold_details["普通"],
+                "high_quality_count": sold_details["✨高品质"],
+            },
         )
 
         self._notify_festival_fish_sold(user_id, festival_sold_records)
-
-        # 写入卖鱼统计日志
-        if self.statistics_repo and total_fish_count > 0:
-            try:
-                self.statistics_repo.add_log(
-                    user_id=user_id,
-                    action_type="sell_fish",
-                    success=True,
-                    fish_count=total_fish_count,
-                    details={
-                        "rarity": rarity,
-                        "sold_value": total_coins_value,
-                        "sold_premium": total_premium_value,
-                        "normal_count": sold_details["普通"],
-                        "high_quality_count": sold_details["✨高品质"],
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"[统计] 写入卖鱼统计日志失败: {e}")
 
         # 构建详细消息
         gain_text = self._format_currency_gain(total_coins_value, total_premium_value)
@@ -573,37 +546,22 @@ class InventoryService:
             return {"success": False, "message": f"❌ 你没有任何稀有度为【{rarity_str}】的鱼可以出售"}
 
         self.inventory_repo.settle_fish_sale(
-            user_id, festival_sold_records, total_coins_value, total_premium_value
+            user_id, festival_sold_records, total_coins_value, total_premium_value,
+            statistics_repo=self.statistics_repo,
+            sale_details={
+                "rarities": sorted(unique_rarities),
+                "sold_details": {
+                    rarity: {
+                        "count": details["count"],
+                        "normal": details["normal"],
+                        "high_quality": details["high_quality"],
+                    }
+                    for rarity, details in sold_fish_details.items()
+                },
+            },
         )
 
         self._notify_festival_fish_sold(user_id, festival_sold_records)
-
-        # 6.5 写入卖鱼统计日志
-        if self.statistics_repo:
-            total_fish_count = sum(
-                details["count"] for details in sold_fish_details.values()
-            )
-            log_sold_fish_details = {
-                rarity: {
-                    "count": details["count"],
-                    "normal": details["normal"],
-                    "high_quality": details["high_quality"],
-                }
-                for rarity, details in sold_fish_details.items()
-            }
-            try:
-                self.statistics_repo.add_log(
-                    user_id=user_id,
-                    action_type="sell_fish",
-                    success=True,
-                    fish_count=total_fish_count,
-                    details={
-                        "rarities": sorted(list(unique_rarities)),
-                        "sold_details": log_sold_fish_details,
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"[统计] 写入卖鱼统计日志失败: {e}")
 
         # 7. 构建并返回成功的消息
         rarity_str_sold = ", ".join(map(str, sorted(sold_fish_details.keys())))
@@ -730,27 +688,11 @@ class InventoryService:
         self.inventory_repo.settle_fish_sale(
             user_id, festival_sold_records, total_value, total_premium_value,
             rod_ids=rod_ids, accessory_ids=accessory_ids,
+            statistics_repo=self.statistics_repo,
+            sale_details={"source": "sell_everything"},
         )
 
         self._notify_festival_fish_sold(user_id, festival_sold_records)
-
-        # 写入砸锅卖铁中鱼类出售的统计日志
-        if self.statistics_repo and sold_items["fish_count"] > 0:
-            try:
-                self.statistics_repo.add_log(
-                    user_id=user_id,
-                    action_type="sell_fish",
-                    success=True,
-                    fish_count=sold_items["fish_count"],
-                    details={
-                        "source": "sell_everything",
-                        "fish_count": sold_items["fish_count"],
-                        "sold_value": total_value,
-                        "sold_premium": total_premium_value,
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"[统计] 写入砸锅卖铁鱼类统计日志失败: {e}")
 
         # 4. 自动消耗“钱袋”类道具（ADD_COINS），并统计获得金币
         user = self.user_repo.get_by_id(user_id)

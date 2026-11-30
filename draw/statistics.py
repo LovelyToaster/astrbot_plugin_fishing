@@ -627,9 +627,9 @@ def draw_period_report_image(
         )
 
     cards = [
-        ("钓鱼", data.get("fishing"), COLOR_SUCCESS, "钓鱼数量", "获得金币"),
-        ("偷鱼", data.get("steal"), COLOR_ACCENT, "偷鱼数量", "获得金币"),
-        ("电鱼", data.get("electric_fish"), COLOR_WARNING, "电鱼数量", "获得金币"),
+        ("钓鱼", data.get("fishing"), COLOR_SUCCESS, "钓鱼数量", "鱼获估值"),
+        ("偷鱼", data.get("steal"), COLOR_ACCENT, "偷鱼数量", "鱼获估值"),
+        ("电鱼", data.get("electric_fish"), COLOR_WARNING, "电鱼数量", "鱼获估值"),
     ]
 
     # 第一列按最终净收益只展示一位用户，获得和花费并列，最终获得单独一行。

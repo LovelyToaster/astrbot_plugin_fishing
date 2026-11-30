@@ -122,6 +122,36 @@ class PeriodStatisticsTests(unittest.TestCase):
         self.assertEqual(report["totals"]["steal_count"], 5)
         self.assertEqual(report["totals"]["electric_fish_count"], 3)
 
+    def test_report_counts_sale_proceeds_once_and_excludes_fish_estimates(self):
+        self.repo.add_log("u1", "coin_earn", coin_amount=20)
+        self.repo.add_log("u1", "sell_fish", details={"sold_value": 20})
+        self.repo.add_log("u1", "coin_spend", coin_amount=-40)
+        self.repo.add_log("u1", "sell_fish", fish_count=2,
+                          details={"sold_value": 100, "sold_premium": 50})
+        self.repo.add_log("u1", "sell_fish", fish_count=3, coin_amount=60,
+                          details={"sold_value": 60, "sold_premium": 0})
+        self.repo.add_log("u2", "sell_fish", details={"sold_value": 0, "sold_premium": 999})
+        self.repo.add_log("u2", "sell_fish", success=False, coin_amount=500)
+        self.repo.add_log("u2", "fish", fish_count=5, coin_amount=1000)
+        self.repo.add_log("SYSTEM", "sell_fish", coin_amount=1000)
+        with self.repo._get_connection() as conn:
+            conn.execute("UPDATE statistics_logs SET details='broken' WHERE action_type='fish'")
+            conn.execute(
+                """INSERT INTO statistics_logs (user_id, action_type, details, created_at)
+                   SELECT 'u2', 'sell_fish', 'broken', MAX(created_at) FROM statistics_logs"""
+            )
+
+        start, end = get_period_range("today")
+        report = self.repo.get_period_report(start, end)
+
+        self.assertEqual(report["coins_earned"]["amount"], 180)
+        self.assertEqual(report["coins_net"], {
+            "user_id": "u1", "nickname": "甲", "earned": 180, "spent": 40, "amount": 140,
+        })
+        self.assertEqual(report["totals"]["coins_earned"], 180)
+        self.assertEqual(report["fishing"]["value"], 1000)
+        self.assertEqual(self.repo.get_user_summary("u1", start, end)["sell_fish_cnt"], 5)
+
     def test_report_image_is_written(self):
         data = {
             "period_label": "今天",

@@ -182,7 +182,10 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                 """, (user_id, rarity))
             conn.commit()
 
-    def settle_fish_sale(self, user_id, records, coins, premium, rod_ids=(), accessory_ids=()):
+    def settle_fish_sale(
+        self, user_id, records, coins, premium, rod_ids=(), accessory_ids=(),
+        *, statistics_repo=None, sale_details=None,
+    ):
         """扣除选中的库存并发放收益，任一步失败时一起回滚。"""
         with self._connection_manager.get_connection() as conn:
             try:
@@ -220,6 +223,15 @@ class SqliteInventoryRepository(AbstractInventoryRepository):
                         from ..services.daily_activity_service import record_event
                         record_event(conn, user_id, get_today().isoformat(),
                                      "fish_sold", uuid4().hex, fish_sold)
+                if statistics_repo is not None and (fish_sold or coins > 0):
+                    statistics_repo.add_log(
+                        user_id=user_id,
+                        action_type="sell_fish" if fish_sold else "coin_earn",
+                        fish_count=fish_sold,
+                        coin_amount=coins,
+                        details={**(sale_details or {}), "sold_value": coins, "sold_premium": premium},
+                        conn=conn,
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()

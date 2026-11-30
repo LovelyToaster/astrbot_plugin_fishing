@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from core.database import migration
 from core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
+from core.repositories.sqlite_statistics_repo import SqliteStatisticsRepository
 
 
 class RefactorMigrationTests(unittest.TestCase):
@@ -70,8 +71,12 @@ class RefactorMigrationTests(unittest.TestCase):
         self.prepare_old_save(78)
         self.upgrade()
         repo = SqliteInventoryRepository(self.path)
+        stats = SqliteStatisticsRepository(self.path)
         try:
-            repo.settle_fish_sale("u", [dict(fish_id=1, quality_level=0, unit_value=20, quantity=1)], 20, 2)
+            repo.settle_fish_sale(
+                "u", [dict(fish_id=1, quality_level=0, unit_value=20, quantity=1)],
+                20, 2, statistics_repo=stats,
+            )
             with closing(sqlite3.connect(self.path)) as conn, conn:
                 self.assertEqual(conn.execute("SELECT coins, premium_currency, max_coins FROM users WHERE user_id='u'").fetchone(), (120, 9, 120))
             repo.settle_fish_sale("u", [dict(fish_id=1, quality_level=0, unit_value=30, quantity=1)], 30, 0)
@@ -79,5 +84,19 @@ class RefactorMigrationTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT coins, premium_currency, max_coins, total_coins_earned FROM users WHERE user_id='u'").fetchone(), (150, 9, 150, 50))
                 self.assertEqual(conn.execute("SELECT unit_value, quantity FROM user_fish_inventory ORDER BY unit_value").fetchall(), [(20, 1), (30, 2)])
                 self.assertEqual(conn.execute("SELECT value FROM achievement_counters WHERE user_id='u' AND metric='fish_sold'").fetchone()[0], 2)
+                self.assertEqual(conn.execute(
+                    "SELECT action_type, fish_count, coin_amount FROM statistics_logs"
+                ).fetchall(), [("sell_fish", 1, 20)])
+
+            with closing(sqlite3.connect(self.path)) as conn, conn:
+                conn.execute("""CREATE TRIGGER reject_sale_log BEFORE INSERT ON statistics_logs
+                                BEGIN SELECT RAISE(ABORT, 'test'); END""")
+            before = self.snapshot()
+            with self.assertRaises(sqlite3.IntegrityError):
+                repo.settle_fish_sale(
+                    "u", [dict(fish_id=1, quality_level=0, unit_value=30, quantity=1)],
+                    30, 0, statistics_repo=stats,
+                )
+            self.assertEqual(self.snapshot(), before)
         finally:
             repo._connection_manager.close_connection()
