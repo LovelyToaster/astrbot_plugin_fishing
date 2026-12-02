@@ -1,491 +1,130 @@
-import os
-import math
-from ..core.utils import format_remaining_time
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from io import BytesIO
-import time
 import json
-from .utils import get_user_avatar
-from .styles import (
-    COLOR_SUCCESS, COLOR_WARNING, COLOR_ERROR, COLOR_GOLD, COLOR_RARE,
-    COLOR_REFINE_RED, COLOR_REFINE_ORANGE, COLOR_CORNER, load_font,
-    FONT_PATH_BOLD
-)
-from .text_utils import load_font_with_cjk_fallback, draw_text_smart
+import math
+from datetime import datetime
+from typing import Any, Dict, Optional
 
-def format_rarity_display(rarity: int) -> str:
-    """格式化稀有度显示，支持显示到10星，10星以上显示为★★★★★★★★★★+"""
-    if rarity <= 10:
-        return '★' * rarity
-    else:
-        return '★★★★★★★★★★+'
+from PIL import Image
+
+from ..core.utils import format_remaining_time
+from .player_cards import (
+    ACCENT, ALERT, ALERT_TINT, GOLD, INK, POSITIVE, RARITY_STAR, SECONDARY, TINT, PlayerCardLayout,
+    avatar_badge, durability_line,
+)
+from .utils import get_user_avatar
+
+
+def _equipment_card(label, equipment, detail=None):
+    name = equipment['name'] if equipment else '未使用' if label == '鱼饵' else '未装备'
+    title = ((f'{label}  ', ACCENT), (name, INK if equipment else SECONDARY))
+    lines = [(title, 24, INK)]
+    if equipment:
+        rarity = equipment.get('rarity', 1)
+        if detail is None:
+            detail = ((f'{RARITY_STAR} {rarity}', GOLD if rarity >= 8 else SECONDARY),
+                      (f" · 精炼 {equipment.get('refine_level', 1)}", INK))
+        lines.append((detail, 21, INK))
+    return lines
+
+
+def _status_line(label, value, color=INK):
+    return (((f'{label}  ', INK), (value, color)), 22, INK)
+
 
 async def draw_state_image(user_data: Dict[str, Any], data_dir: str, avatar_config: dict = None) -> Image.Image:
-    """
-    绘制用户状态图像
-    """
-    # 画布尺寸 
-    width, height = 620, 640
-    
-    # 导入优化的渐变生成函数
-    from .gradient_utils import create_vertical_gradient
-
-    bg_top = (174, 214, 241)  # 柔和天蓝色
-    bg_bot = (245, 251, 255)  # 温和淡蓝色
-    image = create_vertical_gradient(width, height, bg_top, bg_bot)
-    draw = ImageDraw.Draw(image)
-
-    # 2. 加载字体（复用全局缓存，避免每次磁盘解析）
-    title_font = load_font(28)
-    subtitle_font = load_font(24)
-    content_font = load_font(20)
-    small_font = load_font_with_cjk_fallback(FONT_PATH_BOLD, 16)
-    tiny_font = load_font(14)
-
-    # 3. 颜色定义 - 温和协调的海洋主题配色
-    # 主色调：柔和蓝系
-    primary_dark = (52, 73, 94)      # 温和深蓝 - 主标题
-    primary_medium = (74, 105, 134)  # 柔和中蓝 - 副标题
-    primary_light = (108, 142, 191)  # 淡雅蓝 - 强调色
-    
-    # 文本色：和谐灰蓝色系
-    text_primary = (55, 71, 79)      # 温和深灰 - 主要文本
-    text_secondary = (120, 144, 156) # 柔和灰蓝 - 次要文本
-    text_muted = (176, 190, 197)     # 温和浅灰 - 弱化文本
-    
-    # 状态色：柔和自然色系
-    success_color = COLOR_SUCCESS
-    warning_color = COLOR_WARNING
-    error_color = COLOR_ERROR
-    
-    # 背景色：更柔和的对比
-    card_bg = (255, 255, 255, 240)   # 高透明度白色
-    
-    # 特殊色：温和特色
-    gold_color = COLOR_GOLD
-    rare_color = COLOR_RARE
-
-    # 4. 获取文本尺寸的辅助函数
-    def get_text_size(text, font):
-        actual_font = font.primary_font if hasattr(font, 'primary_font') else font
-        bbox = draw.textbbox((0, 0), text, font=actual_font)
-        return bbox[2] - bbox[0], bbox[3] - bbox[1]
-
-    # 5. 绘制圆角矩形（使用 Pillow 原生 C 实现）
-    def draw_rounded_rectangle(draw, bbox, radius, fill=None, outline=None, width=1):
-        draw.rounded_rectangle(bbox, radius=radius, fill=fill, outline=outline, width=width)
-
-    # 绘制标题
-    title_text = "用户状态面板"
-    title_w, title_h = get_text_size(title_text, title_font)
-    title_x = (width - title_w) // 2
-    title_y = 20
-    draw.text((title_x, title_y), title_text, font=title_font, fill=primary_dark)
-
-    # 用户基本信息卡片
-    current_y = title_y + title_h + 15
-    card_height = 95
-    card_margin = 15
-    
-    # 用户信息卡片
-    draw_rounded_rectangle(draw, 
-                         (card_margin, current_y, width - card_margin, current_y + card_height), 
-                         10, fill=card_bg)
-    
-    # 列位置
-    col1_x_without_avatar = card_margin + 20  # 第一列
-    avatar_size = 60
-    col1_x_with_avatar = col1_x_without_avatar + avatar_size + 20  # 有头像时偏移
-    col1_x = col1_x_without_avatar # 默认无头像
-    col2_x = col1_x + 240 # 第二列位置
-    
-    # 行位置
-    row1_y = current_y + 12
-    row2_y = current_y + 52
-    row3_y = current_y + 72
-
-    # 绘制用户头像 - 如有
+    avatar = None
     if user_id := user_data.get('user_id'):
-        if avatar_image := await get_user_avatar(user_id, data_dir, avatar_size, avatar_config):
-            image.paste(avatar_image, (col1_x, row1_y), avatar_image)
-            col1_x = col1_x_with_avatar # 更新 col1_x 以适应头像位置
+        avatar = await get_user_avatar(user_id, data_dir, 48, avatar_config)
+    title = user_data.get('current_title')
+    if isinstance(title, dict):
+        title = title.get('name', '未知称号')
+    layout = PlayerCardLayout(rarity_stars=True)
+    nickname = user_data.get('nickname') or '未知玩家'
+    layout.heading('玩家状态', nickname, avatar_badge(nickname, avatar, size=48), title, compact=True)
 
-    
-    # 用户昵称
-    nickname = user_data.get('nickname', '未知玩家')
-    nickname_text = f"{nickname}"
-    draw.text((col1_x, row1_y), nickname_text, font=subtitle_font, fill=primary_medium)
-    
-  
-
-    # 当前称号,跟在用户昵称后面
-    current_title = user_data.get('current_title')
-    nickname_width = get_text_size(nickname_text, subtitle_font)[0]
-    height_offset = 5
-    if current_title:
-        if isinstance(current_title, dict):
-            title_text = f"{current_title.get('name', '未知称号')}"
-        else:
-            title_text = f"{current_title}"
-
-        # 使用智能文本绘制，自动处理繁体中文等缺失字符
-        draw_text_smart(
-            draw,
-            (col1_x + nickname_width + 10, row1_y + height_offset),
-            title_text,
-            small_font,
-            rare_color
-        )
-    # else:
-    #     title_text = "未装备
-    #     draw.text((col1_x + nickname_width + 10, row1_y + height_offset), title_text, font=small_font, fill=text_color)
-    
-    # 金币
     coins = user_data.get('coins', 0)
-    coins_text = f"金币: {coins:,}"
-    draw.text((col1_x, row2_y), coins_text, font=small_font, fill=gold_color)
-    
-    # 高级货币
+    pond = user_data.get('pond_info') or {}
+    fish_count = pond.get('capacity_used', pond.get('total_count', 0))
+    capacity = user_data.get('fish_pond_capacity')
+    count_text = f'{fish_count:,}' if fish_count is not None else '未知'
+    capacity_text = f'{count_text} / {capacity:,} 条' if capacity is not None else f'{count_text} 条'
+    pond_full = capacity is not None and capacity > 0 and fish_count is not None and fish_count >= capacity
+    balance = [('金币余额', 21, INK), (f'{coins:,}', 33, GOLD)]
     if 'premium_currency' in user_data:
-        premium = user_data.get('premium_currency', 0)
-        premium_text = f"高级货币: {premium:,}"
-        draw.text((col1_x, row3_y), premium_text, font=small_font, fill=primary_light)
-    
-    # 钓鱼次数 - 调整列位置以均分
-    total_fishing = user_data.get('total_fishing_count', 0)
-    fishing_text = f"钓鱼次数: {total_fishing:,}"
-    draw.text((col2_x, row2_y), fishing_text, font=small_font, fill=text_primary)
+        balance.append((f"高级货币 {user_data['premium_currency']:,}", 21, ACCENT))
+    layout.row(
+        balance,
+        [('鱼塘容量', 21, INK), (capacity_text, 33, ALERT if pond_full else ACCENT),
+         (f"估值 {pond.get('total_value', 0):,} 金币", 21, INK)],
+        fill=TINT, padding=10,
+    )
 
-    # 未读通知
-    unread_count = user_data.get('unread_notification_count', 0)
-    if unread_count > 0:
-        noti_text = f"未读通知: {unread_count} 条"
-        noti_color = warning_color
+    unread = user_data.get('unread_notification_count', 0)
+    signed = user_data.get('signed_in_today', False)
+    matured = user_data.get('matured_fixed_count', 0)
+    notices = f'未读通知 {unread:,} 条' if unread else '无未读通知'
+    checkin = '今日已签到' if signed else '今日未签到'
+    has_matured = matured and user_data.get('has_bank_account')
+    reminders = ((notices, ALERT if unread else SECONDARY), ('  ·  ', SECONDARY),
+                 (checkin, POSITIVE if signed else ALERT))
+    if has_matured:
+        reminders += (('  ·  ', SECONDARY), (f'定期到期 {matured:,} 笔', ALERT))
+    has_reminder = unread or not signed or has_matured
+    layout.row([(reminders, 23, SECONDARY)],
+               fill=ALERT_TINT if has_reminder else TINT, padding=8)
+
+    layout.section('当前装备')
+    rod = user_data.get('current_rod')
+    accessory = user_data.get('current_accessory')
+    bait = user_data.get('current_bait')
+    rod_lines = _equipment_card('鱼竿', rod)
+    if rod:
+        rod_lines.append(durability_line(rod))
+    bait_info = ((f"{RARITY_STAR} {bait.get('rarity', 1)} · ", SECONDARY),
+                 (f"剩余 {bait.get('quantity', 0):,}", ACCENT)) if bait else None
+    zone = user_data.get('fishing_zone') or {}
+    quota = zone.get('rare_fish_quota_per_cycle')
+    caught = zone.get('rare_fish_caught_this_cycle')
+    quota = zone.get('rare_fish_quota', 0) if quota is None else quota
+    caught = zone.get('rare_fish_caught', 0) if caught is None else caught
+    zone_lines = [((('区域  ', ACCENT), (zone.get('name') or '未知区域', INK)), 24, INK)]
+    if zone:
+        detail = f'本周期稀有鱼剩余 {quota - caught} 条' if quota > caught else (
+            '此区域无稀有鱼' if quota == 0 else '本周期稀有鱼已捕完'
+        )
+        zone_lines.append((detail, 21, POSITIVE if quota > caught else SECONDARY))
+    layout.row(rod_lines + _equipment_card('饰品', accessory),
+               _equipment_card('鱼饵', bait, bait_info) + zone_lines, padding=10)
+
+    layout.section('活动与冷却')
+    auto = user_data.get('auto_fishing_enabled')
+    steal = user_data.get('steal_cooldown_remaining', 0)
+    electric = user_data.get('electric_fish_cooldown_remaining', 0)
+    layout.row(
+        [_status_line('自动钓鱼', '已开启' if auto else '已关闭', POSITIVE if auto else ALERT),
+         _status_line('偷鱼', format_remaining_time(steal) if steal > 0 else '可用',
+                      SECONDARY if steal > 0 else POSITIVE),
+         _status_line('电鱼', format_remaining_time(electric) if electric > 0 else '可用',
+                      SECONDARY if electric > 0 else POSITIVE),
+         _status_line('累计钓鱼', f"{user_data.get('total_fishing_count', 0):,} 次")],
+        [_status_line(label, f'剩余 {remaining} 次' if remaining > 0 else '已用完',
+                      ACCENT if remaining > 0 else SECONDARY)
+         for label, remaining in (('擦弹', user_data.get('wipe_bomb_remaining', 0)),
+                                  ('命运之轮', user_data.get('wof_remaining_plays', 0)),
+                                  ('深海探险', user_data.get('deep_sea_remaining', 0)))],
+        padding=10,
+    )
+
+    layout.section('银行')
+    if user_data.get('has_bank_account'):
+        fixed = f'定期 {matured:,} 笔已到期' if matured else '定期 暂无到期存款'
+        lines = [((('活期  ', INK), (f"{user_data.get('bank_current_balance', 0):,} 金币", GOLD)), 22, INK),
+                 (fixed, 21, ALERT if matured else SECONDARY)]
+        if countdown := user_data.get('settlement_countdown'):
+            lines.append((f'下次结息 {countdown}', 21, SECONDARY))
     else:
-        noti_text = "无未读通知"
-        noti_color = text_muted
-    draw.text((col2_x, row3_y), noti_text, font=small_font, fill=noti_color)
-
-    # 偷鱼总价值 - 调整列位置以均分 TODO
-    # steal_total = user_data.get('steal_total_value', 0)
-    # steal_text = f"偷鱼获金: {steal_total:,}"
-    # col3_adjusted_x = card_margin + (width - card_margin * 2) * 2 // 3 + card_margin
-    # draw.text((col3_adjusted_x, row2_y), steal_text, font=small_font, fill=warning_color)
-
-    # 装备信息区域
-    current_y += card_height + 5
-    equipment_title = "当前装备"
-    draw.text((card_margin, current_y), equipment_title, font=subtitle_font, fill=primary_medium)
-    current_y += 30
-
-    # 装备卡片 - 两列等宽布局
-    equipment_card_height = 130
-    card_width = (width - card_margin * 2 - 15) // 2
-    
-    # 左列：鱼竿和饰品
-    left_card_x = card_margin
-    draw_rounded_rectangle(draw, 
-                         (left_card_x, current_y, left_card_x + card_width, current_y + equipment_card_height), 
-                         8, fill=card_bg)
-
-    # 定义左列的布局位置
-    left_col_x = left_card_x + 12
-    equipment_row1_y = current_y + 10
-    equipment_row2_y = current_y + 30
-    equipment_row3_y = current_y + 50
-    equipment_row4_y = current_y + 70
-    equipment_row5_y = current_y + 90
-    equipment_row6_y = current_y + 110
-
-    # 鱼竿标题
-    draw.text((left_col_x, equipment_row1_y), "鱼竿", font=small_font, fill=primary_light)
-    
-    # 鱼竿内容
-    current_rod = user_data.get('current_rod')
-    if current_rod:
-        rod_name = current_rod['name'][:15] + "..." if len(current_rod['name']) > 15 else current_rod['name']
-        
-        # 先获取耐久度信息用于显示
-        current_dur = current_rod.get('current_durability')
-        max_dur = current_rod.get('max_durability')
-        
-        # 在鱼竿名称右边显示耐久度
-        if max_dur is not None and current_dur is not None:
-            # 有限耐久装备
-            durability_text = f" (耐久: {current_dur}/{max_dur})"
-            # 根据耐久度设置颜色 - 使用与整体设计一致的颜色系统
-            durability_ratio = current_dur / max_dur if max_dur > 0 else 0
-            if durability_ratio > 0.6:
-                dur_color = success_color  # 使用成功色 - 温和绿
-            elif durability_ratio > 0.3:
-                dur_color = warning_color  # 使用警告色 - 柔和橙
-            else:
-                dur_color = error_color    # 使用错误色 - 温和红
-        elif current_dur is None:
-            # 无限耐久装备
-            durability_text = " (无限耐久)"
-            dur_color = primary_light     # 使用主色调 - 淡雅蓝，与UI风格一致
-        else:
-            durability_text = ""
-            dur_color = text_primary
-        
-        # 显示鱼竿名称
-        draw.text((left_col_x, equipment_row2_y), rod_name, font=content_font, fill=text_primary)
-        
-        # 在鱼竿名称右边显示耐久度
-        if durability_text:
-            rod_name_width = get_text_size(rod_name, content_font)[0]
-            durability_x = left_col_x + rod_name_width + 5  # 5像素间隔
-            draw.text((durability_x, equipment_row2_y), durability_text, font=tiny_font, fill=dur_color)
-        
-        # 根据稀有度和精炼等级选择颜色
-        rarity = current_rod.get('rarity', 1)
-        refined_level = current_rod.get('refine_level', 1)
-        if refined_level >= 10:
-            star_color = COLOR_REFINE_RED  # 红色 - 10级
-        elif refined_level >= 6:
-            star_color = COLOR_REFINE_ORANGE  # 橙色 - 6-9级
-        elif rarity > 4 and refined_level > 4:
-            star_color = rare_color
-        elif rarity > 3:
-            star_color = warning_color
-        else:
-            star_color = text_secondary
-        
-        # 稀有度和精炼等级显示
-        rarity_refine_text = f"{format_rarity_display(rarity)} Lv.{refined_level}"
-        draw.text((left_col_x, equipment_row3_y), rarity_refine_text, font=tiny_font, fill=star_color)
-    else:
-        draw.text((left_col_x, equipment_row2_y), "未装备", font=content_font, fill=text_muted)
-
-    # 饰品标题
-    draw.text((left_col_x, equipment_row4_y), "饰品", font=small_font, fill=primary_light)
-    
-    # 饰品内容
-    current_accessory = user_data.get('current_accessory')
-    if current_accessory:
-        acc_name = current_accessory['name'][:15] + "..." if len(current_accessory['name']) > 15 else current_accessory['name']
-        draw.text((left_col_x, equipment_row5_y), acc_name, font=content_font, fill=text_primary)
-        rarity = current_accessory.get('rarity', 1)
-        refined_level = current_accessory.get('refine_level', 1)
-        if refined_level >= 10:
-            star_color = COLOR_REFINE_RED  # 红色 - 10级
-        elif refined_level >= 6:
-            star_color = COLOR_REFINE_ORANGE  # 橙色 - 6-9级
-        elif rarity > 4 and refined_level > 4:
-            star_color = rare_color
-        elif rarity > 3:
-            star_color = warning_color
-        else:
-            star_color = text_secondary
-        draw.text((left_col_x, equipment_row6_y), f"{format_rarity_display(rarity)} Lv.{refined_level}", font=tiny_font, fill=star_color)
-    else:
-        draw.text((left_col_x, equipment_row5_y), "未装备", font=content_font, fill=text_muted)
-
-    # 右列：鱼饵和区域
-    right_card_x = left_card_x + card_width + 15
-    draw_rounded_rectangle(draw, 
-                         (right_card_x, current_y, right_card_x + card_width, current_y + equipment_card_height), 
-                         8, fill=card_bg)
-
-    # 定义右列的布局位置
-    right_col_x = right_card_x + 12
-
-    # 鱼饵标题
-    draw.text((right_col_x, equipment_row1_y), "鱼饵", font=small_font, fill=primary_light)
-    
-    # 鱼饵内容
-    current_bait = user_data.get('current_bait')
-    if current_bait:
-        bait_name = current_bait['name'][:15] + "..." if len(current_bait['name']) > 15 else current_bait['name']
-        draw.text((right_col_x, equipment_row2_y), bait_name, font=content_font, fill=text_primary)
-        rarity = current_bait.get('rarity', 1)
-        star_color = rare_color if rarity > 4 else warning_color if rarity >= 3 else text_secondary
-        bait_detail = f"{format_rarity_display(rarity)} 剩余：{current_bait.get('quantity', 0)}"
-        draw.text((right_col_x, equipment_row3_y), bait_detail, font=tiny_font, fill=star_color)
-    else:
-        draw.text((right_col_x, equipment_row2_y), "未使用", font=content_font, fill=text_muted)
-
-    # 钓鱼区域标题
-    draw.text((right_col_x, equipment_row4_y), "钓鱼区域", font=small_font, fill=primary_light)
-    
-    # 钓鱼区域内容
-    fishing_zone = user_data.get('fishing_zone', {})
-    zone_name = fishing_zone.get('name', '未知区域')
-    zone_display = zone_name[:12] + "..." if len(zone_name) > 12 else zone_name
-    draw.text((right_col_x, equipment_row5_y), zone_display, font=content_font, fill=text_primary)
-    quota = fishing_zone.get('rare_fish_quota_per_cycle')
-    if quota is None:
-        quota = fishing_zone.get('rare_fish_quota', 0)
-    caught = fishing_zone.get('rare_fish_caught_this_cycle')
-    if caught is None:
-        caught = fishing_zone.get('rare_fish_caught', 0)
-    if quota == 0:
-        zone_detail = "此区域无稀有鱼"
-        detail_color = text_muted
-    elif quota - caught > 0:
-        zone_detail = f"本周期剩余稀有鱼：{quota - caught}条"
-        detail_color = success_color
-    else:
-        zone_detail = "本周期稀有鱼已捕完"
-        detail_color = text_muted
-    draw.text((right_col_x, equipment_row6_y), zone_detail, font=tiny_font, fill=detail_color)
-
-    # 状态信息区域 - 合并今日状态和钓鱼状态
-    current_y += equipment_card_height + 5
-    status_title = "状态信息"
-    draw.text((card_margin, current_y), status_title, font=subtitle_font, fill=primary_medium)
-    current_y += 30
-
-    # 状态卡片
-    status_card_height = 210
-    draw_rounded_rectangle(draw,
-                         (card_margin, current_y, width - card_margin, current_y + status_card_height),
-                         8, fill=card_bg)
-
-    # 定义状态信息的网格位置 - 多行两列布局
-    status_col1_x = card_margin + 15    # 左列
-    status_col2_x = card_margin + 315   # 右列
-    status_row1_y = current_y + 12      # 第一行
-    status_row2_y = current_y + 35      # 第二行
-    status_row3_y = current_y + 58      # 第三行
-    status_row4_y = current_y + 81      # 第四行 (深海探险)
-    status_row5_y = current_y + 104     # 第五行 (鱼塘信息)
-    status_row6_y = current_y + 127     # 第六行 (活期余额)
-    status_row7_y = current_y + 150     # 第七行 (结息倒计时)
-    status_row8_y = current_y + 173     # 第八行 (定期到期/提示)
-
-    # 左列第一行：签到状态
-    signed_today = user_data.get('signed_in_today', False)
-    if signed_today:
-        sign_text = "今日签到: 已签到"
-        sign_color = success_color
-    else:
-        sign_text = "今日签到: 未签到" 
-        sign_color = error_color
-    draw.text((status_col1_x, status_row1_y), sign_text, font=content_font, fill=sign_color)
-
-    # 右列第一行：擦弹次数
-    wipe_remaining = user_data.get('wipe_bomb_remaining', 0)
-    if wipe_remaining > 0:
-        wipe_text = f"擦弹次数: 剩余 {wipe_remaining} 次"
-        wipe_color = error_color
-    else:
-        wipe_text = "擦弹次数: 已用完"
-        wipe_color = text_muted
-    draw.text((status_col2_x, status_row1_y), wipe_text, font=content_font, fill=wipe_color)
-
-    # 左列第二行：自动钓鱼状态
-    auto_fishing = user_data.get('auto_fishing_enabled', False)
-    if auto_fishing:
-        auto_text = "自动钓鱼: 已开启"
-        auto_color = success_color
-    else:
-        auto_text = "自动钓鱼: 已关闭"
-        auto_color = error_color
-    draw.text((status_col1_x, status_row2_y), auto_text, font=content_font, fill=auto_color)
-
-    # 右列第二行：偷鱼CD信息
-    steal_cd = user_data.get('steal_cooldown_remaining', 0)
-    if steal_cd > 0:
-        cd_text = f"偷鱼冷却: {format_remaining_time(steal_cd)}"
-        cd_color = text_muted
-    else:
-        cd_text = "准备好偷鱼了！"
-        cd_color = error_color
-    draw.text((status_col2_x, status_row2_y), cd_text, font=content_font, fill=cd_color)
-
-    # 第三行左列: 电鱼CD
-    ef_cd = user_data.get('electric_fish_cooldown_remaining', 0)
-    if ef_cd > 0:
-        ef_cd_text = f"电鱼冷却: {format_remaining_time(ef_cd)}"
-        ef_cd_color = text_muted
-    else: 
-        ef_cd_text = "准备好电鱼了！"
-        ef_cd_color = error_color
-    draw.text((status_col1_x, status_row3_y), ef_cd_text, font=content_font, fill=ef_cd_color)
-
-    # 第三行右列: 命运之轮
-    wof_rem = user_data.get('wof_remaining_plays', 0)
-    if wof_rem > 0:
-        wof_text = f"命运之轮: 剩余 {wof_rem} 次"
-        wof_color = error_color
-    else:
-        wof_text = "命运之轮: 已用完"
-        wof_color = text_muted
-    draw.text((status_col2_x, status_row3_y), wof_text, font=content_font, fill=wof_color)
-
-    # 第四行左列：深海探险次数
-    deep_sea_rem = user_data.get('deep_sea_remaining', 0)
-    if deep_sea_rem > 0:
-        deep_sea_text = f"深海探险: 剩余 {deep_sea_rem} 次"
-        deep_sea_color = error_color
-    else:
-        deep_sea_text = "深海探险: 已用完"
-        deep_sea_color = text_muted
-    draw.text((status_col1_x, status_row4_y), deep_sea_text, font=content_font, fill=deep_sea_color)
-
-    # 第五行：鱼塘信息
-    pond_info = user_data.get('pond_info', {})
-    if pond_info and pond_info.get('total_count', 0) > 0:
-        pond_count_text = f"鱼塘数量: {pond_info['total_count']} 条， 价值: {pond_info['total_value']:,} 金币"
-        draw.text((status_col1_x, status_row5_y), pond_count_text, font=content_font, fill=text_primary)
-    else:
-        pond_empty_text = "鱼塘里什么都没有..."
-        draw.text((status_col1_x, status_row5_y), pond_empty_text, font=content_font, fill=text_muted)
-
-    # 第六行：银行活期信息（左列）
-    has_bank_account = user_data.get('has_bank_account', False)
-    bank_current_balance = user_data.get('bank_current_balance', 0)
-    settlement_countdown = user_data.get('settlement_countdown', '')
-
-    if has_bank_account:
-        bank_current_text = f"活期：{bank_current_balance:,} 金币"
-        draw.text((status_col1_x, status_row6_y), bank_current_text, font=content_font, fill=text_primary)
-    else:
-        bank_no_account_text = "暂无银行账户"
-        draw.text((status_col1_x, status_row6_y), bank_no_account_text, font=content_font, fill=text_muted)
-
-    # 第七行：下次结息倒计时（左列）
-    if has_bank_account and settlement_countdown:
-        settlement_text = f"下次结息：{settlement_countdown}"
-        draw.text((status_col1_x, status_row7_y), settlement_text, font=content_font, fill=text_secondary)
-
-    # 第八行：银行定期信息（左列）
-    bank_fixed_balance = user_data.get('bank_fixed_balance', 0)
-    matured_fixed_count = user_data.get('matured_fixed_count', 0)
-
-    if has_bank_account:
-        if matured_fixed_count > 0:
-            bank_fixed_text = f"定期：{matured_fixed_count}笔已到期"
-            draw.text((status_col1_x, status_row8_y), bank_fixed_text, font=content_font, fill=warning_color)
-        else:
-            bank_fixed_text = "定期：暂无到期的定期存款"
-            draw.text((status_col1_x, status_row8_y), bank_fixed_text, font=content_font, fill=text_muted)
-    else:
-        bank_tip_text = "使用「存款 活期 金额」命令开户"
-        draw.text((status_col1_x, status_row8_y), bank_tip_text, font=content_font, fill=text_secondary)
-
-    # 10. 底部信息 - 调整位置
-    current_y += status_card_height + 15
-    footer_text = f"生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-    footer_w, footer_h = get_text_size(footer_text, small_font)
-    footer_x = (width - footer_w) // 2
-    draw.text((footer_x, current_y), footer_text, font=small_font, fill=text_secondary)
-
-    # 12. 添加装饰性元素 - 保持简洁
-    corner_size = 15  # 稍微减小装饰元素
-    corner_color = COLOR_CORNER
-    
-    # 四角装饰
-    draw.ellipse([8, 8, 8 + corner_size, 8 + corner_size], fill=corner_color)
-    draw.ellipse([width - 8 - corner_size, 8, width - 8, 8 + corner_size], fill=corner_color)
-    draw.ellipse([8, height - 8 - corner_size, 8 + corner_size, height - 8], fill=corner_color)
-    draw.ellipse([width - 8 - corner_size, height - 8 - corner_size, width - 8, height - 8], fill=corner_color)
-
-    return image
+        lines = [('暂无银行账户  ·  /存款 活期 金额', 21, SECONDARY)]
+    layout.row(lines, padding=8)
+    return layout.finish(f"生成时间 {datetime.now():%Y-%m-%d %H:%M:%S}")
 
 
 def get_user_state_data(user_repo, inventory_repo, item_template_repo, log_repo, buff_repo, game_config, user_id: str, bank_service=None, notification_repo=None, hextech_service=None) -> Optional[Dict[str, Any]]:
@@ -694,11 +333,12 @@ def get_user_state_data(user_repo, inventory_repo, item_template_repo, log_repo,
         deep_sea_remaining = deep_sea_daily_limit
 
     # 获取鱼塘信息
-    pond_info = None
+    capacity_used = None
     try:
         # 鱼塘库存保存了获得/转移时的固定结算单价。
         inventory_items = inventory_repo.get_fish_inventory(user_id)
         
+        capacity_used = sum(item.quantity for item in inventory_items or [])
         total_count = 0
         total_value = 0
         if inventory_items:
@@ -711,17 +351,15 @@ def get_user_state_data(user_repo, inventory_repo, item_template_repo, log_repo,
                     total_value += unit_val * item.quantity
                     total_count += item.quantity
         
-        if total_count > 0 or total_value > 0:
-            pond_info = {
-                'total_count': total_count,
-                'total_value': total_value
-            }
-        else:
-            pond_info = {'total_count': 0, 'total_value': 0}
+        pond_info = {
+            'total_count': total_count,
+            'total_value': total_value,
+            'capacity_used': capacity_used,
+        }
             
-    except Exception as e:
+    except Exception:
         # 如果获取鱼塘信息失败，设置为默认值
-        pond_info = {'total_count': 0, 'total_value': 0}
+        pond_info = {'total_count': 0, 'total_value': 0, 'capacity_used': capacity_used}
 
     # 获取银行信息
     bank_current_balance = 0  # 活期余额
@@ -775,6 +413,7 @@ def get_user_state_data(user_repo, inventory_repo, item_template_repo, log_repo,
         'signed_in_today': signed_in_today,
         'wipe_bomb_remaining': wipe_bomb_remaining,
         'pond_info': pond_info,
+        'fish_pond_capacity': getattr(user, 'fish_pond_capacity', None),
         'wof_remaining_plays': wof_remaining_plays,
         'deep_sea_remaining': deep_sea_remaining,
         'bank_current_balance': bank_current_balance,  # 活期余额

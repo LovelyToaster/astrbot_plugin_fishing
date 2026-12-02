@@ -250,6 +250,11 @@ class FontWithFallback:
         """
         if char in self._char_cache:
             return self._char_cache[char]
+
+        # 空格的字形没有墨迹，仍应保留主字体的字距。
+        if char.isspace():
+            self._char_cache[char] = self.primary_font
+            return self.primary_font
         
         try:
             mask = self.primary_font.getmask(char)

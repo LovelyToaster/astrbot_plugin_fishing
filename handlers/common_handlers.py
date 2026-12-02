@@ -77,7 +77,7 @@ async def state(self: "FishingPlugin", event: AstrMessageEvent):
     image = await draw_state_image(user_data, self.data_dir, avatar_config)
     # 保存图像到临时文件（后台线程压缩保存）
     image_path = os.path.join(self.tmp_dir, "user_status.png")
-    await async_save_image(image, image_path, compress_level=1)
+    await async_save_image(image, image_path, compress_level=2)
     yield event.image_result(image_path)
 
 async def fishing_log(self: "FishingPlugin", event: AstrMessageEvent):

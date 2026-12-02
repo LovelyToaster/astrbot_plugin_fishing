@@ -4,8 +4,10 @@ import time
 import re
 from typing import Optional, Dict, Tuple
 from io import BytesIO
-from PIL import Image, ImageDraw
+from PIL import Image
 from astrbot.api import logger
+
+from .player_cards import round_avatar
 
 # 内存级处理后头像缓存: (user_id, avatar_size) -> (timestamp, Image)
 _AVATAR_MEM_CACHE: Dict[Tuple[str, int], Tuple[float, Image.Image]] = {}
@@ -44,7 +46,7 @@ def get_static_resource(filename: str, resize_to: Optional[Tuple[int, int]] = No
 
 async def get_user_avatar(user_id: str, data_dir: str, avatar_size: int = 50, avatar_config: dict = None) -> Optional[Image.Image]:
     """
-    获取用户头像并处理为圆角（具备内存LRU与磁盘二级缓存）
+    获取用户头像并处理为圆形（使用内存和磁盘缓存）
     
     Args:
         user_id: 用户ID
@@ -152,36 +154,9 @@ async def get_user_avatar(user_id: str, data_dir: str, avatar_size: int = 50, av
     return None
 
 def avatar_postprocess(avatar_image: Image.Image, size: int) -> Image.Image:
-    """
-    将头像处理为指定大小的圆角头像
-    """
-    # 调整头像大小
-    avatar_image = avatar_image.resize((size, size), Image.Resampling.LANCZOS)
-    
-    # 使用更合适的圆角半径
-    corner_radius = size // 8  # 稍微减小圆角，看起来更自然
-    
-    # 抗锯齿处理
-    scale_factor = 4
-    large_size = size * scale_factor
-    large_radius = corner_radius * scale_factor
-    
-    # 创建高质量遮罩
-    large_mask = Image.new('L', (large_size, large_size), 0)
-    large_draw = ImageDraw.Draw(large_mask)
-    
-    # 绘制圆角矩形
-    large_draw.rounded_rectangle(
-        [0, 0, large_size, large_size], 
-        radius=large_radius, 
-        fill=255
-    )
-    
-    # 高质量缩放
-    mask = large_mask.resize((size, size), Image.Resampling.LANCZOS)
-    avatar_image.putalpha(mask)
-    
-    return avatar_image
+    """将头像裁成指定大小的圆形。"""
+    return round_avatar(avatar_image, size)
+
 
 async def get_fish_icon(icon_url: str, data_dir: str, icon_size: int = 60) -> Optional[Image.Image]:
     """

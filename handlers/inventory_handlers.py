@@ -45,7 +45,7 @@ async def user_backpack(plugin: "FishingPlugin", event: AstrMessageEvent):
             image = await draw_backpack_image(backpack_data, plugin.data_dir, avatar_config)
             # 异步保存图像到临时文件
             image_path = os.path.join(plugin.tmp_dir, "user_backpack.png")
-            await async_save_image(image, image_path, compress_level=1)
+            await async_save_image(image, image_path, compress_level=2)
             yield event.image_result(image_path)
             
             # 如果内容被截断或过滤，额外发送提示
