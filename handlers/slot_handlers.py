@@ -10,6 +10,7 @@ from ..draw.slot import (
     draw_slot_result, draw_slot_multi_result, draw_slot_jackpot_info,
     draw_slot_history, draw_slot_help, save_image_to_temp
 )
+from ..draw.utils import get_user_avatar, run_in_thread
 
 
 if TYPE_CHECKING:
@@ -176,7 +177,8 @@ async def slot_history(plugin: "FishingPlugin", event: AstrMessageEvent):
         records = plugin.slot_service.get_user_history(user_id, limit)
 
         if plugin.slot_service.is_image_mode():
-            image = draw_slot_history(records, username)
+            avatar = await get_user_avatar(user_id, plugin.data_dir, 46, plugin.game_config.get("avatar_config"))
+            image = await run_in_thread(draw_slot_history, records, username, avatar)
             image_path = save_image_to_temp(image, "slot_history", plugin.data_dir)
             yield event.image_result(image_path)
         else:
