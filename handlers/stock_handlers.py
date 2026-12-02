@@ -61,12 +61,12 @@ class StockHandlers:
             try:
                 from ..draw.stock import draw_stock_card
                 from ..draw.utils import async_save_image
-                candles = ()
+                candles = None
                 if parts and parts[0].upper() in LISTINGS:
                     candles = await self.plugin._scheduler.run_sync(self.candles, parts[0].upper())
                 image = await self.plugin._scheduler.run_sync(draw_stock_card, result, candles)
                 path = str(Path(self.plugin.tmp_dir) / f"stock-{token_hex(8)}.png")
-                await async_save_image(image, path, compress_level=1)
+                await async_save_image(image, path, compress_level=2)
                 yield event.image_result(path)
                 if not parts or parts[0].upper() in LISTINGS:
                     symbol = parts[0].upper() if parts else ""

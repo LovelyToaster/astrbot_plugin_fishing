@@ -5,19 +5,12 @@ import re
 
 from PIL import Image, ImageDraw
 
+from .player_cards import ACCENT, BACKGROUND, GOLD, INK, SECONDARY, SURFACE, TINT
 from .styles import load_font
 
 
 WIDTH = 800
 MARGIN = 30
-NAVY = (37, 65, 86)
-MUTED = (111, 137, 152)
-BLUE = (70, 137, 180)
-GREEN = (55, 159, 142)
-GOLD = (192, 144, 61)
-BG = (238, 247, 251)
-WHITE = (255, 255, 255)
-LINE = (222, 235, 239)
 CATEGORIES = ("钓鱼", "收藏", "装备", "深海", "日常", "经济", "趣味", "节日")
 
 
@@ -89,11 +82,11 @@ def _fit(draw, text, font, width):
     return text + "…"
 
 
-def _bar(draw, x, y, width, ratio, color=GREEN):
+def _bar(draw, x, y, width, ratio):
     ratio = max(0.0, min(1.0, ratio))
-    draw.rounded_rectangle((x, y, x + width, y + 9), radius=4, fill=(230, 239, 241))
+    draw.rounded_rectangle((x, y, x + width, y + 9), radius=4, fill=TINT)
     if ratio > 0:
-        draw.rounded_rectangle((x, y, x + max(9, int(width * ratio)), y + 9), radius=4, fill=color)
+        draw.rounded_rectangle((x, y, x + max(9, int(width * ratio)), y + 9), radius=4, fill=ACCENT)
 
 
 def _wrap(draw, text, font, width):
@@ -151,18 +144,19 @@ def _progress(item):
 
 
 def _canvas(height):
-    img = Image.new("RGB", (WIDTH, height), BG)
+    img = Image.new("RGB", (WIDTH, height), BACKGROUND)
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((MARGIN, 25, WIDTH - MARGIN, 170), radius=20, fill=NAVY)
+    draw.rounded_rectangle((MARGIN, 25, WIDTH - MARGIN, 170), radius=18, fill=SURFACE)
     return img, draw
 
 
 def _header(draw, title, subtitle, suffix):
-    draw.text((58, 46), title, font=load_font(35), fill=WHITE)
-    draw.text((60, 102), subtitle, font=load_font(18), fill=(185, 209, 219))
-    font = load_font(22)
-    width = draw.textlength(suffix, font=font)
-    draw.text((WIDTH - 57 - width, 65), suffix, font=font, fill=(180, 225, 215))
+    title_font = load_font(42)
+    draw.text((58, 46), _fit(draw, title, title_font, WIDTH - 110), font=title_font, fill=INK)
+    font = load_font(25)
+    draw.text((60, 101), subtitle, font=load_font(22), fill=SECONDARY)
+    suffix = _fit(draw, suffix, font, 375)
+    draw.text((WIDTH - 57, 99), suffix, anchor="rt", font=font, fill=ACCENT)
 
 
 def draw_achievement_overview(achievements, output_path):
@@ -175,99 +169,137 @@ def draw_achievement_overview(achievements, output_path):
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     pending_rows = []
     for item in pending:
-        description = _wrap(measure, format_achievement_description(item.get("description", "")), load_font(16), 460)
+        description = _wrap(measure, format_achievement_description(item.get("description", "")), load_font(20), 460)
         pending_rows.append((item, description, max(84, 44 + len(description) * 24)))
     height = max(680, 592 + sum(row_height + 12 for _, _, row_height in pending_rows) + 55)
     img, draw = _canvas(height)
-    _header(draw, "成就总览", "每一次探索，都值得被记录", "{} / {}".format(done, total))
+    _header(draw, "成就总览", "已完成 / 总成就", "{} / {}".format(done, total))
     _bar(draw, 60, 138, 680, done / total if total else 0)
-    draw.text((35, 193), "探索进度", font=load_font(25), fill=NAVY)
-    draw.text((WIDTH - 236, 199), "选择分类查看全部成就", font=load_font(16), fill=MUTED)
+    draw.text((35, 193), "探索进度", font=load_font(25), fill=INK)
+    draw.text((WIDTH - 236, 199), "选择分类查看全部成就", font=load_font(20), fill=SECONDARY)
     for index, category in enumerate(CATEGORIES):
         x = 30 + (index % 2) * 375
         y = 234 + (index // 2) * 75
         items = [item for item in achievements if item.get("category") == category]
         complete = sum(bool(item.get("completed_at")) for item in items)
-        draw.rounded_rectangle((x, y, x + 360, y + 64), radius=13, fill=WHITE, outline=LINE)
-        draw.text((x + 17, y + 10), category, font=load_font(20), fill=NAVY)
+        draw.rounded_rectangle((x, y, x + 360, y + 64), radius=13, fill=SURFACE, outline=TINT)
+        draw.text((x + 17, y + 10), category, font=load_font(20), fill=INK)
         count = "{} / {}".format(complete, len(items))
-        count_font = load_font(16)
+        count_font = load_font(20)
         draw.text((x + 360 - 17 - draw.textlength(count, font=count_font), y + 12),
-                  count, font=count_font, fill=MUTED)
-        _bar(draw, x + 18, y + 45, 324, complete / len(items) if items else 0, BLUE)
+                  count, font=count_font, fill=SECONDARY)
+        _bar(draw, x + 18, y + 45, 324, complete / len(items) if items else 0)
     y = 548
-    draw.text((35, y), "接近完成", font=load_font(25), fill=NAVY)
+    draw.text((35, y), "接近完成", font=load_font(25), fill=INK)
     y += 44
     if not pending:
-        draw.text((37, y), "暂时没有进行中的成就", font=load_font(18), fill=MUTED)
+        draw.text((37, y), "暂时没有进行中的成就", font=load_font(18), fill=SECONDARY)
     for item, description, row_height in pending_rows:
         ratio, label = _progress(item)
-        draw.rounded_rectangle((30, y, 770, y + row_height), radius=12, fill=WHITE, outline=LINE)
-        draw.text((48, y + 10), _fit(draw, item.get("name", "成就"), load_font(19), 460), font=load_font(19), fill=NAVY)
+        draw.rounded_rectangle((30, y, 770, y + row_height), radius=12, fill=SURFACE, outline=TINT)
+        draw.text((48, y + 10), _fit(draw, item.get("name", "成就"), load_font(19), 460), font=load_font(19), fill=INK)
         for index, line in enumerate(description):
-            draw.text((48, y + 42 + index * 24), line, font=load_font(16), fill=MUTED)
-        label_font = load_font(16)
+            draw.text((48, y + 42 + index * 24), line, font=load_font(20), fill=SECONDARY)
+        label_font = load_font(20)
         label = _fit(draw, label, label_font, 200)
-        draw.text((740 - draw.textlength(label, font=label_font), y + 12), label, font=label_font, fill=MUTED)
+        draw.text((740 - draw.textlength(label, font=label_font), y + 12), label, font=label_font, fill=SECONDARY)
         _bar(draw, 540, y + 53, 200, ratio)
         y += row_height + 12
-    draw.text((35, height - 42), "输入 /成就 分类 [页码]  ·  /成就 详情 编号", font=load_font(16), fill=MUTED)
-    img.save(output_path)
+    draw.text((35, height - 42), "输入 /成就 分类 [页码]  ·  /成就 详情 编号", font=load_font(20), fill=SECONDARY)
+    img.save(output_path, compress_level=2)
 
 
 def draw_achievement_page(achievements, title, page_label, output_path):
-    row_height = 126
-    height = 225 + max(1, len(achievements)) * row_height + 50
-    img, draw = _canvas(height)
-    _header(draw, title, "每一项进步，都是新的里程碑", page_label)
-    y = 192
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    heading_font = load_font(26)
+    body_font = load_font(21)
+    rows = []
     for item in achievements:
-        draw.rounded_rectangle((30, y, 770, y + 112), radius=15, fill=WHITE, outline=LINE)
         if item.get("hidden"):
-            draw.text((50, y + 20), "隐藏成就", font=load_font(22), fill=NAVY)
-            draw.text((50, y + 62), "完成后解锁详情  ·  编号 {}".format(item.get("id")), font=load_font(16), fill=MUTED)
-            y += row_height
+            rows.append((item, [], [], [], 88))
             continue
-        completed = bool(item.get("completed_at"))
-        name = _fit(draw, item.get("name", "成就"), load_font(22), 390)
-        draw.text((50, y + 14), name, font=load_font(22), fill=NAVY)
-        draw.text((470, y + 19), "#{}".format(item.get("id", "")), font=load_font(15), fill=MUTED)
-        draw.text((565, y + 18), "已完成" if completed else "进行中", font=load_font(17), fill=GREEN if completed else BLUE)
-        description = _fit(draw, format_achievement_description(item.get("description", "")), load_font(16), 560)
-        draw.text((51, y + 48), description, font=load_font(16), fill=MUTED)
-        ratio, label = _progress(item)
-        _bar(draw, 51, y + 84, 315, ratio)
-        draw.text((380, y + 76), _fit(draw, label, load_font(16), 175), font=load_font(16), fill=GREEN if completed else MUTED)
-        reward = _fit(draw, format_achievement_reward(item, compact=True), load_font(16), 190)
-        draw.text((570, y + 77), reward, font=load_font(16), fill=GOLD)
-        y += row_height
-    draw.text((35, height - 38), "输入 /成就 详情 编号 查看详情", font=load_font(16), fill=MUTED)
-    img.save(output_path)
+        names = _wrap(measure, item.get("name") or "成就", heading_font, 690)
+        description = _wrap(measure, format_achievement_description(item.get("description") or ""), body_font, 690)
+        rewards = _wrap(measure, "奖励  " + format_achievement_reward(item, compact=True), body_font, 690)
+        height = 78 + len(names) * 32 + (len(description) + len(rewards)) * 28
+        rows.append((item, names, description, rewards, height))
+
+    height = 245 + sum(row[-1] + 12 for row in rows) + (70 if not rows else 0)
+    img, draw = _canvas(height)
+    _header(draw, title, "分类列表", page_label)
+    y = 192
+    if not rows:
+        draw.text((50, y + 12), "这一页暂无成就", font=body_font, fill=SECONDARY)
+    for item, names, description, rewards, row_height in rows:
+        draw.rounded_rectangle((30, y, 770, y + row_height), radius=15, fill=SURFACE)
+        if item.get("hidden"):
+            draw.text((50, y + 12), "隐藏成就", font=heading_font, fill=INK)
+            draw.text((50, y + 48), f"完成后解锁详情  ·  编号 {item.get('id')}", font=body_font, fill=SECONDARY)
+        else:
+            completed = bool(item.get("completed_at"))
+            ratio, label = _progress(item)
+            status = "已完成" if completed else "进行中"
+            draw.text((50, y + 12), status, font=body_font, fill=ACCENT if completed else SECONDARY)
+            draw.text((750, y + 12), f"#{item.get('id', '')}", anchor="rt",
+                      font=body_font, fill=SECONDARY)
+            text_y = y + 41
+            for line in names:
+                draw.text((50, text_y), line, font=heading_font, fill=INK)
+                text_y += 32
+            for line in description:
+                draw.text((50, text_y), line, font=body_font, fill=SECONDARY)
+                text_y += 28
+            _bar(draw, 50, text_y + 10, 350, ratio)
+            draw.text((419, text_y), _fit(draw, label, body_font, 330), font=body_font, fill=ACCENT)
+            text_y += 30
+            for line in rewards:
+                draw.text((50, text_y), line, font=body_font, fill=GOLD)
+                text_y += 28
+        y += row_height + 12
+    draw.text((35, height - 36), "输入 /成就 详情 编号 查看详情", font=body_font, fill=SECONDARY)
+    img.save(output_path, compress_level=2)
 
 
 def draw_achievement_detail(item, output_path):
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    description = _wrap(measure, format_achievement_description(item.get("description", "")), load_font(18), 660)
-    extra_height = max(0, len(description) - 1) * 28 if not item.get("hidden") else 0
-    img, draw = _canvas(435 + extra_height)
-    _header(draw, "成就详情", "记录你的每一个里程碑", "编号 {}".format(item.get("id", "")))
-    draw.rounded_rectangle((30, 193, 770, 365 + extra_height), radius=16, fill=WHITE, outline=LINE)
-    if item.get("hidden"):
-        draw.text((55, 222), "隐藏成就", font=load_font(26), fill=NAVY)
-        draw.text((56, 278), "完成后解锁详情", font=load_font(18), fill=MUTED)
+    heading_font = load_font(29)
+    body_font = load_font(23)
+    hidden = item.get("hidden")
+    if hidden:
+        names = ["隐藏成就"]
+        description = ["完成后解锁详情"]
+        rewards = []
     else:
-        draw.text((55, 212), _fit(draw, item.get("name", "成就"), load_font(26), 620), font=load_font(26), fill=NAVY)
-        for index, line in enumerate(description):
-            draw.text((56, 256 + 28 * index), line, font=load_font(18), fill=MUTED)
+        names = _wrap(measure, item.get("name") or "成就", heading_font, 680)
+        description = _wrap(measure, format_achievement_description(item.get("description") or ""), body_font, 680)
+        rewards = _wrap(measure, "奖励  " + format_achievement_reward(item), body_font, 680)
+    completed_at = item.get("completed_at") if not hidden else None
+    row_height = 48 + len(names) * 38 + (len(description) + len(rewards)) * 31
+    if not hidden:
+        row_height += 36 + (31 if completed_at else 0)
+    height = 251 + row_height
+    img, draw = _canvas(height)
+    _header(draw, "成就详情", "进度与奖励", f"编号 {item.get('id', '')}")
+    draw.rounded_rectangle((30, 192, 770, 192 + row_height), radius=16, fill=SURFACE)
+    y = 212
+    for line in names:
+        draw.text((55, y), line, font=heading_font, fill=INK)
+        y += 38
+    for line in description:
+        draw.text((55, y), line, font=body_font, fill=SECONDARY)
+        y += 31
+    if not hidden:
         ratio, label = _progress(item)
-        _bar(draw, 56, 303 + extra_height, 360, ratio)
-        draw.text((432, 293 + extra_height), _fit(draw, label, load_font(17), 310), font=load_font(17), fill=GREEN if item.get("completed_at") else BLUE)
-        draw.text((56, 331 + extra_height), _fit(draw, "奖励  " + format_achievement_reward(item), load_font(17), 470), font=load_font(17), fill=GOLD)
-        if item.get("completed_at"):
-            date = str(item["completed_at"])[:10]
-            draw.text((536, 331 + extra_height), "完成于 " + date, font=load_font(16), fill=MUTED)
-    draw.text((35, 395 + extra_height), "输入 /成就 查看总览", font=load_font(16), fill=MUTED)
-    img.save(output_path)
+        _bar(draw, 55, y + 11, 355, ratio)
+        draw.text((428, y), _fit(draw, label, body_font, 310), font=body_font, fill=ACCENT)
+        y += 36
+        for line in rewards:
+            draw.text((55, y), line, font=body_font, fill=GOLD)
+            y += 31
+        if completed_at:
+            draw.text((55, y), f"完成于 {str(completed_at)[:10]}", font=body_font, fill=SECONDARY)
+    draw.text((35, height - 40), "输入 /成就 查看总览", font=body_font, fill=SECONDARY)
+    img.save(output_path, compress_level=2)
 
 
 def draw_achievement_completion(achievements, output_path):
@@ -276,29 +308,26 @@ def draw_achievement_completion(achievements, output_path):
     rows = []
     for item in achievements:
         description = format_achievement_description(item.get("description", ""))
-        lines = _wrap(measure, description, load_font(16), 620) if description else []
+        lines = _wrap(measure, description, load_font(20), 620) if description else []
         rows.append((item, lines, 62 + len(lines) * 25))
-    height = 310 + sum(row_height + 10 for _, _, row_height in rows)
+    height = 274 + sum(row_height + 10 for _, _, row_height in rows)
+    total = sum(item.get("amount", 0) for item in achievements)
     img, draw = _canvas(height)
-    _header(draw, "成就达成", "每一次努力，都值得庆祝", "{} 项".format(len(rows)))
-    draw.text((35, 193), "恭喜解锁", font=load_font(25), fill=NAVY)
-    draw.text((610, 199), "奖励已到账", font=load_font(17), fill=GREEN)
+    _header(draw, "成就达成", f"解锁 {len(rows)} 项", f"{total} 高级货币")
+    draw.text((35, 193), "恭喜解锁", font=load_font(25), fill=INK)
+    draw.text((610, 199), "奖励已到账", font=load_font(17), fill=ACCENT)
     y = 235
     for item, lines, row_height in rows:
-        draw.rounded_rectangle((30, y, 770, y + row_height), radius=14, fill=WHITE, outline=LINE)
-        draw.text((50, y + 12), _fit(draw, item.get("achievement_name", "成就"), load_font(21), 440),
-                  font=load_font(21), fill=NAVY)
+        draw.rounded_rectangle((30, y, 770, y + row_height), radius=14, fill=SURFACE, outline=TINT)
+        name_font = load_font(25)
+        draw.text((50, y + 12), _fit(draw, item.get("achievement_name", "成就"), name_font, 440),
+                  font=name_font, fill=INK)
         reward = "+{} 高级货币".format(item.get("amount", 0))
-        reward_font = load_font(17)
+        reward_font = load_font(21)
         draw.text((750 - draw.textlength(reward, font=reward_font), y + 17), reward,
                   font=reward_font, fill=GOLD)
         for index, line in enumerate(lines):
-            draw.text((51, y + 45 + index * 25), line, font=load_font(16), fill=MUTED)
+            draw.text((51, y + 45 + index * 25), line, font=load_font(20), fill=SECONDARY)
         y += row_height + 10
-    total = sum(item.get("amount", 0) for item in achievements)
-    draw.text((38, y + 8), "本次获得", font=load_font(18), fill=MUTED)
-    total_text = "{} 高级货币".format(total)
-    font = load_font(23)
-    draw.text((750 - draw.textlength(total_text, font=font), y + 3), total_text, font=font, fill=GOLD)
-    draw.text((35, height - 31), "输入 /成就 查看全部进度", font=load_font(16), fill=MUTED)
-    img.save(output_path)
+    draw.text((35, height - 31), "输入 /成就 查看全部进度", font=load_font(20), fill=SECONDARY)
+    img.save(output_path, compress_level=2)

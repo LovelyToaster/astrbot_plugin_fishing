@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 import json
@@ -5,7 +6,7 @@ from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.core.message.components import At
 from astrbot.api import logger
 from ..draw.rank import draw_fishing_ranking
-from ..draw.utils import run_in_thread
+from ..draw.utils import get_user_avatar, run_in_thread
 from ..utils import parse_target_user_id
 
 from typing import TYPE_CHECKING
@@ -94,7 +95,14 @@ async def ranking(plugin: "FishingPlugin", event: AstrMessageEvent):
     safe_unique_id = sanitize_filename(str(unique_id))
     output_path = os.path.join(plugin.tmp_dir, f"fishing_ranking_{safe_unique_id}.png")
 
-    await run_in_thread(draw_fishing_ranking, user_data, output_path=output_path, ranking_type=ranking_type)
+    avatars = None
+    if ranking_type == "max_coins":
+        avatar_config = plugin.game_config.get("avatar_config")
+        user_ids = list(dict.fromkeys(str(row["user_id"]) for row in user_data[:10] if row.get("user_id")))
+        images = await asyncio.gather(*(get_user_avatar(uid, plugin.data_dir, 46, avatar_config) for uid in user_ids))
+        avatars = dict(zip(user_ids, images))
+    await run_in_thread(draw_fishing_ranking, user_data, output_path=output_path,
+                        ranking_type=ranking_type, avatars=avatars)
     yield event.image_result(output_path)
 
 
@@ -305,7 +313,8 @@ async def view_achievements(plugin: "FishingPlugin", event: AstrMessageEvent):
         for category in categories:
             items = [item for item in achievements if item["category"] == category]
             lines.append(f"{category}：{sum(bool(item['completed_at']) for item in items)}/{len(items)}")
-        pending = [item for item in achievements if not item["completed_at"] and item["progress"] is not None
+        pending = [item for item in achievements if not item["completed_at"] and not item.get("hidden")
+                   and item["progress"] is not None
                    and item["id"] != 39 and item["target"]]
         pending.sort(key=lambda item: min(1, item["progress"] / item["target"]), reverse=True)
         if pending:

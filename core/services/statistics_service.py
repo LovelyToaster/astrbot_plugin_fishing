@@ -124,6 +124,8 @@ class StatisticsService:
         report = self.statistics_repo.get_period_report(start_time, end_time)
         report["period"] = period
         report["period_label"] = self.get_period_label(period)
+        report["start_time"] = start_time
+        report["end_time"] = end_time
         return report
 
     @staticmethod

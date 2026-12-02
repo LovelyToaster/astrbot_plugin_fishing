@@ -182,6 +182,7 @@ class PeriodStatisticsTests(unittest.TestCase):
             with Image.open(output_path) as image:
                 self.assertEqual(image.width, 800)
                 self.assertGreater(image.height, 380)
+                self.assertIn((214, 231, 245), {color for _, color in image.getcolors(65536)})
         finally:
             if os.path.exists(output_path):
                 os.remove(output_path)
@@ -253,6 +254,10 @@ class PeriodStatisticsTests(unittest.TestCase):
             self.assertEqual(calls[0][1], "avatar-data")
             self.assertEqual(calls[0][2], 46)
             self.assertEqual(calls[0][3], {"source": "qq"})
+            from PIL import Image
+
+            with Image.open(output_path) as image:
+                self.assertIn((80, 140, 220), {color for _, color in image.getcolors(65536)})
         finally:
             if os.path.exists(output_path):
                 os.remove(output_path)

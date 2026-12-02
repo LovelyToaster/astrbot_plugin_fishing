@@ -1,51 +1,92 @@
-"""绘制股票对话卡，使用仓库内置中文字体。"""
+import re
 
-from pathlib import Path
+from PIL import ImageDraw
 
-from PIL import Image, ImageDraw, ImageFont
-
-
-FONT = Path(__file__).with_name("resource") / "DouyinSansBold.otf"
+from .player_cards import MARGIN, PlayerCardLayout
+from .styles import load_font
 
 
-def draw_stock_card(text, candles=()):
-    # 图片用 K 线展示价格轨迹，块字符折线留在文字回退中。
-    body = [line for line in text.splitlines() if not line.startswith("近 7 日 ")]
-    chart_height = 172 if candles else 0
-    image = Image.new("RGB", (720, 94 + len(body) * 42 + chart_height), "#10221f")
-    canvas = ImageDraw.Draw(image)
-    heading = ImageFont.truetype(str(FONT), 28)
-    normal = ImageFont.truetype(str(FONT), 23)
-    small = ImageFont.truetype(str(FONT), 17)
-    canvas.rounded_rectangle((13, 13, 707, image.height - 13), 21,
-                             fill="#172f29", outline="#31574c", width=2)
-    title = body[0]
-    while canvas.textlength(title, font=heading) > 645 and heading.size > 15:
-        heading = ImageFont.truetype(str(FONT), heading.size - 1)
-    canvas.text((37, 33), title, font=heading, fill="#f0faf4")
-    for index, line in enumerate(body[1:]):
-        y = 93 + index * 42
-        if index % 2 == 0:
-            canvas.rounded_rectangle((31, y-3, 688, y+33), 7, fill="#1e3b34")
-        font = small if len(line) > 34 else normal
-        while canvas.textlength(line, font=font) > 635 and font.size > 12:
-            font = ImageFont.truetype(str(FONT), font.size - 1)
-        color = "#a5e5bc" if line.startswith("/") else "#e1f0e8"
-        canvas.text((42, y), line, font=font, fill=color)
+BACKGROUND = "#101F21"
+SURFACE = "#172C30"
+INK = "#F0FAF4"
+MUTED = "#AECAC8"
+UP = "#8EE7BE"
+DOWN = "#FFC0B3"
+GRID = "#365354"
+QUOTE = re.compile(r"([A-Z0-9]+) {2,}(.+?) {2,}([0-9,]+) {2,}([+-][0-9.]+%)")
+
+
+def draw_stock_card(text, candles=None):
+    # 文本回退保留块字符走势，图片使用小时 K 线。
+    body = [line for line in text.splitlines() if line and not line.startswith("近 7 日 ")]
+    heading, *details = body or ["股票行情"]
+    quotes = [match for line in details if (match := QUOTE.fullmatch(line))]
+    layout = PlayerCardLayout(width=680, background=BACKGROUND, ink=INK, secondary=MUTED, accent=UP)
+    quote_heading = heading.startswith("股市 ·")
+    title = "股票行情" if quote_heading else heading
+    single_quote = len(quotes) == 1 and candles is not None
+    if single_quote:
+        title = f"{quotes[0][2]} · {quotes[0][1]}"
+    details.sort(key=lambda line: line.startswith("下次更新 "))
+    layout.heading(title, subtitle=heading[len("股市 · "):] if quote_heading else None)
+
+    for line in details:
+        if match := QUOTE.fullmatch(line):
+            symbol, name, price, change = match.groups()
+            direction = float(change[:-1])
+            color = UP if direction > 0 else DOWN if direction < 0 else MUTED
+            change_text = f"今日 {change}"
+            labels = [] if single_quote else [(f"{symbol} · {name}", 22, INK)]
+            layout.row([*labels, (change_text, 22, color)],
+                       [(f"{price} 金币", 24, INK)], fill=SURFACE, align_right=(1,), padding=11)
+        elif line.startswith("开盘 ") and candles is not None:
+            layout.row([(line, 21, MUTED)], fill=SURFACE, padding=11)
+        else:
+            color = UP if line.startswith("/") else INK if line.startswith("FSX ") else MUTED
+            layout.row([(line, 25 if line.startswith("FSX ") else 21, color)], fill=SURFACE, padding=11)
     if candles:
-        top = image.height - 198
-        canvas.rounded_rectangle((32, top, 688, top+143), 10, fill="#142a25")
-        minimum = min(row[2] for row in candles)
-        maximum = max(row[1] for row in candles)
-
-        def to_y(price):
-            return top + 123 - 103 * (price-minimum) // max(1,maximum-minimum)
-
-        for index, (open_, high, low, close) in enumerate(candles):
-            x = 55 + (index * 610 // max(1,len(candles)-1)) if len(candles)>1 else 360
-            color = "#79dba9" if close >= open_ else "#f0a096"
-            canvas.line((x,to_y(high),x,to_y(low)),fill=color,width=2)
-            start, end = sorted((to_y(open_),to_y(close)))
-            canvas.rectangle((x-4,start,x+4,max(start+2,end)),fill=color)
-    canvas.text((42, image.height-43), "游戏金币 · 股票行情", font=small, fill="#9cb7ad")
+        layout.section(f"近 {len(candles)} 根小时 K 线")
+        chart_y = layout.y
+        layout.y += 208
+    elif candles is not None:
+        layout.row([("暂无小时行情", 22, MUTED)], fill=SURFACE, padding=11)
+    image = layout.finish("计价单位为游戏金币" if quote_heading else None)
+    if candles:
+        _draw_chart(image, chart_y, candles)
     return image
+
+
+def _draw_chart(image, y, candles):
+    draw = ImageDraw.Draw(image)
+    label_font = load_font(17)
+    draw.rounded_rectangle((MARGIN, y, image.width - MARGIN, y + 195), 14, fill=SURFACE)
+    minimum = min(row[2] for row in candles)
+    maximum = max(row[1] for row in candles)
+    decimals = (maximum, (minimum + maximum) // 2, minimum) if minimum != maximum else (minimum,)
+    end = image.width - MARGIN - 16
+    label_width = max(draw.textlength(f"{price:,}", font=label_font) for price in decimals)
+    start = min(MARGIN + 27 + int(label_width), end - 60)
+    top, bottom = y + 18, y + 143
+
+    def ordinate(price):
+        if maximum == minimum:
+            return (top + bottom) // 2
+        return bottom - (bottom - top) * (price - minimum) // (maximum - minimum)
+
+    for price in dict.fromkeys(decimals):
+        price_y = ordinate(price)
+        draw.text((start - 10, price_y), f"{price:,}", anchor="rm", font=label_font, fill=MUTED)
+        draw.line((start, price_y, end, price_y), fill=GRID, width=1)
+    half_width = min(5, max(1, (end - start - 20) // max(3, len(candles) * 3)))
+    for index, (opening, high, low, close) in enumerate(candles):
+        x = (start + end) // 2 if len(candles) == 1 else start + 8 + (end - start - 16) * index // (len(candles) - 1)
+        color = UP if close > opening else DOWN if close < opening else MUTED
+        draw.line((x, ordinate(high), x, ordinate(low)), fill=color, width=2)
+        first, last = sorted((ordinate(opening), ordinate(close)))
+        if close == opening:
+            draw.line((x - half_width, first, x + half_width, first), fill=color, width=2)
+        else:
+            draw.rectangle((x - half_width, first, x + half_width, max(first + 3, last)),
+                           outline=color, fill=SURFACE if close > opening else color, width=2)
+    draw.text((MARGIN + 16, y + 163), "从旧到新  ·  空心上涨  ·  实心下跌  ·  横线持平",
+              font=label_font, fill=MUTED)
