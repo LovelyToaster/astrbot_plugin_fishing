@@ -962,21 +962,12 @@ class FishingPlugin(Star):
                         if success:
                             logger.info(f"🎲 骰宝结果公告图片已主动发送")
                             return
-                    else:
-                        # 文本模式：发送文本消息
-                        message = result_data.get("message", "开奖失败")
-                        success = await self._send_initiative_message(session_info, message)
-                        if success:
-                            logger.info(f"🎲 骰宝结果公告文本已主动发送")
-                            return
                 except Exception as e:
-                    logger.error(f"发送骰宝结果失败: {e}")
-                    # 回退到文本消息
-                    message = result_data.get("message", "开奖失败")
-                    success = await self._send_initiative_message(session_info, message)
-                    if success:
-                        logger.info(f"🎲 骰宝结果公告文本已主动发送（回退）")
-                        return
+                    logger.error(f"发送骰宝结果图片失败: {e}")
+                message = result_data.get("message", "开奖失败")
+                if await self._send_initiative_message(session_info, message):
+                    logger.info("🎲 骰宝结果公告文本已主动发送")
+                    return
             
             logger.warning("无法发送骰宝公告：缺少会话信息")
             
@@ -997,7 +988,9 @@ class FishingPlugin(Star):
             message_chain = MessageChain().file_image(image_path)
             
             # 使用 context.send_message 发送消息
-            await self.context.send_message(umo, message_chain)
+            if await self.context.send_message(umo, message_chain) is False:
+                logger.warning("平台未确认主动图片发送")
+                return False
             logger.info(f"主动发送图片消息成功: {image_path}")
             return True
                 
