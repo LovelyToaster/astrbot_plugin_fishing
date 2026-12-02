@@ -1,32 +1,18 @@
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional
 from functools import lru_cache
 from pathlib import Path
 from io import BytesIO
 from zipfile import ZipFile
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
-from .styles import (
-    COLOR_CARD_BORDER,
-    COLOR_GOLD,
-    COLOR_RARITY_MAP,
-    IMG_WIDTH,
-    load_font,
-)
+from .player_cards import GAP, MARGIN, WIDTH, avatar_badge
+from .styles import load_font
 
 try:
     from ..core.showcase_themes import get_showcase_theme
 except ImportError:
     from core.showcase_themes import get_showcase_theme
-
-
-def format_rarity_display(rarity: int) -> str:
-    """将稀有度转成紧凑且不会撑爆卡片的文本。"""
-    try:
-        value = max(1, int(rarity))
-    except (TypeError, ValueError):
-        value = 1
-    return "★" * min(value, 10) + ("+" if value > 10 else "")
 
 
 def _text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont):
@@ -157,57 +143,6 @@ def _signature_layout(text, font, max_width=390, max_lines=2):
     return lines
 
 
-def _draw_shadow_card(
-    image: Image.Image,
-    draw: ImageDraw.ImageDraw,
-    bbox: Sequence[int],
-    radius: int,
-    fill,
-    outline,
-    outline_width: int = 1,
-):
-    """绘制轻阴影卡片，让信息层次更清楚但不压暗背景。"""
-    x1, y1, x2, y2 = bbox
-    shadow = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    shadow_draw = ImageDraw.Draw(shadow)
-    shadow_draw.rounded_rectangle(
-        (x1, y1 + 4, x2, y2 + 4),
-        radius=radius,
-        fill=(54, 76, 98, 32),
-    )
-    image.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(6)))
-    draw.rounded_rectangle(
-        bbox,
-        radius=radius,
-        fill=fill,
-        outline=outline,
-        width=outline_width,
-    )
-
-
-def _gradient_background(width: int, height: int, top, bottom) -> Image.Image:
-    image = Image.new("RGBA", (width, height), top + (255,))
-    pixels = image.load()
-    denominator = max(1, height - 1)
-    for y in range(height):
-        ratio = y / denominator
-        color = tuple(
-            int(top[index] + (bottom[index] - top[index]) * ratio)
-            for index in range(3)
-        ) + (255,)
-        for x in range(width):
-            pixels[x, y] = color
-    return image
-
-
-def _rarity_color(rarity: Any):
-    try:
-        value = int(rarity)
-    except (TypeError, ValueError):
-        value = 1
-    return COLOR_RARITY_MAP.get(value, COLOR_GOLD if value > 10 else COLOR_CARD_BORDER)
-
-
 def _format_bonus(label: str, value: Any) -> Optional[str]:
     try:
         numeric = float(value)
@@ -237,7 +172,6 @@ def _attribute_lines(slot_item: Dict[str, Any]) -> List[str]:
 def draw_showcase_image(
     data: Dict[str, Any], avatar_img: Optional[Image.Image] = None
 ) -> Image.Image:
-    """渲染展示柜图片，布局固定、文字可控，适合聊天窗口查看。"""
     nickname = str(data.get("nickname") or "未知钓客")
     signature = str(data.get("signature") or "快来参观我的展示柜吧！")
     try:
@@ -247,228 +181,96 @@ def draw_showcase_image(
     slots = list(data.get("slots") or [])
     slot_themes = list(data.get("slot_themes") or [])
     count = sum(slot is not None for slot in slots[:capacity])
-    theme = get_showcase_theme(data.get("theme", "ocean"))
+    theme = get_showcase_theme(data.get("theme"))
     colors = theme["colors"]
 
-    outer = 30
-    gap = 16
-    header_height = 132
-    section_height = 42
-    card_height = 172
-    footer_height = 54
-    grid_cols = 2
-    grid_rows = (capacity + grid_cols - 1) // grid_cols
-    card_width = (IMG_WIDTH - outer * 2 - gap) // grid_cols
-    grid_height = grid_rows * card_height + max(0, grid_rows - 1) * gap
-    total_height = (
-        outer + header_height + 18 + section_height + 14 + grid_height + 20 + footer_height + outer
-    )
-
-    image = _gradient_background(
-        IMG_WIDTH, total_height, colors["bg_top"], colors["bg_bottom"]
-    )
+    signature_font = load_font(20)
+    signature_lines = _signature_layout(signature, signature_font, WIDTH - 2 * MARGIN - 32, 3)
+    signature_height = 27 * len(signature_lines)
+    header_bottom = MARGIN + 134 + signature_height
+    grid_y = header_bottom + 48
+    card_height = 174
+    card_width = (WIDTH - 2 * MARGIN - GAP) // 2
+    grid_rows = (capacity + 1) // 2
+    footer_y = grid_y + grid_rows * (card_height + GAP) + 8
+    image = Image.new("RGBA", (WIDTH, footer_y + 70), colors["bg_top"])
     draw = ImageDraw.Draw(image)
 
-    title_font = load_font(25)
-    name_font = load_font(17)
-    body_font = load_font(14)
-    small_font = load_font(12)
-    tiny_font = load_font(11)
-    stat_font = load_font(23)
+    primary = colors["text_primary"]
+    secondary = colors["text_secondary"]
+    draw.rounded_rectangle((MARGIN, MARGIN, WIDTH - MARGIN, header_bottom),
+                           radius=14, fill=colors["panel_fill"][:3])
+    draw.text((MARGIN + 16, MARGIN + 12), "展示柜", font=load_font(36), fill=primary)
 
-    text_primary = colors["text_primary"]
-    text_secondary = colors["text_secondary"]
-    text_muted = colors["text_muted"]
-    panel_fill = colors["panel_fill"]
+    avatar_size = 48
+    avatar_x, avatar_y = MARGIN + 16, MARGIN + 62
+    avatar = avatar_badge(nickname, avatar_img, size=avatar_size,
+                         background=colors["avatar_fill"], foreground=primary)
+    image.paste(avatar, (avatar_x, avatar_y), avatar)
 
-    # 用户头部
-    header = (outer, outer, IMG_WIDTH - outer, outer + header_height)
-    _draw_shadow_card(image, draw, header, 18, panel_fill, colors["panel_border"])
-    draw.rounded_rectangle((outer, outer, outer + 7, outer + header_height), radius=4, fill=colors["accent"])
+    stat_right = WIDTH - MARGIN - 16
+    draw.rounded_rectangle((stat_right - 126, MARGIN + 14, stat_right, MARGIN + 108),
+                           radius=12, fill=colors["stat_fill"][:3])
+    draw.text((stat_right - 63, MARGIN + 41), "展出数量", font=load_font(18), fill=secondary, anchor="mm")
+    draw.text((stat_right - 63, MARGIN + 76), f"{count} / {capacity}", font=load_font(28), fill=primary, anchor="mm")
+    name_x = avatar_x + avatar_size + 12
+    name_font = load_font(24)
+    name = "\n".join(_wrap_text(draw, nickname, name_font, stat_right - 136 - name_x, 2))
+    _, name_top, _, name_bottom = draw.multiline_textbbox((0, 0), name, font=name_font, spacing=4)
+    name_y = avatar_y + (avatar_size - name_top - name_bottom) // 2
+    draw.multiline_text((name_x, name_y), name, font=name_font, fill=primary, spacing=4)
 
-    avatar_size = 76
-    avatar_x = outer + 24
-    avatar_y = outer + (header_height - avatar_size) // 2
-    if avatar_img is not None:
-        try:
-            resampling = getattr(Image, "Resampling", Image)
-            avatar = avatar_img.convert("RGBA").resize(
-                (avatar_size, avatar_size), resampling.LANCZOS
-            )
-            mask = Image.new("L", (avatar_size, avatar_size), 0)
-            ImageDraw.Draw(mask).ellipse((0, 0, avatar_size, avatar_size), fill=255)
-            image.paste(avatar, (avatar_x, avatar_y), mask)
-        except Exception:
-            avatar_img = None
-    if avatar_img is None:
-        draw.ellipse(
-            (avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size),
-            fill=colors["avatar_fill"],
-            outline=colors["accent"],
-            width=2,
-        )
-        draw.text(
-            (avatar_x + avatar_size // 2, avatar_y + avatar_size // 2),
-            nickname[:1] or "钓",
-            font=title_font,
-            fill=text_primary,
-            anchor="mm",
-        )
-    draw.ellipse(
-        (avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size),
-        outline=colors["panel_border"],
-        width=2,
-    )
-
-    text_x = avatar_x + avatar_size + 20
-    draw.text((text_x, outer + 24), "典藏展示柜", font=title_font, fill=text_primary)
-    draw.text(
-        (text_x, outer + 61),
-        _fit_text(draw, nickname, name_font, 360),
-        font=name_font,
-        fill=text_secondary,
-    )
-    signature_lines = _signature_layout(signature, small_font)
-    for line_index, line in enumerate(signature_lines):
+    for index, line in enumerate(signature_lines):
         for offset, text, font in line:
+            x = round(MARGIN + 16 + offset)
+            y = MARGIN + 123 + index * 27
             if isinstance(font, Image.Image):
-                image.alpha_composite(
-                    font, (round(text_x + offset), outer + 93 + line_index * 20)
-                )
-                continue
-            draw.text(
-                (text_x + offset, outer + 91 + line_index * 20),
-                text,
-                font=font,
-                fill=text_muted,
-            )
+                image.alpha_composite(font, (x, y + 1))
+            else:
+                draw.text((x, y), text, font=font, fill=secondary)
 
-    stat_x1, stat_y1, stat_x2, stat_y2 = IMG_WIDTH - outer - 24 - 132, outer + 25, IMG_WIDTH - outer - 24, outer + 107
-    draw.rounded_rectangle(
-        (stat_x1, stat_y1, stat_x2, stat_y2),
-        radius=16,
-        fill=colors["stat_fill"],
-        outline=colors["stat_border"],
-        width=1,
-    )
-    draw.text(((stat_x1 + stat_x2) // 2, stat_y1 + 22), "展出数量", font=tiny_font, fill=text_secondary, anchor="mm")
-    draw.text(((stat_x1 + stat_x2) // 2, stat_y1 + 57), f"{count} / {capacity}", font=stat_font, fill=colors["accent"], anchor="mm")
-
-    # 区域标题
-    section_y = outer + header_height + 18
-    draw.text((outer, section_y + 6), "展示物件", font=name_font, fill=text_primary)
-    hint = "柜中装备可按编号取回背包"
-    hint_x = IMG_WIDTH - outer - _text_size(draw, hint, tiny_font)[0]
-    draw.text((hint_x, section_y + 10), hint, font=tiny_font, fill=text_muted)
-
-    # 槽位卡片
-    grid_y = section_y + section_height + 14
+    draw.text((MARGIN, header_bottom + 13), "展示位", font=load_font(25), fill=primary)
     for index in range(capacity):
-        row, col = divmod(index, grid_cols)
-        x1 = outer + col * (card_width + gap)
-        y1 = grid_y + row * (card_height + gap)
-        x2, y2 = x1 + card_width, y1 + card_height
-        slot_item = slots[index] if index < len(slots) else None
-        slot_theme = (
-            slot_item.get("theme")
-            if slot_item
-            else slot_themes[index] if index < len(slot_themes) else "ocean"
-        )
+        row, col = divmod(index, 2)
+        x = MARGIN + col * (card_width + GAP)
+        y = grid_y + row * (card_height + GAP)
+        item = slots[index] if index < len(slots) else None
+        slot_theme = item.get("theme") if item else slot_themes[index] if index < len(slot_themes) else None
         slot_colors = get_showcase_theme(slot_theme)["colors"]
+        _draw_slot(draw, x, y, card_width, card_height, index + 1, item, slot_colors)
 
-        if not slot_item:
-            _draw_shadow_card(
-                image,
-                draw,
-                (x1, y1, x2, y2),
-                16,
-                slot_colors["empty_fill"],
-                slot_colors["empty_border"],
-            )
-            center_x = (x1 + x2) // 2
-            draw.ellipse(
-                (center_x - 19, y1 + 42, center_x + 19, y1 + 80),
-                outline=slot_colors["empty_icon"],
-                width=2,
-            )
-            draw.line(
-                (center_x - 9, y1 + 61, center_x + 9, y1 + 61),
-                fill=slot_colors["empty_icon"],
-                width=2,
-            )
-            draw.line(
-                (center_x, y1 + 52, center_x, y1 + 70),
-                fill=slot_colors["empty_icon"],
-                width=2,
-            )
-            draw.text(
-                (center_x, y1 + 101),
-                f"位置 {index + 1} · 待展示",
-                font=body_font,
-                fill=slot_colors["text_secondary"],
-                anchor="mm",
-            )
-            draw.text(
-                (center_x, y1 + 128),
-                "/放入展示柜 编号",
-                font=tiny_font,
-                fill=slot_colors["text_muted"],
-                anchor="mm",
-            )
-            continue
+    draw.text((MARGIN, footer_y), "/放入展示柜 编号  ·  /取出展示柜 编号",
+              font=load_font(19), fill=primary)
+    draw.text((MARGIN, footer_y + 25), "/展示柜签名 文本", font=load_font(19), fill=secondary)
+    return image.convert("RGB")
 
-        slot_accent = slot_colors["accent"]
-        rarity_accent = _rarity_color(slot_item.get("rarity", 1))
-        slot_text_primary = slot_colors["text_primary"]
-        slot_text_muted = slot_colors["text_muted"]
-        _draw_shadow_card(
-            image,
-            draw,
-            (x1, y1, x2, y2),
-            16,
-            slot_colors["panel_fill"],
-            slot_accent,
-            2,
-        )
-        draw.rounded_rectangle((x1, y1, x2, y1 + 7), radius=4, fill=slot_accent)
 
-        code = _fit_text(draw, slot_item.get("display_code", "EQ"), small_font, 70)
-        item_type = "鱼竿" if slot_item.get("item_type") == "rod" else "饰品"
-        draw.text((x1 + 17, y1 + 18), code, font=small_font, fill=slot_accent)
-        slot_meta = f"位置 {index + 1} · {item_type}"
-        slot_meta = _fit_text(draw, slot_meta, tiny_font, 122)
-        type_width = _text_size(draw, slot_meta, tiny_font)[0]
-        draw.text((x2 - 17 - type_width, y1 + 20), slot_meta, font=tiny_font, fill=slot_text_muted)
+def _draw_slot(draw, x, y, width, height, position, item, colors):
+    right = x + width - 1
+    primary, secondary = colors["text_primary"], colors["text_secondary"]
+    fill = colors["panel_fill"] if item else colors["empty_fill"]
+    draw.rounded_rectangle((x, y, right, y + height - 1), radius=14, fill=fill[:3],
+                           outline=colors["accent"] if item else colors["empty_border"][:3])
+    left = x + 13
+    if not item:
+        draw.text((x + width // 2, y + 70), f"位置 {position}", font=load_font(22), fill=primary, anchor="mm")
+        draw.text((x + width // 2, y + 102), "空位", font=load_font(20), fill=secondary, anchor="mm")
+        return
 
-        refine_level = slot_item.get("refine_level", 1)
-        try:
-            refine_level = max(1, int(refine_level or 1))
-        except (TypeError, ValueError):
-            refine_level = 1
-        refine = slot_item.get("refine_display", f"精炼等级 {refine_level}")
-        refine_width = _text_size(draw, refine, tiny_font)[0] + 16
-        draw.rounded_rectangle((x2 - 17 - refine_width, y1 + 42, x2 - 17, y1 + 64), radius=11, fill=slot_colors["refine_fill"])
-        draw.text((x2 - 17 - refine_width // 2, y1 + 53), refine, font=tiny_font, fill=slot_colors["refine_text"], anchor="mm")
-
-        name_max_width = max(120, card_width - 34 - refine_width - 10)
-        draw.text((x1 + 17, y1 + 46), _fit_text(draw, slot_item.get("name", "未命名装备"), name_font, name_max_width), font=name_font, fill=slot_text_primary)
-        rarity = slot_item.get("rarity", 1)
-        rarity_label = f"{format_rarity_display(rarity)}  稀有度 {rarity} 星"
-        draw.text((x1 + 17, y1 + 76), rarity_label, font=tiny_font, fill=rarity_accent)
-
-        attributes = _attribute_lines(slot_item)
-        if attributes:
-            for line_index, line in enumerate(attributes):
-                draw.text((x1 + 17, y1 + 103 + line_index * 18), line, font=tiny_font, fill=slot_accent)
-        else:
-            draw.text((x1 + 17, y1 + 106), "暂无额外属性", font=tiny_font, fill=slot_text_muted)
-        draw.line((x1 + 17, y2 - 35, x2 - 17, y2 - 35), fill=slot_colors["divider"], width=1)
-        draw.text((x1 + 17, y2 - 24), "展示中，防止误售", font=tiny_font, fill=slot_colors["lock_text"])
-
-    footer_y = grid_y + grid_height + 20
-    footer = (outer, footer_y, IMG_WIDTH - outer, footer_y + footer_height)
-    draw.rounded_rectangle(footer, radius=14, fill=colors["footer_fill"], outline=colors["footer_border"], width=1)
-    footer_text = "取出装备：/取出展示柜 编号    |    修改宣言：/展示柜签名 文本"
-    draw.text(((footer[0] + footer[2]) // 2, footer[1] + footer_height // 2), footer_text, font=tiny_font, fill=text_secondary, anchor="mm")
-
-    return image
+    kind = "鱼竿" if item.get("item_type") == "rod" else "饰品"
+    code = item.get("display_code") or "EQ"
+    meta_font = load_font(18)
+    meta = _fit_text(draw, f"{position} · {kind} · {code}", meta_font, width - 26)
+    draw.text((left, y + 12), meta, font=meta_font, fill=secondary)
+    name_font = load_font(23)
+    name = item.get("name") or "未命名装备"
+    for index, line in enumerate(_wrap_text(draw, name, name_font, width - 26, 2)):
+        draw.text((left, y + 35 + 26 * index), line, font=name_font, fill=primary)
+    rarity = item.get("rarity", 1)
+    refine = item.get("refine_display") or f"精炼 {item.get('refine_level') or 1}"
+    detail = _fit_text(draw, f"{rarity} 星 · {refine}", meta_font, width - 26)
+    draw.text((left, y + 93), detail, font=meta_font, fill=primary)
+    attributes = " · ".join(_attribute_lines(item)) or "暂无额外属性"
+    draw.text((left, y + 116), _fit_text(draw, attributes, meta_font, width - 26),
+              font=meta_font, fill=secondary)
+    draw.text((left, y + 143), "展示中，防止误售", font=meta_font, fill=secondary)
