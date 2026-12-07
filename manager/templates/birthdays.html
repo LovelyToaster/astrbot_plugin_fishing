@@ -1,0 +1,183 @@
+{% extends "layout.html" %}
+{% macro csrf() -%}
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+{%- endmacro %}
+{% block content %}
+<h1 class="h3 mb-4">生日祝福</h1>
+{% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+
+<div class="row">
+    <section class="col-lg-9">
+        <div class="card card-body">
+            <h2 class="h5">{{ '编辑生日登记' if form.get('editing') else '登记生日' }}</h2>
+            <p class="text-body-secondary">选择玩家和生日月日。生日当天，玩家第一次在 QQ 群使用钓鱼游戏指令（如 /签到、/状态）时，机器人会在该群送上祝福。</p>
+            <form method="get" class="d-flex flex-wrap align-items-end gap-2 mb-3" action="{{ url_for('admin_bp.manage_birthdays') }}">
+                {% if form.get('editing') %}<input type="hidden" name="edit" value="{{ form.user_id }}">{% endif %}
+                <div>
+                    <label class="form-label" for="player-search">查找钓鱼玩家</label>
+                    <input class="form-control" name="q" id="player-search" value="{{ keyword }}" maxlength="128" placeholder="昵称或玩家 ID">
+                </div>
+                <button class="btn btn-outline-primary" type="submit">查找</button>
+                {% if keyword %}<span class="text-body-secondary align-self-center" role="status">{{ players|length }} 个匹配结果（最多显示 30 个）</span>{% endif %}
+            </form>
+            <form method="post" class="row g-3" action="{{ url_for('admin_bp.manage_birthdays', q=keyword) }}">
+                {{ csrf() }}
+                <input type="hidden" name="editing" value="{{ form.get('editing', '') }}">
+                <div class="col-sm-6">
+                    <label class="form-label" for="user-id">钓鱼玩家 ID</label>
+                    <input class="form-control" id="user-id" name="user_id" value="{{ form.get('user_id', '') }}" maxlength="128" list="birthday-players" {% if form.get('editing') %}readonly{% endif %} required>
+                    <datalist id="birthday-players">
+                        {% for player in players %}<option value="{{ player.user_id }}">{{ player.nickname or player.user_id }}</option>{% endfor %}
+                    </datalist>
+                    {% if keyword and players %}
+                    <ul class="small text-body-secondary mb-0 mt-1">
+                        {% for player in players %}<li>{{ player.nickname or '未设置昵称' }}（{{ player.user_id }}）</li>{% endfor %}
+                    </ul>
+                    {% endif %}
+                </div>
+                <div class="col-sm-6">
+                    <div id="birthday-date-fallback" class="row g-2">
+                        <div class="col-6">
+                            <label class="form-label" for="month">生日月</label>
+                            <select class="form-select" id="month" name="month" required>
+                                <option value="">选择月份</option>
+                                {% for month in range(1, 13) %}<option value="{{ month }}" {% if form.get('month', 0)|int == month %}selected{% endif %}>{{ month }} 月</option>{% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label" for="day">生日日</label>
+                            <select class="form-select" id="day" name="day" required>
+                                <option value="">选择日期</option>
+                                {% for day in range(1, 32) %}<option value="{{ day }}" {% if form.get('day', 0)|int == day %}selected{% endif %}>{{ day }} 日</option>{% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                    <div id="birthday-date-picker" hidden>
+                        <span id="birthday-date-label" class="form-label d-block">生日日期</span>
+                        <details class="position-relative">
+                            <summary class="form-control d-flex align-items-center justify-content-between gap-2"
+                                     aria-labelledby="birthday-date-label birthday-date-value"
+                                     aria-describedby="birthday-date-error">
+                                <span id="birthday-date-value">选择月日</span>
+                                <i class="far fa-calendar" aria-hidden="true"></i>
+                            </summary>
+                            <div class="position-absolute start-0 mt-2 z-3 w-100 rounded border bg-body p-2 shadow">
+                                <label class="visually-hidden" for="birthday-calendar-month">月份</label>
+                                <select class="form-select form-select-sm mb-2" id="birthday-calendar-month">
+                                    {% for month in range(1, 13) %}<option value="{{ month }}">{{ month }} 月</option>{% endfor %}
+                                </select>
+                                <div class="d-grid gap-1" id="birthday-calendar-days" role="group" aria-label="选择日期" style="grid-template-columns: repeat(7, minmax(0, 1fr))"></div>
+                            </div>
+                        </details>
+                        <p id="birthday-date-error" class="small text-danger mt-1 mb-0" role="alert" hidden>请选择生日日期。</p>
+                    </div>
+                </div>
+                <div class="col-12">
+                    <label class="form-label" for="greeting">自定义祝福语</label>
+                    <textarea class="form-control" id="greeting" name="greeting" rows="3" maxlength="500" placeholder="留空使用默认祝福">{{ form.get('greeting', '') }}</textarea>
+                </div>
+                <div class="col-12">
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="enabled" name="enabled" value="1" {% if not form or form.get('enabled') == '1' %}checked{% endif %}>
+                        <label class="form-check-label" for="enabled">启用年度祝福</label>
+                    </div>
+                </div>
+                <div class="col-12 d-flex flex-wrap gap-2">
+                    <button class="btn btn-primary" name="action" value="save">保存生日</button>
+                    <button class="btn btn-outline-secondary" name="action" value="preview">预览消息</button>
+                    {% if form.get('editing') %}<a class="btn btn-link" href="{{ url_for('admin_bp.manage_birthdays') }}">返回新增</a>{% endif %}
+                </div>
+            </form>
+            {% if preview %}
+            <div class="bg-light border rounded p-3 mt-3">
+                <h3 class="h6">消息预览</h3>
+                <div style="white-space: pre-wrap; overflow-wrap: anywhere">{{ preview }}</div>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+</div>
+
+<section class="mt-4">
+    <h2 class="h5">生日登记</h2>
+    <div class="table-responsive">
+        <table class="table align-middle">
+            <thead><tr><th scope="col">寿星</th><th scope="col">生日</th><th scope="col">下次生日</th><th scope="col">操作</th></tr></thead>
+            <tbody>
+                {% for row in profiles %}
+                <tr>
+                    <td>{{ row.nickname or row.user_id }}（{{ row.user_id }}）</td>
+                    <td>{{ row.month }} 月 {{ row.day }} 日</td>
+                    <td>{{ row.next_birthday or '已停用' }}</td>
+                    <td>
+                        <div class="d-flex gap-2">
+                            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin_bp.manage_birthdays', edit=row.user_id) }}">编辑</a>
+                            <form method="post" action="{{ url_for('admin_bp.manage_birthdays') }}">
+                                {{ csrf() }}
+                                <input type="hidden" name="user_id" value="{{ row.user_id }}">
+                                <input type="hidden" name="enabled" value="{{ '0' if row.enabled else '1' }}">
+                                <button class="btn btn-sm btn-outline-secondary" name="action" value="toggle">{{ '停用' if row.enabled else '启用' }}</button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {% else %}<tr><td colspan="4" class="text-body-secondary">还没有生日登记</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="mt-4">
+    <h2 class="h5">执行记录</h2>
+    <form method="get" action="{{ url_for('admin_bp.manage_birthdays') }}" class="d-flex align-items-center gap-2 mb-3">
+        <label class="form-label mb-0" for="history-year">年份</label>
+        <input class="form-control w-auto" type="number" id="history-year" name="year" min="1" max="9998" value="{{ year }}" required>
+        <button class="btn btn-outline-primary">查看</button>
+    </form>
+    {% set statuses = {'ready': '等待发送', 'sending': '发送中', 'unknown': '发送结果待核对', 'submitted': '已提交', 'confirmed': '已确认送达', 'failed': '发送终止', 'expired': '补发窗口已结束'} %}
+    {% set reward_statuses = {'pending': '待结算', 'failed': '发放失败', 'already_awarded': '本年已发放'} %}
+    <div class="table-responsive">
+        <table class="table align-middle">
+            <thead><tr><th scope="col">触发时间</th><th scope="col">目标</th><th scope="col">祝福语</th><th scope="col">奖励</th><th scope="col">群消息</th></tr></thead>
+            <tbody>
+                {% for row in history %}
+                <tr>
+                    <td>{{ row.scheduled_at|replace('T', ' ')|truncate(19, true, '') }}{% if not row.from_game_command %} <small class="text-body-secondary">旧定时</small>{% endif %}</td>
+                    <td>{{ row.origin.rsplit(':', 1)[-1].rsplit('_', 1)[-1] }} 群<br>QQ {{ row.qq_id }}{% if row.user_id != row.qq_id %}（{{ row.user_id }}）{% endif %}</td>
+                    <td style="overflow-wrap: anywhere">{{ row.greeting }}</td>
+                    <td>
+                        {% if row.reward_status == 'awarded' %}
+                        已入账 {{ '{:,}'.format(row.awarded_coins) }} 金币、{{ '{:,}'.format(row.awarded_premium) }} 高级货币
+                        {% else %}
+                        {{ reward_statuses[row.reward_status] }}
+                        {% if row.reward_error %}<small class="d-block text-body-secondary">{{ row.reward_error }}</small>{% endif %}
+                        {% endif %}
+                    </td>
+                    <td>
+                        {{ statuses[row.status] }}
+                        {% if row.error %}<small class="d-block text-body-secondary">{{ row.error }}</small>{% endif %}
+                        {% if row.status == 'unknown' and loop.changed(row.id) %}
+                        <form method="post" action="{{ url_for('admin_bp.manage_birthdays') }}" class="d-flex flex-wrap gap-2 mt-1">
+                            {{ csrf() }}
+                            <input type="hidden" name="action" value="resolve">
+                            <input type="hidden" name="batch_id" value="{{ row.id }}">
+                            <input type="hidden" name="attempt" value="{{ row.attempts }}">
+                            <button class="btn btn-sm btn-outline-primary" name="resolution" value="confirm">确认已送达</button>
+                            {% if row.within_window %}<button class="btn btn-sm btn-outline-secondary" name="resolution" value="retry">核对后重试</button>{% endif %}
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% else %}<tr><td colspan="5" class="text-body-secondary">本年暂无执行记录</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    <div class="d-flex gap-2">
+        {% if page > 1 %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('admin_bp.manage_birthdays', year=year, page=page-1) }}">上一页</a>{% endif %}
+        {% if history_more %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('admin_bp.manage_birthdays', year=year, page=page+1) }}">下一页</a>{% endif %}
+    </div>
+</section>
+{% endblock %}
+{% block extra_js %}
+<script src="{{ url_for('admin_bp.static', filename='js/birthday-date-picker.js') }}" defer></script>
+{% endblock %}

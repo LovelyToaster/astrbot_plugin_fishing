@@ -25,6 +25,8 @@ from .core.repositories.sqlite_market_repo import SqliteMarketRepository
 from .core.repositories.sqlite_shop_repo import SqliteShopRepository
 from .core.repositories.sqlite_log_repo import SqliteLogRepository
 from .core.repositories.sqlite_achievement_repo import SqliteAchievementRepository
+from .core.repositories.sqlite_birthday_repo import SqliteBirthdayRepository
+from .core.services.birthday_service import BirthdayService, blessing_text
 from .core.repositories.sqlite_user_buff_repo import SqliteUserBuffRepository
 from .core.repositories.sqlite_red_packet_repo import SqliteRedPacketRepository
 from .core.repositories.sqlite_loan_repo import SqliteLoanRepository
@@ -143,14 +145,16 @@ def _hextech_prompt_after_command(handler):
     async def wrapped(self, event, *args, **kwargs):
         sender_id = str(event.get_sender_id())
         is_hextech_reset = False
+        is_admin_command = handler.__name__ in _HEXTECH_ADMIN_COMMANDS
         if handler.__name__ == "hextech":
             command_parts = (getattr(event, "message_str", "") or "").strip().split()
             if command_parts:
                 first = command_parts[0].lstrip("/")
                 action = command_parts[1] if first == "海克斯" and len(command_parts) > 1 else first
                 is_hextech_reset = action in {"重置", "发放重置"}
+                is_admin_command = action == "发放重置"
 
-        if handler.__name__ in _HEXTECH_ADMIN_COMMANDS or is_hextech_reset:
+        if is_admin_command or is_hextech_reset:
             effective_user_id = sender_id
         else:
             effective_user_id = str(self._get_effective_user_id(event))
@@ -169,6 +173,12 @@ def _hextech_prompt_after_command(handler):
                 if admission.should_notify and admission.notice:
                     yield event.plain_result(admission.notice)
                 return
+
+        async def run_command():
+            if not is_admin_command:
+                await self._trigger_birthday_from_game_command(event)
+            async for result in handler(self, event, *args, **kwargs):
+                yield result
 
         async def hextech_followup():
             # /海克斯 is the explicit card UI and handles its own first-use behavior.
@@ -191,7 +201,7 @@ def _hextech_prompt_after_command(handler):
                 logger.error(f"触发每日海克斯候选失败: {exc}")
 
         if admission is None:
-            async for result in handler(self, event, *args, **kwargs):
+            async for result in run_command():
                 yield result
             async for result in hextech_followup():
                 yield result
@@ -200,7 +210,7 @@ def _hextech_prompt_after_command(handler):
             return
 
         try:
-            command_iterator = handler(self, event, *args, **kwargs)
+            command_iterator = run_command()
             limited_stream = limit_service.stream_reserved(
                 admission.lease,
                 command_iterator,
@@ -537,6 +547,10 @@ class FishingPlugin(Star):
         
         # 初始化骰宝服务
         self._scheduler = TaskScheduler()
+        self.birthday_service = BirthdayService(SqliteBirthdayRepository(db_path, self.user_repo))
+        self.birthday_service.configure_rewards(config)
+        self._birthday_pending_senders = set()
+        self._scheduler.register_interval("birthday_retry", 20, self._retry_birthday_wishes)
         self.game_mechanics_service.register_background_submitter(self._schedule_wipe_upload)
         self.sicbo_service = SicboService(
             self.user_repo, self.log_repo, self.game_config, timers=self._scheduler.timers,
@@ -1311,6 +1325,48 @@ class FishingPlugin(Star):
             self._scheduler.run_sync, self.achievement_service._process_user_achievements, str(user_id),
         )
 
+    async def _retry_birthday_wishes(self):
+        await self.birthday_service.retry_ready(
+            self._scheduler.run_sync, self._send_birthday_batch, lambda: self._terminating,
+        )
+
+    async def _trigger_birthday_from_game_command(self, event: AstrMessageEvent):
+        if (self._terminating or event.is_stopped() or not event.get_group_id()
+                or event.get_platform_name() != "aiocqhttp"):
+            return
+        sender_id = str(event.get_sender_id())
+        origin = str(event.unified_msg_origin)
+        if (not sender_id or sender_id == str(event.get_self_id())
+                or ":GroupMessage:" not in origin or sender_id in self._birthday_pending_senders):
+            return
+        self._birthday_pending_senders.add(sender_id)
+        try:
+            batch_id = await self.birthday_service.stage_game_command(
+                self._scheduler.run_sync, sender_id, origin,
+            )
+        except Exception:
+            logger.warning("钓鱼游戏指令触发生日祝福失败", exc_info=True)
+            return
+        finally:
+            self._birthday_pending_senders.discard(sender_id)
+        if batch_id is not None:
+            self._scheduler.submit_coalesced(
+                ("birthday_delivery", batch_id), self.birthday_service.deliver_batch,
+                self._scheduler.run_sync, self._send_birthday_batch, batch_id,
+            )
+
+    async def _send_birthday_batch(self, batch):
+        chain = MessageChain()
+        for index, recipient in enumerate(batch["recipients"]):
+            chain.chain.append(Comp.Plain("\n\n🎂 " if index else "🎂 "))
+            chain.chain.append(Comp.At(qq=recipient["qq_id"]))
+            awarded = recipient["reward_status"] == "awarded"
+            chain.chain.append(Comp.Plain(blessing_text(
+                recipient["greeting"], batch["coins"] if awarded else 0,
+                batch["premium"] if awarded else 0,
+            )))
+        return await self.context.send_message(batch["origin"], chain)
+
     async def _send_daily_activity_notices(self):
         service = self.daily_activity_service
         today = get_now().date()
@@ -1412,6 +1468,7 @@ class FishingPlugin(Star):
 
     @filter.command("更新日志")
     async def internal_update_log(self, event: AstrMessageEvent):
+        await self._trigger_birthday_from_game_command(event)
         service = self.update_notice_service
         if service is None:
             yield event.plain_result("更新日志暂时不可用。")
@@ -1443,6 +1500,7 @@ class FishingPlugin(Star):
     @filter.command("日常")
     async def daily_activity(self, event: AstrMessageEvent):
         """查看日常活跃度，或使用 /日常 领取 获取奖励。"""
+        await self._trigger_birthday_from_game_command(event)
         if not self.daily_activity_enabled:
             yield event.plain_result("日常活跃系统当前未开启。")
             return
@@ -2526,6 +2584,7 @@ class FishingPlugin(Star):
             except (StockError, ValueError) as exc:
                 yield event.plain_result(str(exc))
             return
+        await self._trigger_birthday_from_game_command(event)
         async for reply in self.stock_handlers.dispatch(event, args):
             yield reply
 

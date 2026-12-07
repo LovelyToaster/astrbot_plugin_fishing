@@ -1,5 +1,7 @@
 import functools
+import hmac
 import os
+import secrets
 import traceback
 from typing import Dict, Any
 from datetime import datetime, timedelta
@@ -8,8 +10,9 @@ import io
 
 from quart import (
     Quart, render_template, request, redirect, url_for, session, flash,
-    Blueprint, current_app, jsonify
+    Blueprint, current_app, jsonify, abort
 )
+from quart.utils import run_sync
 from astrbot.api import logger
 
 
@@ -117,6 +120,64 @@ async def logout():
 @login_required
 async def index():
     return await render_template("index.html")
+
+
+@admin_bp.route("/birthdays", methods=["GET", "POST"])
+@login_required
+@admin_required
+async def manage_birthdays():
+    service = current_app.config.get("BIRTHDAY_SERVICE")
+    if service is None:
+        abort(503)
+    token = session.get("birthday_csrf")
+    form = {}
+    preview = None
+    error = None
+    if request.method == "POST":
+        submitted = await request.form
+        supplied = submitted.get("csrf_token", "")
+        if not token or not hmac.compare_digest(token.encode(), supplied.encode()):
+            abort(403)
+        action = submitted.get("action")
+        actions = {
+            "save": (service.save_profile, "生日登记已保存"),
+            "toggle": (service.toggle, "生日登记状态已更新"),
+            "resolve": (service.resolve, "发送记录已更新"),
+        }
+        try:
+            if action == "preview":
+                form = submitted
+                preview = await run_sync(service.preview)(submitted)
+            elif action in actions:
+                if action == "save":
+                    form = submitted
+                handler, message = actions[action]
+                await run_sync(handler)(submitted)
+                await flash(message, "success")
+                return redirect(url_for("admin_bp.manage_birthdays"))
+            else:
+                abort(400)
+        except ValueError as exc:
+            error = str(exc)
+    if not token:
+        token = session["birthday_csrf"] = secrets.token_urlsafe(32)
+    keyword = request.args.get("q", "").strip()[:128]
+    current_year = service.clock().year
+    year = min(9998, max(1, request.args.get("year", current_year, type=int)))
+    page = min(10000, max(1, request.args.get("page", 1, type=int)))
+    dashboard = await run_sync(service.dashboard)(keyword, year, page)
+    if not form:
+        edit_id = request.args.get("edit")
+        if edit_id:
+            profile = next((row for row in dashboard["profiles"] if row["user_id"] == edit_id), None)
+            if profile is None:
+                abort(404)
+            form = {**profile, "editing": "1", "enabled": str(profile["enabled"])}
+    html = await render_template(
+        "birthdays.html", **dashboard, form=form, csrf_token=token, keyword=keyword,
+        preview=preview, error=error, year=year, page=page,
+    )
+    return html, 400 if error else 200
 
 # --- 物品模板管理 (鱼、鱼竿、鱼饵、饰品) ---
 # 使用 item_template_service 来处理所有模板相关的CRUD操作

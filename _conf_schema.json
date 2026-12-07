@@ -1,4 +1,28 @@
 {
+  "birthday_rewards": {
+    "description": "生日祝福奖励",
+    "type": "object",
+    "items": {
+      "coins": {
+        "description": "生日奖励金币",
+        "type": "int",
+        "hint": "范围 0 至 1,000,000,000。金额修改后影响下一次生日发放。",
+        "default": 50000
+      },
+      "premium": {
+        "description": "生日奖励高级货币",
+        "type": "int",
+        "hint": "范围 0 至 1,000,000。金币与高级货币至少一项大于零。",
+        "default": 30
+      },
+      "legacy_imported": {
+        "description": "旧版生日奖励已导入",
+        "type": "bool",
+        "default": false,
+        "invisible": true
+      }
+    }
+  },
   "daily_activity": {
     "description": "日常活跃度系统",
     "type": "object",
