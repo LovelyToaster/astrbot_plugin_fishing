@@ -5,10 +5,12 @@ from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 from core.database import migration
+from core.repositories.sqlite_birthday_repo import SqliteBirthdayRepository
 from core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
 from core.repositories.sqlite_statistics_repo import SqliteStatisticsRepository
 
@@ -60,12 +62,59 @@ class RefactorMigrationTests(unittest.TestCase):
             self.assertEqual(after[table], rows, table)
         self.assertEqual(after["scheduled_report_deliveries"], [])
         self.assertEqual(after["slot_game_state"], [])
+        self.assertEqual(after["birthday_schedules"], [])
+        self.assertEqual(after["birthday_profiles"], [])
+        self.assertEqual(after["birthday_reward_ledger"], [])
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 81)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 83)
+            self.assertEqual(conn.execute("SELECT coins, premium FROM birthday_rewards").fetchone(), (50000, 30))
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_birthday_command_migration_keeps_existing_ledger_and_archives_pending_sends(self):
+        self.prepare_old_save(82)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.executemany("""
+                INSERT INTO birthday_schedules VALUES (?, ?, '12345', 'u', 12, ?, '09:00', ?, ?, ?)
+            """, [
+                (1, "bot:GroupMessage:12345", 7, "保留的生日祝福", 1, "2026-10-01"),
+                (2, "bot:GroupMessage:23456", 8, "停用的安排", 0, "2026-11-01"),
+            ])
+            conn.executemany("""
+                INSERT INTO birthday_batches
+                    (id, origin, scheduled_at, expires_at, coins, premium, status, next_attempt)
+                VALUES (?, 'bot:GroupMessage:12345', ?, '2026-12-07T11:00:00', 50000, 30, ?, ?)
+            """, [
+                (1, "2026-12-07T09:00:00", "submitted", "2026-12-07T09:00:00"),
+                (2, "2026-12-07T09:30:00", "ready", "2026-12-07T09:30:00"),
+            ])
+            conn.execute("""
+                INSERT INTO birthday_occurrences
+                VALUES (1, 1, 1, 2026, '12345', 'u', '已发祝福', 'awarded', '')
+            """)
+            conn.execute("""
+                INSERT INTO birthday_reward_ledger VALUES ('u', 2026, 1, 50000, 30, '2026-12-07')
+            """)
+            conn.execute("UPDATE birthday_rewards SET coins = 60000")
+        self.upgrade()
+        repo = SqliteBirthdayRepository(self.path, None)
+        self.assertEqual(repo.list_profiles(), [
+            {"user_id": "u", "month": 12, "day": 7, "greeting": "保留的生日祝福",
+             "enabled": 1, "nickname": "旧档"},
+        ])
+        self.assertEqual(repo.get_settings(), {"coins": 60000, "premium": 30})
+        self.assertEqual(repo.ready_ids("2026-12-07T09:31:00"), [])
+        self.assertIsNone(repo.stage_game_command(
+            "u", "bot:GroupMessage:23456", datetime(2026, 12, 7, 10),
+        ))
+        history, _ = repo.history(2026, 1, 30)
+        self.assertEqual((history[0]["awarded_coins"], history[0]["awarded_premium"]), (50000, 30))
+        self.assertEqual(history[0]["status"], "submitted")
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(conn.execute("SELECT status FROM birthday_batches WHERE id = 2").fetchone(), ("expired",))
 
     def test_78_upgrade_and_sale_keep_snapshot_buckets_and_historical_peak(self):
         self.prepare_old_save(78)
