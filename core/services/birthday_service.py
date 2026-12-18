@@ -20,6 +20,32 @@ MAX_COINS = 1_000_000_000
 MAX_PREMIUM = 1_000_000
 SEND_TIMEOUT = 8
 SEND_LEASE = 30
+AT_ALL_PROBE_TIMEOUT = 2
+AT_ALL_UNVERIFIED = "权限或额度未确认"
+
+
+def birthday_group_route(origin):
+    platform, separator, session = origin.partition(":GroupMessage:")
+    group_id = session.rsplit("_", 1)[-1]
+    if separator and platform and re.fullmatch(r"[1-9][0-9]{0,18}", group_id):
+        return platform, group_id
+    return None
+
+
+def _explicit_at_all_rejection(result):
+    code = result.get("retcode")
+    if result.get("status") != "failed" or type(code) is not int or code == 0 or "data" not in result or result["data"] is not None:
+        return None
+    details = [result.get(key) for key in ("message", "wording")]
+    details = [re.sub(r"\s+", "", text).replace("＠", "@").casefold()
+               for text in details if isinstance(text, str)]
+    if any(re.search(r"超时|断开|timeout|timedout|disconnect", text) for text in details):
+        return None
+    if any(text in ("无权限@全体成员", "没有权限@全体成员") for text in details):
+        return "协议端拒绝整条消息，全体提及无权限"
+    if any(text in ("@全体成员剩余次数不足", "@全体成员次数已用完") for text in details):
+        return "协议端拒绝整条消息，全体提及额度不足"
+    return None
 
 
 def _integer(value, label, minimum, maximum):
@@ -44,9 +70,10 @@ def blessing_text(greeting, coins=0, premium=0):
 
 
 class BirthdayService:
-    def __init__(self, repository, clock=get_now):
+    def __init__(self, repository, clock=get_now, *, probe_at_all=None):
         self.repository = repository
         self.clock = clock
+        self.probe_at_all = probe_at_all
 
     def _now(self):
         return as_game_time(self.clock(), naive=True)
@@ -153,6 +180,8 @@ class BirthdayService:
             )
 
     async def stage_game_command(self, run_sync, sender_id, origin):
+        if birthday_group_route(origin) is None:
+            return None
         return await run_sync(self.repository.stage_game_command, sender_id, origin, self._now())
 
     async def deliver_batch(self, run_sync, send, batch_id):
@@ -168,10 +197,32 @@ class BirthdayService:
                 return
             await self.deliver_batch(run_sync, send, batch_id)
 
+    async def _prepare_mentions(self, run_sync, batch):
+        if not batch["at_all_requested"] or batch["at_all_used"] == 0:
+            return True
+        at_all, note = True, AT_ALL_UNVERIFIED
+        if self.probe_at_all is not None:
+            try:
+                at_all, note = await asyncio.wait_for(
+                    self.probe_at_all(batch["origin"]), AT_ALL_PROBE_TIMEOUT,
+                )
+            except Exception:
+                logger.debug("生日全体提及权限查询未确认", exc_info=True)
+        locked = await run_sync(
+            self.repository.set_send_mentions, batch["id"], batch["attempts"],
+            at_all, note, self._now().isoformat(),
+        )
+        if locked:
+            batch["at_all_used"] = at_all
+        return locked
+
     async def _send_batch(self, run_sync, send, batch):
         status = "unknown"
         error = ""
         retry_delay = 0
+        downgrade_reason = None
+        if self._now().isoformat() < batch["expires_at"] and not await self._prepare_mentions(run_sync, batch):
+            return
         try:
             if self._now().isoformat() >= batch["expires_at"]:
                 status = "expired"
@@ -189,13 +240,23 @@ class BirthdayService:
         except asyncio.TimeoutError:
             error = "发送等待超时，请核对群聊天记录"
         except OneBotActionFailed as exc:
-            status = "failed"
-            code = exc.result.get("retcode")
-            error = f"OneBot 群发被拒绝（返回码 {code}）" if isinstance(code, int) else "OneBot 群发被拒绝"
+            reply = exc.result
+            code = reply.get("retcode")
+            if batch["at_all_used"]:
+                downgrade_reason = _explicit_at_all_rejection(reply)
+            if downgrade_reason:
+                status = "ready"
+                error = "等待以单人提及重发"
+            elif batch["at_all_requested"]:
+                error = "OneBot 群发失败，未确认实际送达，请核对群聊天记录"
+            else:
+                status = "failed"
+                error = f"OneBot 群发被拒绝（返回码 {code}）" if isinstance(code, int) else "OneBot 群发被拒绝"
         except Exception as exc:
             error = f"消息适配器返回异常（{type(exc).__name__}），请核对群聊天记录"
             logger.warning(f"生日祝福发送异常，批次 {batch['id']}（{type(exc).__name__}）")
         next_attempt = (self._now() + timedelta(seconds=retry_delay)).isoformat()
         await run_sync(
             self.repository.finish_send, batch["id"], batch["attempts"], status, error, next_attempt,
+            downgrade_reason,
         )

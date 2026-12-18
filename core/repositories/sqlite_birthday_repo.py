@@ -122,8 +122,9 @@ class SqliteBirthdayRepository:
                 expires = min(now + timedelta(hours=2), midnight).isoformat()
                 batch = conn.execute("""
                     INSERT INTO birthday_batches
-                        (origin, scheduled_at, expires_at, coins, premium, next_attempt, from_game_command)
-                    SELECT ?, ?, ?, coins, premium, ?, 1 FROM birthday_rewards WHERE id = 1
+                        (origin, scheduled_at, expires_at, coins, premium, next_attempt,
+                         from_game_command, at_all_requested)
+                    SELECT ?, ?, ?, coins, premium, ?, 1, 1 FROM birthday_rewards WHERE id = 1
                 """, (origin, triggered, expires, triggered))
                 conn.execute("""
                     INSERT INTO birthday_occurrences
@@ -202,12 +203,21 @@ class SqliteBirthdayRepository:
             """, (sending_until, batch_id))
             return {**dict(batch), "attempts": batch["attempts"] + 1, "recipients": recipients}
 
-    def finish_send(self, batch_id, attempt, status, error, next_attempt):
+    def set_send_mentions(self, batch_id, attempt, at_all, note, now):
+        with self._connection() as conn, conn:
+            return conn.execute("""
+                UPDATE birthday_batches SET at_all_used = ?, at_all_note = ?
+                WHERE id = ? AND status = 'sending' AND attempts = ? AND sending_until > ?
+            """, (at_all, note, batch_id, attempt, now)).rowcount == 1
+
+    def finish_send(self, batch_id, attempt, status, error, next_attempt, downgrade_reason=None):
         with self._connection() as conn, conn:
             conn.execute("""
-                UPDATE birthday_batches SET status = ?, error = ?, next_attempt = ?, sending_until = NULL
+                UPDATE birthday_batches SET status = ?, error = ?, next_attempt = ?, sending_until = NULL,
+                    at_all_used = CASE WHEN ? IS NULL THEN at_all_used ELSE 0 END,
+                    at_all_note = COALESCE(?, at_all_note)
                 WHERE id = ? AND status = 'sending' AND attempts = ?
-            """, (status, error, next_attempt, batch_id, attempt))
+            """, (status, error, next_attempt, downgrade_reason, downgrade_reason, batch_id, attempt))
 
     def resolve_send(self, batch_id, attempt, retry, now):
         with self._connection() as conn, write_transaction(conn):

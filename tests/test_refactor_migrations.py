@@ -68,7 +68,7 @@ class RefactorMigrationTests(unittest.TestCase):
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 83)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 84)
             self.assertEqual(conn.execute("SELECT coins, premium FROM birthday_rewards").fetchone(), (50000, 30))
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -112,6 +112,8 @@ class RefactorMigrationTests(unittest.TestCase):
         history, _ = repo.history(2026, 1, 30)
         self.assertEqual((history[0]["awarded_coins"], history[0]["awarded_premium"]), (50000, 30))
         self.assertEqual(history[0]["status"], "submitted")
+        self.assertEqual((history[0]["at_all_requested"], history[0]["at_all_used"], history[0]["at_all_note"]),
+                         (0, None, ""))
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(conn.execute("SELECT status FROM birthday_batches WHERE id = 2").fetchone(), ("expired",))

@@ -26,7 +26,9 @@ from .core.repositories.sqlite_shop_repo import SqliteShopRepository
 from .core.repositories.sqlite_log_repo import SqliteLogRepository
 from .core.repositories.sqlite_achievement_repo import SqliteAchievementRepository
 from .core.repositories.sqlite_birthday_repo import SqliteBirthdayRepository
-from .core.services.birthday_service import BirthdayService, blessing_text
+from .core.services.birthday_service import (
+    AT_ALL_UNVERIFIED, BirthdayService, birthday_group_route, blessing_text,
+)
 from .core.repositories.sqlite_user_buff_repo import SqliteUserBuffRepository
 from .core.repositories.sqlite_red_packet_repo import SqliteRedPacketRepository
 from .core.repositories.sqlite_loan_repo import SqliteLoanRepository
@@ -547,7 +549,10 @@ class FishingPlugin(Star):
         
         # 初始化骰宝服务
         self._scheduler = TaskScheduler()
-        self.birthday_service = BirthdayService(SqliteBirthdayRepository(db_path, self.user_repo))
+        self.birthday_service = BirthdayService(
+            SqliteBirthdayRepository(db_path, self.user_repo),
+            probe_at_all=self._probe_birthday_at_all,
+        )
         self.birthday_service.configure_rewards(config)
         self._birthday_pending_senders = set()
         self._scheduler.register_interval("birthday_retry", 20, self._retry_birthday_wishes)
@@ -1355,8 +1360,32 @@ class FishingPlugin(Star):
                 self._scheduler.run_sync, self._send_birthday_batch, batch_id,
             )
 
+    async def _probe_birthday_at_all(self, origin):
+        route = birthday_group_route(origin)
+        platform = self.context.get_platform_inst(route[0]) if route else None
+        if platform is None or platform.meta().name != "aiocqhttp":
+            return True, AT_ALL_UNVERIFIED
+        result = await platform.bot.call_action("get_group_at_all_remain", group_id=int(route[1]))
+        if not isinstance(result, dict):
+            return True, AT_ALL_UNVERIFIED
+        if result.get("can_at_all") is False:
+            return False, "协议端报告全体提及不可用"
+        counts = [result.get(key) for key in (
+            "remain_at_all_count_for_group", "remain_at_all_count_for_uin",
+        )]
+        if result.get("can_at_all") is not True or any(type(count) is not int or count < 0 for count in counts):
+            return True, AT_ALL_UNVERIFIED
+        if 0 not in counts:
+            return True, ""
+        version = await platform.bot.call_action("get_version_info")
+        if isinstance(version, dict) and str(version.get("app_name", "")).lower() in ("go-cqhttp", "napcat.onebot"):
+            return False, "协议端报告全体提及额度已用完"
+        return True, AT_ALL_UNVERIFIED
+
     async def _send_birthday_batch(self, batch):
         chain = MessageChain()
+        if batch["at_all_used"]:
+            chain.chain.append(Comp.AtAll())
         for index, recipient in enumerate(batch["recipients"]):
             chain.chain.append(Comp.Plain("\n\n🎂 " if index else "🎂 "))
             chain.chain.append(Comp.At(qq=recipient["qq_id"]))

@@ -14,7 +14,7 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 if "astrbot.api" not in sys.modules:
     astrbot = sys.modules.setdefault("astrbot", ModuleType("astrbot"))
@@ -25,12 +25,15 @@ if "astrbot.api" not in sys.modules:
 from core.repositories.sqlite_birthday_repo import SqliteBirthdayRepository, birthday_date
 from core.repositories.sqlite_user_repo import SqliteUserRepository
 from core.scheduling import TaskScheduler
-from core.services.birthday_service import BirthdayService, blessing_text
+from core.services.birthday_service import (
+    AT_ALL_UNVERIFIED, BirthdayService, birthday_group_route, blessing_text,
+)
 from core.services.operation_limit_service import OperationLimitService
 from manager.server import create_app
 
 
 At = namedtuple("At", "qq")
+AtAll = namedtuple("AtAll", ())
 Plain = namedtuple("Plain", "text")
 
 
@@ -39,7 +42,8 @@ def plugin_senders():
     plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "FishingPlugin")
     methods = [node for node in plugin.body if isinstance(node, ast.AsyncFunctionDef)
                and node.name in ("_send_birthday_batch", "_retry_birthday_wishes",
-                                 "_trigger_birthday_from_game_command", "state", "sign_in")]
+                                 "_trigger_birthday_from_game_command", "_probe_birthday_at_all",
+                                 "state", "sign_in")]
     wrapper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                    and node.name == "_hextech_prompt_after_command")
     constants = [node for node in tree.body if isinstance(node, ast.Assign)
@@ -51,8 +55,10 @@ def plugin_senders():
                                  if isinstance(item, ast.Name) and item.id == wrapper.name]
     namespace = {
         "MessageChain": lambda: SimpleNamespace(chain=[]),
-        "Comp": SimpleNamespace(At=At, Plain=Plain),
+        "Comp": SimpleNamespace(At=At, AtAll=AtAll, Plain=Plain),
         "blessing_text": blessing_text,
+        "birthday_group_route": birthday_group_route,
+        "AT_ALL_UNVERIFIED": AT_ALL_UNVERIFIED,
         "wraps": wraps,
         "AstrMessageEvent": object,
     }
@@ -78,6 +84,7 @@ class BirthdayTests(unittest.IsolatedAsyncioTestCase):
             importlib.import_module(
                 "core.database.migrations.083_trigger_birthdays_from_game_commands"
             ).up(conn.cursor())
+            importlib.import_module("core.database.migrations.084_add_birthday_at_all_delivery").up(conn.cursor())
         self.repository = SqliteBirthdayRepository(self.path, SqliteUserRepository(self.path))
         self.now = datetime(2026, 12, 7, 8, 59)
         self.service = BirthdayService(self.repository, lambda: self.now)
@@ -199,11 +206,13 @@ class BirthdayTests(unittest.IsolatedAsyncioTestCase):
         origin, chain = messages[0]
         self.assertEqual(origin, "bot-qq:GroupMessage:u1_12345")
         self.assertEqual([segment.qq for segment in chain.chain if isinstance(segment, At)], ["u1"])
+        self.assertIsInstance(chain.chain[0], AtAll)
+        text = "".join(part.text for part in chain.chain if isinstance(part, Plain))
         self.assertIn(
             "🎁 为你送上生日礼物：50,000 金币和 30 高级货币，已自动发放到你的钓鱼账号。",
-            chain.chain[2].text,
+            text,
         )
-        self.assertIn("愿你新的一岁好运连连，开心常在，每次抛竿都有惊喜！", chain.chain[2].text)
+        self.assertIn("愿你新的一岁好运连连，开心常在，每次抛竿都有惊喜！", text)
         self.assertEqual(self.balance(), (50100, 37, 50100))
         self.assertEqual(self.balance("u2"), (200, 8, 100000))
         html = await self.body(await client.get("/admin/birthdays"))
@@ -367,8 +376,8 @@ class BirthdayTests(unittest.IsolatedAsyncioTestCase):
             self.now = self.now.replace(minute=10)
             await self.deliver()
         self.assertEqual(self.sender.await_count, 1)
-        self.assertEqual(self.history()[0]["status"], "failed")
-        self.assertIn("1200", self.history()[0]["error"])
+        self.assertEqual(self.history()[0]["status"], "unknown")
+        self.assertIn("未确认实际送达", self.history()[0]["error"])
 
     async def test_overdue_and_cross_midnight_do_not_send(self):
         self.service.save_profile(self.form)
@@ -397,3 +406,120 @@ class BirthdayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.balance(), (50100, 37, 50100))
         self.assertEqual(self.balance("u2"), (200, 8, 100000))
         self.assertEqual(len(self.history()), 1)
+
+    async def test_at_all_uses_origin_instance_and_sends_both_mentions_once(self):
+        methods = plugin_senders()
+        calls = AsyncMock(return_value={
+            "can_at_all": True, "remain_at_all_count_for_uin": 1, "remain_at_all_count_for_group": 2,
+        })
+        platform = SimpleNamespace(meta=lambda: SimpleNamespace(name="aiocqhttp"),
+                                   bot=SimpleNamespace(call_action=calls))
+        selected = []
+
+        def lookup(platform_id):
+            selected.append(platform_id)
+            return platform
+
+        sent = AsyncMock(return_value=True)
+        owner = SimpleNamespace(context=SimpleNamespace(get_platform_inst=lookup, send_message=sent))
+        service = BirthdayService(
+            self.repository, lambda: self.now,
+            probe_at_all=lambda origin: methods["_probe_birthday_at_all"](owner, origin),
+        )
+        self.service.save_profile(self.form)
+        self.service.save_profile({**self.form, "user_id": "u2"})
+        origin = "second-bot:GroupMessage:u1_12345"
+        self.assertIsNone(await self.stage(origin="second-bot:FriendMessage:12345", service=service))
+        await self.stage(origin=origin, service=service)
+        await self.stage("u2", origin="other-bot:GroupMessage:99999", service=service)
+        await self.deliver(sender=lambda batch: methods["_send_birthday_batch"](owner, batch), service=service)
+        self.assertEqual(selected, ["second-bot", "other-bot"])
+        self.assertEqual(calls.await_args_list, [
+            call("get_group_at_all_remain", group_id=12345),
+            call("get_group_at_all_remain", group_id=99999),
+        ])
+        self.assertEqual(sent.await_count, 2)
+        actual = {item.args[0]: item.args[1].chain for item in sent.await_args_list}
+        self.assertEqual([part for part in actual[origin] if isinstance(part, (At, AtAll))], [AtAll(), At("u1")])
+        self.assertEqual([part for part in actual["other-bot:GroupMessage:99999"]
+                          if isinstance(part, (At, AtAll))], [AtAll(), At("u2")])
+        client, _ = await self.admin_client()
+        self.assertIn("发送方案包含 @全体成员", await self.body(await client.get("/admin/birthdays")))
+
+    async def test_at_all_quota_probe_applies_only_known_zero_and_explicit_denial(self):
+        methods = plugin_senders()
+        reply = AsyncMock()
+        platform = SimpleNamespace(meta=lambda: SimpleNamespace(name="aiocqhttp"),
+                                   bot=SimpleNamespace(call_action=reply))
+        owner = SimpleNamespace(context=SimpleNamespace(get_platform_inst=lambda platform_id: platform))
+        probe = methods["_probe_birthday_at_all"]
+        reply.return_value = {"can_at_all": False}
+        self.assertEqual((await probe(owner, self.origin))[0], False)
+        reply.return_value = {"can_at_all": True}
+        self.assertEqual(await probe(owner, self.origin), (True, AT_ALL_UNVERIFIED))
+        zero = {"can_at_all": True, "remain_at_all_count_for_uin": 0, "remain_at_all_count_for_group": 2}
+        for backend, expected in [("NapCat.Onebot", False), ("go-cqhttp", False), ("other", True)]:
+            with self.subTest(backend=backend):
+                reply.reset_mock()
+                reply.side_effect = [zero, {"app_name": backend}]
+                self.assertEqual((await probe(owner, self.origin))[0], expected)
+                self.assertEqual(reply.await_args_list, [
+                    call("get_group_at_all_remain", group_id=12345), call("get_version_info"),
+                ])
+
+    async def test_at_all_rejection_persists_downgrade_across_restart(self):
+        class Rejected(Exception):
+            result = {"status": "failed", "retcode": 1200, "data": None, "message": "@全体成员剩余次数不足"}
+
+        probe = AsyncMock(return_value=(True, ""))
+        service = BirthdayService(self.repository, lambda: self.now, probe_at_all=probe)
+        self.service.save_profile(self.form)
+        await self.stage(service=service)
+        with patch("core.services.birthday_service.OneBotActionFailed", Rejected):
+            self.sender.side_effect = Rejected
+            await self.deliver(service=service)
+        history = self.history()[0]
+        self.assertEqual((history["status"], history["at_all_requested"], history["at_all_used"]), ("ready", 1, 0))
+        probe.assert_awaited_once()
+        self.assertTrue(self.sender.await_args.args[0]["at_all_used"])
+        restarted = BirthdayService(self.repository, lambda: self.now, probe_at_all=probe)
+        self.sender.side_effect = None
+        await self.deliver(service=restarted)
+        self.assertEqual(self.sender.await_count, 2)
+        self.assertFalse(self.sender.await_args.args[0]["at_all_used"])
+        self.assertEqual(self.history()[0]["status"], "submitted")
+        probe.assert_awaited_once()
+        self.assertEqual(self.balance(), (50100, 37, 50100))
+        self.assertIsNone(await self.stage(origin="other:GroupMessage:12345", service=restarted))
+
+    async def test_at_all_denied_before_send_only_submits_the_birthday_mention(self):
+        probe = AsyncMock(return_value=(False, "协议端报告全体提及不可用"))
+        self.service.probe_at_all = probe
+        self.service.save_profile(self.form)
+        await self.stage()
+        await self.deliver()
+        self.sender.assert_awaited_once()
+        self.assertFalse(self.sender.await_args.args[0]["at_all_used"])
+        self.assertEqual(self.history()[0]["status"], "submitted")
+        client, _ = await self.admin_client()
+        self.assertIn("已降级为仅 @寿星", await self.body(await client.get("/admin/birthdays")))
+
+    async def test_at_all_probe_timeout_and_ambiguous_send_never_resend(self):
+        class TimedOut(Exception):
+            result = {
+                "status": "failed", "retcode": 1200, "data": None,
+                "message": "发送超时", "wording": "@全体成员剩余次数不足",
+            }
+
+        probe = AsyncMock(side_effect=asyncio.TimeoutError)
+        service = BirthdayService(self.repository, lambda: self.now, probe_at_all=probe)
+        self.service.save_profile(self.form)
+        await self.stage(service=service)
+        with patch("core.services.birthday_service.OneBotActionFailed", TimedOut):
+            self.sender.side_effect = TimedOut
+            await self.deliver(service=service)
+            await self.deliver(service=service)
+        self.sender.assert_awaited_once()
+        row = self.history()[0]
+        self.assertEqual((row["status"], row["at_all_used"], row["at_all_note"]), ("unknown", 1, AT_ALL_UNVERIFIED))
+        self.assertEqual(self.balance(), (50100, 37, 50100))
