@@ -467,6 +467,10 @@ class DeepSeaService:
                 if self.hextech_service is not None:
                     card = self.hextech_service.get_selected_card_in_transaction(user_id, tx.conn)
                     state["hextech_snapshot"] = build_deep_sea_snapshot(card)
+                    if card and getattr(self.hextech_service, "stats_enabled", False) is True:
+                        state["hextech_snapshot"]["stats_card"] = {
+                            k: card[k] for k in ("tier", "balance_version", "gift_ids", "segment") if k in card
+                        }
                     state["hextech_runtime"] = {"oxygen_used": False, "premium_granted": 0}
                     state["oxygen"] = state["hextech_snapshot"]["oxygen_max"]
                 started = tx.start(state, zone_config["fee"], get_today().isoformat(), limit)
@@ -519,6 +523,18 @@ class DeepSeaService:
                 int(loss.get("coins", 0)), int(loss.get("fish", 0)))
         return text
 
+    def _record_hextech(self, tx, state, settlement):
+        snapshot = state.get("hextech_snapshot", {})
+        if not snapshot.get("sources") or getattr(self.hextech_service, "stats_enabled", False) is not True:
+            return
+        from .hextech_stats_service import record
+        from .deep_sea_map import abyss_bonus
+        record(self, tx.conn, state["user_id"], "深海", {
+            "eligible": 1, "bonus": abyss_bonus(state, settlement.get("rescued")),
+            "premium": state.get("hextech_runtime", {}).get("premium_granted", 0),
+        }, zone=state["zone"], event=state["session_id"], source="玩法", effect="深海",
+           card=snapshot.get("stats_card"))
+
     def _settle(self, tx: Any, state: Dict[str, Any], kind: str) -> Dict[str, Any]:
         state["status"] = kind
         state["entry_fee_refund"] = (
@@ -528,6 +544,7 @@ class DeepSeaService:
         self._validate_rewards(state, catalogs)
         try:
             settlement = tx.settle(state, rescued=kind == "rescued")
+            self._record_hextech(tx, state, settlement)
         except DeepSeaInventoryCapacityError as exc:
             frozen = tx.save_pending_settlement(state, kind)
             fish = exc.resources.get("fish", {})
@@ -553,6 +570,7 @@ class DeepSeaService:
             raise ValueError("invalid_pending_settlement")
         try:
             settlement = tx.settle(terminal_state, rescued=bool(pending.get("rescued")))
+            self._record_hextech(tx, terminal_state, settlement)
         except DeepSeaInventoryCapacityError as exc:
             fish = exc.resources.get("fish", {})
             return {

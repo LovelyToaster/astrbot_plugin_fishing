@@ -122,6 +122,28 @@ async def index():
     return await render_template("index.html")
 
 
+@admin_bp.route("/hextech-stats")
+@login_required
+@admin_required
+async def hextech_stats():
+    service = current_app.config.get("HEXTECH_SERVICE")
+    if not service or not service.stats_enabled:
+        abort(404)
+    filters = request.args.to_dict()
+    columns, rows = await run_sync(service.admin_stats)(filters)
+    if filters.get("download") == "csv":
+        data = io.StringIO()
+        writer = csv.writer(data)
+        writer.writerow(columns)
+        writer.writerows(rows)
+        return "\ufeff" + data.getvalue(), 200, {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": "attachment; filename=hextech.csv",
+            "Cache-Control": "no-store",
+        }
+    return await render_template("hextech_stats.html", columns=columns, rows=rows)
+
+
 @admin_bp.route("/birthdays", methods=["GET", "POST"])
 @login_required
 @admin_required

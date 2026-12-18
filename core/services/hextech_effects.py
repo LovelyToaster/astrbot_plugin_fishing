@@ -611,23 +611,27 @@ def _roll_card_once(
         balance_version=balance_version,
     )
     if any(effect["id"] == "C33" for effect in card["effects"]):
-        selected = [effect["id"] for effect in card["effects"]]
-        gifts = []
-        for _ in range(GIFT_SLOT_COUNTS[tier]):
-            value = rng.random()
-            gift_tier = "silver" if value < 0.50 else "gold" if value < 0.85 else "prismatic"
-            child = _roll_single(
-                gift_tier,
-                rng,
-                selected,
-                False,
-                False,
-                gift=True,
-                effect_count=GIFT_SLOT_COUNTS[gift_tier],
-                balance_version=4,
-            )
-            gifts.append(child)
-            selected.extend(effect["id"] for effect in child["effects"])
+        # 保留抽出的品质，若后续赠卡耗尽互斥组，只重排尚未展示的赠卡。
+        gift_tiers = []
+        for attempt in range(16):
+            selected = [effect["id"] for effect in card["effects"]]
+            gifts = []
+            try:
+                for index in range(GIFT_SLOT_COUNTS[tier]):
+                    if index == len(gift_tiers):
+                        value = rng.random()
+                        gift_tiers.append("silver" if value < .50 else "gold" if value < .85 else "prismatic")
+                    gift_tier = gift_tiers[index]
+                    child = _roll_single(
+                        gift_tier, rng, selected, False, False, gift=True,
+                        effect_count=GIFT_SLOT_COUNTS[gift_tier], balance_version=4,
+                    )
+                    gifts.append(child)
+                    selected.extend(effect["id"] for effect in child["effects"])
+                break
+            except ValueError as exc:
+                if attempt == 15 or str(exc) != "no compatible Hextech effects remain":
+                    raise
         card["gifts"] = gifts
     return card
 
@@ -794,6 +798,17 @@ def _expansion_description(effect: Dict[str, Any]) -> str:
             for k, default in (("3", .1), ("6", .2), ("10", .3))) + "，只领取最高一档",
     }
     text = descriptions[effect_id]
+    if params.get("first_rate"):
+        text += "，每日首次成功另奖鱼值{}，上限{}金币".format(
+            pct("first_rate"), params["first_cap"])
+    if params.get("min_level"):
+        text += "，至少完成2层"
+    if params.get("protect_free_value"):
+        text += "，无个人UP的签到池保护已知参考价值"
+    if effect_id == "S13":
+        text += "，免费抽取不生效"
+    if effect_id == "S14":
+        text += "，无金币奖励池不生效"
     operation = EFFECTS[effect_id]["operation"]
     if operation in ("steal", "electric", "gacha"):
         text += "；实际触发概率或加成按当前玩法的收益上限调整"
@@ -817,6 +832,12 @@ def _effect_description_body(effect: Dict[str, Any], tier: str, eligible: Sequen
         name = EFFECTS.get(effect_id, {}).get("name", effect_id or "未知效果")
         params = effect.get("params") or {}
         chance = float(params.get("premium_chance", PREMIUM_BASE_CHANCES[effect_id]))
+        if "premium_base" in params:
+            base = params["premium_base"] * 100
+            condition = {"C34": "四星及以上", "S17": "最终空竿",
+                         "G17": "高品质四星及以上", "P17": "最高星且至少四星"}[effect_id]
+            return (f"{name}：付费竿有 {base:g}% 概率获得1点高级货币，"
+                    f"{condition}时为 {base + chance * 100:g}%（120秒基准，随冷却缩放）")
         chance_val = round(chance * 100, 3)
         if abs(chance_val - round(chance_val, 1)) < 1e-6:
             chance_pct = "{:.1f}%".format(chance_val)

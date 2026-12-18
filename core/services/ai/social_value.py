@@ -46,7 +46,14 @@ def preview(context, target_id, operation, card, proposed_boost=None):
             indexes = [i for i, rarity in enumerate(rarities) if rarity == max(rarities)]
             gain = max(0, sum(values[i] for i in indexes) / len(indexes) - base)
         proc = budgeted_chance(base, gain, ev_budget(card, params), params.get("chance", 0))
-        return {"value": base + proc * gain, "probability": 1.0, "penalty": 0.0,
+        first = 0
+        if params.get("first_rate"):
+            previous = getattr(context.ai_user, "last_steal_time", None)
+            day = mechanics.hextech_service.get_game_day
+            if not previous or day(previous) < day():
+                first = sum(min(int(v * params["first_rate"]), params["first_cap"])
+                            for v in values) / len(values)
+        return {"value": base + proc * gain + first, "probability": 1.0, "penalty": 0.0,
                 "fish_count": sum(x[0] for x in population)}
 
     probability, max_rate = electric_fish_parameters(context.global_config)
@@ -81,7 +88,14 @@ def preview(context, target_id, operation, card, proposed_boost=None):
             gain += .4 * max(0, bands["great"] - bands["normal"])
         proc = budgeted_chance(flow, probability * gain, budget, params.get("chance", 0))
         value += proc * gain
-    # G12/C26 remain conservative lower bounds until their capped bonus
+    elif effect_id == "C26" and all(k in params for k in ("fraction", "chance", "bonus_cap")):
+        # 按三档成功均值估计封顶后的系统赏金。
+        fraction = min(params["fraction"], budget * flow / (probability * value)
+                       if probability * value else 0)
+        value += params["chance"] * sum(
+            w * min(int(bands[grade] * fraction), params["bonus_cap"])
+            for grade, w in (("small", .3), ("normal", .4), ("great", .3)))
+    # G12 remains a conservative lower bound until its capped bonus
     # distributions can be priced exactly; never promise their full EV budget.
     return {"value": value, "probability": probability,
             "penalty": (1 - probability) * conditional_penalty,

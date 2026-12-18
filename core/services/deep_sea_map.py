@@ -579,11 +579,25 @@ def rescue(state: Mapping[str, Any]) -> Dict[str, Any]:
             "premium": int(new_state.get("cargo", {}).get("premium", 0))}
 
 
+def abyss_bonus(state, rescued):
+    if state.get("zone") != "深渊区":
+        return 0
+    amounts = state.get("hextech_snapshot", {}).get("abyss_rewards", {})
+    sites = len(set(state.get("visited", [])) - {_key(*START)})
+    bonus = min(10, max(0, sites - 3)) * amounts.get("DS04", 0)
+    if sites >= 6:
+        bonus += amounts.get("DS02", 0)
+        if not rescued:
+            bonus += amounts.get("DS03", 0)
+    return bonus
+
+
 def settlement(state: Mapping[str, Any]) -> Dict[str, Any]:
     """Return separately-accounted protected and extra rewards."""
     fee = int(state.get("config", {}).get("entry_fee", ZONE_FEE[state["zone"]]))
     base = int(state.get("base_coins", 0))
     extra = int(state.get("cargo", {}).get("coins", 0))
+    extra += abyss_bonus(state, state.get("status") == "rescued")
     return {"base_coins": base, "cargo": copy.deepcopy(state.get("cargo", {})),
             "entry_fee": fee, "net_coins": base + extra - fee,
             "new_sites": max(0, len(set(state.get("visited", [])) - {_key(*START)}))}

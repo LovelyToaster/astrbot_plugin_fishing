@@ -226,6 +226,9 @@ class GachaService:
                         ev_budget,
                         up_item,
                     )
+                    chance, weight_multiplier, protected = self._protect_free_draw(
+                        current_hextech_effect_id, effect_params, int(pool_id) in daily_free_pool_ids,
+                        pool, template_cache, value_of, ev_budget, up_item, chance, weight_multiplier)
                     current_hextech_probability_by_identity = draw_probabilities(
                         pool.items,
                         lambda item: self._get_item_rarity(item, template_cache),
@@ -234,7 +237,7 @@ class GachaService:
                         state=0,
                         pity_threshold=self.pity_threshold if use_pity else 0,
                         weight_multiplier=weight_multiplier,
-                        up_item=up_item,
+                        up_item=up_item, value_floor=value_of if protected else None,
                     )
                 else:
                     # C28/S13/S14 alter quantity or currency settlement, not
@@ -604,6 +607,9 @@ class GachaService:
             effect_id, effect_params, pool, template_cache, use_pity,
             reference_value, ev_budget, up_item,
         )
+        hextech_chance, hextech_weight_multiplier, protect_value = self._protect_free_draw(
+            effect_id, effect_params, is_daily_free_draw, pool, template_cache,
+            reference_value, ev_budget, up_item, hextech_chance, hextech_weight_multiplier)
         hextech_quantity_fraction = self._bounded_float(
             effect_params.get("fraction", 0.0), 0.0, 1.0
         )
@@ -630,6 +636,7 @@ class GachaService:
         hextech_s14_bonus_coins = 0
         hextech_s14_bonus_coins_total = 0
         hextech_triggered_count = 0
+        extra_quantity = 0
         if effect_id == "S14" and not (
             is_data_free_pool or is_daily_free_draw or use_premium_currency
         ):
@@ -675,7 +682,9 @@ class GachaService:
                 and random.random() < hextech_chance
             ):
                 second = _perform_single_weighted_draw(pool)
-                if second and self._get_item_rarity(second, template_cache) > self._get_item_rarity(drawn_item, template_cache):
+                if (second and self._get_item_rarity(second, template_cache)
+                        > self._get_item_rarity(drawn_item, template_cache)
+                        and (not protect_value or reference_value(second) >= reference_value(drawn_item))):
                     drawn_item = second
                     hextech_triggered_count += 1
             elif (
@@ -683,7 +692,9 @@ class GachaService:
                 and hextech_chance > 0 and random.random() < hextech_chance
             ):
                 second = _perform_single_weighted_draw(pool)
-                if second and self._get_item_rarity(second, template_cache) > self._get_item_rarity(drawn_item, template_cache):
+                if (second and self._get_item_rarity(second, template_cache)
+                        > self._get_item_rarity(drawn_item, template_cache)
+                        and (not protect_value or reference_value(second) >= reference_value(drawn_item))):
                     drawn_item = second
                     hextech_triggered_count += 1
 
@@ -703,7 +714,9 @@ class GachaService:
                 effect_id == "C28" and drawn_item.item_type in ("bait", "item")
                 and hextech_chance > 0 and random.random() < hextech_chance
             ):
-                reward_quantity += quantity_bonus(reward_quantity, hextech_quantity_fraction)
+                increment = quantity_bonus(reward_quantity, hextech_quantity_fraction)
+                reward_quantity += increment
+                extra_quantity += increment
                 hextech_triggered_count += 1
             extra_coin_reward = 0
             if (
@@ -823,6 +836,14 @@ class GachaService:
                         self.achievement_repo.grant_title_to_user(user_id, item_id, conn=conn)
 
                 self.log_repo.add_gacha_records_batch(log_records, conn=conn)
+                if effect_id:
+                    from .hextech_stats_service import record
+                    record(self, conn, user_id, "抽卡", {
+                        "eligible": num_draws, "trigger": hextech_triggered_count,
+                        "refund": hextech_refund_coins, "quantity": extra_quantity,
+                        "bonus": hextech_s14_bonus_coins_total,
+                    }, card=hextech_effect, source="玩法", effect=effect_id,
+                       event=f"{pool_id}:{log_records[0].timestamp.isoformat()}")
                 if use_pity:
                     self.gacha_repo.set_user_pity(user_id, pool_id, current_pity, conn=conn)
         except sqlite3.Error as exc:
@@ -860,7 +881,7 @@ class GachaService:
             return low
         return min(high, max(low, number))
 
-    def preview_ai_draw(self, actor_id, pool, use_pity, card=None):
+    def preview_ai_draw(self, actor_id, pool, use_pity, card=None, *, preview=None):
         """Read-only guarded parameters; does not consume UP invalidations or RNG."""
         cache = {}
         choice_getter = getattr(self.gacha_repo, "get_user_up", None)
@@ -884,6 +905,12 @@ class GachaService:
             self._get_pool_max_rarity(pool, cache), reference, budget, up_item)
         multiplier = self._hextech_gacha_weight_multiplier(
             effect_id, params, pool, cache, use_pity, reference, budget, up_item)
+        if preview is not None and params.get("protect_free_value"):
+            daily = any(x.gacha_pool_id == pool.gacha_pool_id for x in self.get_daily_free_pools())
+            chance, multiplier, protected = self._protect_free_draw(
+                effect_id, params, daily, pool, cache, reference, budget, up_item, chance, multiplier)
+            if protected:
+                preview["value_floor"] = reference
         refund = 0
         if effect_id == "S13" and pool.cost_coins > 0 and not pool.cost_premium_currency:
             baseline = expected_cycle_value(
@@ -927,6 +954,7 @@ class GachaService:
             return {
                 "id": effect["id"],
                 "params": effect.get("params", {}),
+                "segment": card.get("segment", ""), "gift_ids": card.get("gift_ids", []),
                 "tier": str(card.get("tier", "prismatic")).lower(),
                 "balance_version": card.get("balance_version", 3),
             }
@@ -949,6 +977,30 @@ class GachaService:
             lambda item_type, item_id: self._get_template(item_type, item_id, cache),
             getattr(self, "game_config", {}),
         )
+
+    def _protect_free_draw(self, effect_id, effect_params, daily, pool, template_cache,
+                           reference_value, ev_budget, up_item, hextech_chance,
+                           hextech_weight_multiplier):
+        protect_value = (effect_params.get("protect_free_value") and daily
+                         and not up_item and all(reference_value(x) is not None for x in pool.items))
+        if protect_value:
+            rarity = lambda item: self._get_item_rarity(item, template_cache)
+            baseline = expected_cycle_value(pool.items, rarity, reference_value, 0)
+            if effect_id == "G13":
+                adjusted = expected_cycle_value(pool.items, rarity, reference_value, 0,
+                                                effect_id, 0, hextech_weight_multiplier)
+                if adjusted is None or baseline is None or adjusted < baseline:
+                    hextech_weight_multiplier = 1.0
+            elif effect_id in ("C27", "P13"):
+                active = [x for x in pool.items if float(x.weight) > 0]
+                total = sum(float(x.weight) for x in active)
+                lowest = min((rarity(x) for x in active), default=0)
+                gain = sum(float(x.weight) * float(y.weight) * max(0, reference_value(y) - reference_value(x))
+                           for x in active if effect_id == "P13" or rarity(x) == lowest
+                           for y in active if rarity(y) > rarity(x)) / (total ** 2 or 1)
+                if gain > 0:
+                    hextech_chance = min(hextech_chance, ev_budget * (baseline or 0) / gain)
+        return hextech_chance, hextech_weight_multiplier, bool(protect_value)
 
     def _hextech_gacha_chance(
         self, effect_id: Optional[str], params: Dict[str, Any], pool: GachaPool,

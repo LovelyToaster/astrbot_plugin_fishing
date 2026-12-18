@@ -829,6 +829,11 @@
     "description": "海克斯候选生成与效果数量",
     "type": "object",
     "items": {
+      "stats_enabled": {"description": "记录海克斯收益与候选统计", "type": "bool", "default": true},
+      "direction_experiment": {"description": "候选实验：避免重复功能并增加玩法覆盖", "type": "bool", "default": false},
+      "side_v6": {"description": "新发牌启用副玩法调整", "type": "bool", "default": true},
+      "balance_v6": {"description": "新发牌启用新版钓鱼与高级货币规则", "type": "bool", "default": true},
+      "keep_enabled": {"description": "允许刷新时保留一张候选", "type": "bool", "default": true},
       "enabled": {
         "description": "启用近期展示历史降权",
         "type": "bool",

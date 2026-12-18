@@ -146,6 +146,27 @@ class SqliteHextechRepository:
             (str(actor_id), cutoff),
         )
 
+    def _period(self, conn, actor, timestamp, card=None):
+        if not getattr(self, "stats_enabled", False):
+            return
+        conn.execute("UPDATE hextech_active_periods SET ended=? WHERE actor=? AND ended IS NULL",
+                     (timestamp, str(actor)))
+        if card:
+            conn.execute("INSERT INTO hextech_active_periods VALUES(?,?,NULL,?,?)",
+                         (str(actor), timestamp, card["tier"], card.get("balance_version", 1)))
+        else:
+            conn.execute("DELETE FROM hextech_stats_keys WHERE day < date(?, '-35 days')",
+                         (timestamp[:10],))
+
+    def _observe(self, conn, actor, day, cards, metric, keep=None):
+        if not getattr(self, "stats_enabled", False):
+            return
+        from ..services.hextech_stats_service import write
+        for index, card in enumerate(cards, 1):
+            if index != keep:
+                for effect in card["effects"]:
+                    write(conn, actor, day, card, "offers", {metric: 1}, effect=effect["id"])
+
     def create_daily_state(
         self,
         actor_id: str,
@@ -175,6 +196,8 @@ class SqliteHextechRepository:
             )
             created = cursor.rowcount == 1
             if created:
+                self._period(conn, actor_id, created_at)
+                self._observe(conn, actor_id, game_day, offers, "shown")
                 self._record_offer_history(
                     conn, actor_id, game_day, shown_effect_counts, created_at
                 )
@@ -196,6 +219,7 @@ class SqliteHextechRepository:
         shown_effect_counts: Optional[Dict[str, int]] = None,
         shown_at: Optional[str] = None,
         history_window_days: int = 7,
+        expected_state=None, keep=None,
     ) -> Tuple[Optional[Dict[str, Any]], str]:
         """Atomically replace all offers, enforcing the daily limit and selection lock."""
         conn = self._get_connection()
@@ -211,6 +235,9 @@ class SqliteHextechRepository:
             if row["selected_index"] is not None:
                 conn.rollback()
                 return self._row_to_state(row), "selected"
+            if expected_state is not None and self._row_to_state(row) != expected_state:
+                conn.rollback()
+                return self._row_to_state(row), "conflict"
             if row["reroll_count"] >= 2:
                 conn.rollback()
                 return self._row_to_state(row), "limit_reached"
@@ -228,6 +255,10 @@ class SqliteHextechRepository:
                     game_day,
                 ),
             )
+            self._observe(conn, actor_id, game_day, offers, "shown", keep)
+            if getattr(self, "stats_enabled", False):
+                from ..services.hextech_stats_service import write
+                write(conn, actor_id, game_day, {}, "offers", {"keep" if keep else "refresh": 1})
             self._record_offer_history(
                 conn,
                 actor_id,
@@ -283,6 +314,9 @@ class SqliteHextechRepository:
                 "SELECT * FROM hextech_daily_choices WHERE actor_id = ? AND game_day = ?",
                 (str(actor_id), game_day),
             ).fetchone()
+            chosen = json.loads(row["offers_json"])[selected_index]
+            self._period(conn, actor_id, selected_at, chosen)
+            self._observe(conn, actor_id, game_day, [chosen], "chosen")
             conn.commit()
             return self._row_to_state(updated), "selected"
         except Exception:
@@ -373,6 +407,8 @@ class SqliteHextechRepository:
                 selected_index=NULL, selected_at=NULL""",
                          (str(actor_id), game_day, offers[0]["tier"],
                           json.dumps(offers, ensure_ascii=False), timestamp))
+            self._period(conn, actor_id, timestamp)
+            self._observe(conn, actor_id, game_day, offers, "shown")
             self._record_offer_history(conn, actor_id, game_day, history_counts, timestamp)
             self._prune_offer_history(conn, actor_id, game_day, history_window_days)
             conn.execute("""INSERT INTO hextech_reset_ledger

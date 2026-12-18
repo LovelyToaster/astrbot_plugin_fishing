@@ -153,7 +153,7 @@ def _hextech_prompt_after_command(handler):
             if command_parts:
                 first = command_parts[0].lstrip("/")
                 action = command_parts[1] if first == "海克斯" and len(command_parts) > 1 else first
-                is_hextech_reset = action in {"重置", "发放重置"}
+                is_hextech_reset = action in {"重置", "发放重置", "统计"}
                 is_admin_command = action == "发放重置"
 
         if is_admin_command or is_hextech_reset:
@@ -509,13 +509,14 @@ class FishingPlugin(Star):
             item_template_repo=self.item_template_repo,
             fishing_zone_service=self.fishing_zone_service,
             daily_reset_hour=self.game_config.get("daily_reset_hour", 0),
-            config=config.get("hextech", {}),
+            config={"stats_enabled": True, "side_v6": True, "balance_v6": True, "keep_enabled": True, **(config.get("hextech") or {})},
             ai_actor_id=(self.game_config.get("ai_player", {}).get("user_id", "AI_FISHER_001")
                          if self.game_config.get("ai_player", {}).get("enabled", False)
                          and self.game_config.get("ai_player", {}).get("hextech_enabled", True)
                          else None),
         )
         self.fishing_service.hextech_service = self.hextech_service
+        self.hextech_service.cooldown = self.fishing_service._get_effective_fishing_cooldown
         self.game_mechanics_service.hextech_service = self.hextech_service
         self.gacha_service.hextech_service = self.hextech_service
         self.gacha_service.game_config = self.game_config
@@ -1196,8 +1197,13 @@ class FishingPlugin(Star):
             first = parts[0].lstrip("/")
             if first == "海克斯":
                 action = parts[1] if len(parts) > 1 else ""
-            elif first in {"刷新", "重抽", "1", "2", "3", "重置", "发放重置", "查看"}:
+            elif first in {"统计", "刷新", "重抽", "1", "2", "3", "重置", "发放重置", "查看"}:
                 action = first
+
+        if action == "统计":
+            args = parts[2:] if first == "海克斯" else parts[1:]
+            yield event.plain_result(self.hextech_service.personal_stats(event.get_sender_id(), " ".join(args)))
+            return
 
         if action == "发放重置":
             if not event.is_admin():
@@ -1275,13 +1281,23 @@ class FishingPlugin(Star):
             return
 
         if action in {"刷新", "重抽"}:
-            state, status = self.hextech_service.reroll(actor_id)
+            args = parts[2:] if parts[0].lstrip("/") == "海克斯" else parts[1:]
+            keep = None
+            if args:
+                if len(args) != 2 or args[0] != "保留" or args[1] not in ("1", "2", "3"):
+                    yield event.plain_result("用法：/海克斯 刷新 保留 1/2/3")
+                    return
+                keep = int(args[1])
+            state, status = self.hextech_service.reroll(actor_id, keep=keep)
             if status == "created" and state is not None:
                 message = "今天的海克斯已备好，首次查看不消耗刷新次数。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))
             elif status == "rerolled" and state is not None:
-                message = "✅ 三张海克斯已全部换新。\n\n"
+                message = (f"已保留第{keep}张，其余两张已换新。\n\n" if keep
+                           else "✅ 三张海克斯已全部换新。\n\n")
                 message += self.hextech_service.render_offers(state, str(actor_id))
+            elif status in ("invalid_keep", "conflict"):
+                message = "保留刷新未开启或候选已变化，未扣次数，请重新查看。"
             elif status == "limit_reached" and state is not None:
                 message = "今日两次刷新机会已用完。\n\n"
                 message += self.hextech_service.render_offers(state, str(actor_id))

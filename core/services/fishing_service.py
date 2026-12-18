@@ -344,7 +344,7 @@ class FishingService:
                              fish_template, rare_rarities, high_rarities,
                              top_rarity, was_upgraded, quota_breakthrough,
                              lucky_triggered_ids, fate_choice, tier="silver",
-                             balance_version=1):
+                             balance_version=1, contributions=None):
         """Sum card price bonuses before the per-star safety cap is applied."""
         general = {"C05", "C17", "C19", "C20", "S06", "S08", "S09", "S10", "G07", "G09", "P01"}
         rare = {"C06", "S03", "G02", "G08", "P05", "P08"}
@@ -384,6 +384,8 @@ class FishingService:
             value = params.get("{}_{}".format(key, suffix))
             if isinstance(value, (int, float)):
                 bonuses.append(max(0.0, float(value)))
+                if contributions is not None and value > 0:
+                    contributions[effect_id] = float(value)
         if balance_version >= 2:
             cap = ({"silver": 0.40, "gold": 0.70, "prismatic": 1.00}.get(tier, 0.40)
                    if rarity <= 5 else
@@ -392,7 +394,11 @@ class FishingService:
             cap = 2.0 if rarity <= 5 else 0.40
         if balance_version >= 4:
             cap *= 0.9
-        return min(cap, sum(bonuses))
+        total = min(cap, sum(bonuses))
+        if balance_version >= 6:
+            from .hextech_v6 import price_after_cap
+            return price_after_cap(total, tier, rarity)
+        return total
 
     def _get_effective_fishing_cooldown(self, user_id: str, *, conn=None) -> float:
         """获取用户当前实际钓鱼冷却时间（秒），用于海克斯概率缩放。"""
@@ -481,11 +487,16 @@ class FishingService:
                 # P17: 最终鱼星级等于当前鱼区最高可抽星级且最高>=4
                 is_satisfied = (top_rarity >= 4 and rarity == top_rarity)
 
-        if not is_satisfied:
+        if "premium_base" in params:
+            if context.get("paid", 0) <= 0:
+                return None
+            stored_chance = params["premium_base"] + (stored_chance if is_satisfied else 0)
+        elif not is_satisfied:
             return None
 
         cooldown_seconds = self._get_effective_fishing_cooldown(user.user_id, conn=conn)
         effective_chance = self._calculate_effective_premium_chance(stored_chance, cooldown_seconds)
+        context.update(expected=effective_chance, condition=int(is_satisfied))
         if effective_chance <= 0.0:
             return None
 
@@ -500,20 +511,21 @@ class FishingService:
         return None
 
     @account_action
-    def go_fish(self, user_id: str, *, conn=None, postcommit_actions=None) -> Dict[str, Any]:
+    def go_fish(self, user_id: str, *, conn=None, postcommit_actions=None, automatic=False) -> Dict[str, Any]:
         """整次钓鱼可独立结算，也可加入道具使用事务。"""
         owns_transaction = conn is None
         if owns_transaction:
             self.prepare_fishing_period()
         elif postcommit_actions is None:
             raise ValueError("外部钓鱼事务必须登记提交后动作")
-        reports = {}
+        reports = {"_automatic": automatic}
         with (self.user_repo.write_transaction() if owns_transaction else nullcontext(conn)) as active:
             user = self.user_repo.get_by_id(user_id, conn=active)
             if not user:
                 return {"success": False, "message": "找不到玩家资料，请确认已注册，无法钓鱼。"}
             before = copy(user)
             result = self._go_fish_in_transaction(user, active, reports)
+            reports.pop("_automatic", None)
             self.user_repo.settle_fishing(active, before, user, caught=bool(result.get("success")))
         if owns_transaction:
             self.user_repo.record_balance_statistics(user_id, user.coins - before.coins, source="fishing")
@@ -566,6 +578,25 @@ class FishingService:
 
         # 海克斯费用减免在扣款前生效；所有返还仍受实付金额限制。
         user.coins -= fishing_cost_paid
+        metrics = {"casts": 1, "discount": fishing_cost - fishing_cost_paid}
+        contributions = {}
+        premium_context = {"paid": fishing_cost_paid, "cost": fishing_cost}
+
+        def record_cast(caught, refund, premium):
+            if not hextech_card or getattr(getattr(self, "hextech_service", None),
+                                           "stats_enabled", False) is not True:
+                return
+            from .hextech_stats_service import record, fishing_parts
+            metrics.update(low=int(caught and fish_template.rarity <= 3),
+                           fate=int(fate_choice == "refund"), caught=int(caught), empty=int(not caught), refund=refund,
+                           expected=premium_context.get("expected", 0),
+                           condition=premium_context.get("condition", 0),
+                           premium=int(bool(premium)), retry_hit=int(caught and "retry" in metrics))
+            record(self, conn, user.user_id, "fishing", metrics, card=hextech_card,
+                   event=user.last_fishing_time.isoformat(timespec="microseconds"),
+                   zone=zone.id, mode="自动" if reports.get("_automatic") else "手动",
+                   parts=fishing_parts(hextech_card, metrics, contributions))
+
         bait_preserve_chance = self._hextech_independent_chance(hextech_effects, "bait_preserve_chance")
 
         # 2. 计算各种加成和修正值
@@ -660,6 +691,8 @@ class FishingService:
                     if user_bait_inventory is not None and user_bait_inventory.get(user.current_bait_id, 0) > 0:
                         if bait_preserve_chance <= 0 or random.random() >= bait_preserve_chance:
                             self.inventory_repo.update_bait_quantity(user_id, user.current_bait_id, -1, conn=conn)
+                        else:
+                            metrics["bait"] = 1
                     else:
                         # 如果用户没有库存鱼饵，清除当前鱼饵
                         user.current_bait_id = None
@@ -728,6 +761,7 @@ class FishingService:
         if not did_catch:
             retry_chance = self._hextech_independent_chance(hextech_effects, "empty_retry_chance")
             if retry_chance > 0 and random.random() < retry_chance:
+                metrics["retry"] = 1
                 did_catch = random.random() < base_success_rate
 
         if not did_catch:
@@ -744,8 +778,9 @@ class FishingService:
             user.last_fishing_time = get_now()
             premium_reward = self._evaluate_hextech_premium(
                 user, hextech_effects, condition_type="empty",
-                context={"paid": fishing_cost_paid, "cost": fishing_cost}, conn=conn,
+                context=premium_context, conn=conn,
             )
+            record_cast(False, refund, premium_reward)
             result = {"success": False, "message": "💨 什么都没钓到..."}
             if refund:
                 result["refund"] = refund
@@ -954,7 +989,11 @@ class FishingService:
             low_value_candidate = fish_template.base_value <= lower_quartile
             reroll_chance = max(low_reroll if low_value_candidate else 0.0, preferred_reroll)
             reroll_chance = 1.0 - (1.0 - reroll_chance) * (1.0 - equipment_reroll_chance)
-            if reroll_chance > 0 and random.random() < reroll_chance:
+            reroll_roll = random.random() if reroll_chance > 0 else 1.0
+            if reroll_roll < reroll_chance:
+                if reroll_roll >= equipment_reroll_chance:
+                    metrics["reroll"] = 1
+                    metrics["low_reroll"] = int(low_value_candidate and low_reroll > preferred_reroll)
                 alternatives = [fish for fish in fish_candidates if fish.fish_id != fish_template.fish_id]
                 alternate = self.fish_weight_service.choose_fish(
                     alternatives, coins_chance, weight_multipliers=fest_weight_multipliers
@@ -987,7 +1026,12 @@ class FishingService:
             final_quality_chance = self._hextech_combined_quality_chance(
                 quality_base_chance, extra_quality_chance, hextech_balance_version
             )
-            quality_bonus = random.random() <= final_quality_chance
+            quality_roll = random.random()
+            quality_bonus = quality_roll <= final_quality_chance
+            if quality_bonus and quality_roll > quality_base_chance:
+                metrics["quality"] = 1
+                metrics["quality_fate"] = int(fate_choice == "quality")
+                metrics["quality_rare"] = int(fish_template.rarity in rare_rarities)
         elif quality_modifier > 1.0:
             quality_bonus = random.random() <= quality_base_chance
         quality_level = 0  # 默认普通品质
@@ -1036,7 +1080,7 @@ class FishingService:
                 hextech_breakthrough,
                 lucky_triggered_ids,
                 fate_choice,
-                tier=hextech_tier,
+                tier=hextech_tier, contributions=contributions,
                 balance_version=hextech_balance_version,
             )
             final_unit_value = int(math.ceil(base_unit_value * (1.0 + hextech_price_bonus)))
@@ -1045,12 +1089,20 @@ class FishingService:
 
             # 数量加成结算后计算本竿总价值保底
             final_total_value = final_unit_value * total_catches
+            baseline = base_unit_value
+            if festival_coins_multiplier > 0 and abs(festival_coins_multiplier - 1.0) > 1e-6:
+                baseline = math.ceil(baseline * festival_coins_multiplier)
+            metrics.update(price=final_total_value - baseline * total_catches,
+                           cap=int(sum(contributions.values()) > hextech_price_bonus + 1e-10))
+            before_floor = final_total_value
             floor_multiple = max(self._hextech_values(hextech_effects, "value_floor_multiple") or [0.0])
             if fish_template.rarity <= 3 and floor_multiple > 0:
                 minimum_total = int(math.ceil(fishing_cost * floor_multiple))
                 if final_total_value < minimum_total:
                     final_unit_value = int(math.ceil(minimum_total / total_catches))
                     final_total_value = final_unit_value * total_catches
+
+            metrics["floor"] = final_total_value - before_floor
 
         refund_fraction = 0.0
         if fish_template.rarity <= 3:
@@ -1136,6 +1188,8 @@ class FishingService:
                     if rod_preserve_chance <= 0 or random.random() >= rod_preserve_chance:
                         rod_instance.current_durability -= 1
                         self.inventory_repo.update_rod_instance(rod_instance, conn=conn)
+                    else:
+                        metrics["rod"] = 1
 
                 # 无论是刚减为0，还是之前就是0，都进行一次破损检查与卸下，保证一致性
                 if rod_instance.current_durability is not None and rod_instance.current_durability <= 0:
@@ -1158,14 +1212,12 @@ class FishingService:
             if not accessory_instance:
                 user.equipped_accessory_instance_id = None
 
+        premium_context.update(rarity=fish_template.rarity, quality_level=quality_level,
+                               top_rarity=top_rarity)
         premium_reward = self._evaluate_hextech_premium(
-            user, hextech_effects, condition_type="caught",
-            context={
-                "rarity": fish_template.rarity,
-                "quality_level": quality_level,
-                "top_rarity": top_rarity,
-            }, conn=conn,
-        )
+            user, hextech_effects, condition_type="caught", context=premium_context, conn=conn)
+        metrics.update(upgrade=int(was_upgraded), breakthrough=int(hextech_breakthrough))
+        record_cast(True, refund, premium_reward)
 
         # 记录日志
         record = FishingRecord(
@@ -1760,7 +1812,10 @@ class FishingService:
             logger.warning(f"用户 {user_id} 金币不足（需要 {actual_cost} 金币），已关闭自动钓鱼")
             return
 
-        result = self.go_fish(user_id)
+        if getattr(getattr(self, "hextech_service", None), "stats_enabled", False) is True:
+            result = self.go_fish(user_id, automatic=True)
+        else:
+            result = self.go_fish(user_id)
 
         if result and not result.get("success") and "已自动传送回" in result.get("message", ""):
             try:

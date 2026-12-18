@@ -1,0 +1,22 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1 class="h3">海克斯统计</h1>
+<p>按游戏日汇总，含尚未结束的今日。整卡与词条明细不可相加，入塘估值不代表金币到账。生效行按持有区间计算。零收益指本行无可直接计量的收益，概率变化不折现。</p>
+<form class="row g-2 mb-3" method="get">
+{% for key,label,options in [('days','范围',['7','1','30']),('actor','账号',['真人','AI']),('tier','品质',['','白银','黄金','棱彩']),('source','来源',['','主卡','赠卡','玩法','玩法赠卡','整卡'])] %}
+<label class="col-auto">{{ label }}<select class="form-select" name="{{ key }}">
+{% for value in options %}<option value="{{ value }}" {% if request.args.get(key)==value %}selected{% endif %}>{{ value or '全部' }}{% if key=='days' %} 天{% endif %}</option>{% endfor %}
+</select></label>
+{% endfor %}
+{% for key,label in [('version','版本'),('zone','鱼区'),('effect','词条编号'),('mode','模式或玩法')] %}
+<label class="col-auto">{{ label }}<input class="form-control" name="{{ key }}" value="{{ request.args.get(key,'') }}"></label>
+{% endfor %}
+<div class="col-auto align-self-end"><button class="btn btn-primary">查询</button>
+<button class="btn btn-outline-secondary" name="download" value="csv">导出 CSV</button></div>
+</form>
+<div class="table-responsive"><table class="table table-sm table-striped text-nowrap">
+<thead><tr>{% for col in columns %}<th>{{ col }}</th>{% endfor %}</tr></thead>
+<tbody>{% for row in rows %}<tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>
+{% else %}<tr><td colspan="{{ columns|length }}">暂无符合条件的记录</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endblock %}

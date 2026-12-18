@@ -403,6 +403,12 @@ class _DeepSeaTransaction:
             self._grant_stacks("user_bait_inventory", "bait_id", baits)
             self._grant_stacks("user_items", "item_id", items)
 
+            from ..services.deep_sea_map import abyss_bonus
+            bonus = abyss_bonus({**new_state, "zone": stored_state.get("zone"),
+                                 "hextech_snapshot": stored_state.get("hextech_snapshot", {})},
+                                rescued)
+            if not entry_fee_refund:
+                coins += bonus
             self._grant_wallet(coins + base_coins, premium)
             if entry_fee_refund:
                 self.cursor.execute(

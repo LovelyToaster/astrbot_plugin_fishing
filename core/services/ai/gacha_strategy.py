@@ -279,11 +279,13 @@ class GachaStrategy:
         effect_id, chance, multiplier, refund = None, 0.0, 1.0, 0.0
         extras, coin_bonus = {}, 0.0
         up_item = None
+        preview = {}
+        options = {"preview": preview} if hasattr(service, "_protect_free_draw") else {}
         if hasattr(service, "preview_ai_draw"):
             effect_id, chance, multiplier, refund, up_item, extras, coin_bonus = service.preview_ai_draw(
-                self.ctx.ai_user_id, pool, threshold > 0, card=card)
+                self.ctx.ai_user_id, pool, threshold > 0, card=card, **options)
         distribution = draw_probabilities(items, rarity_of, effect_id, chance,
-                                         pity, threshold, multiplier, up_item)
+                                         pity, threshold, multiplier, up_item, **preview)
         expected = refund
         for item in items:
             value = self.item_value(item)

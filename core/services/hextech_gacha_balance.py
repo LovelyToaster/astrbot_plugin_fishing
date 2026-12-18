@@ -102,6 +102,7 @@ def _draw_distribution(
     max_rarity: int,
     weight_multiplier: float = 1.0,
     up_item: Optional[Any] = None,
+    value_floor=None,
 ) -> List[Tuple[Any, float]]:
     hard_pity = pity_threshold > 0 and state >= pity_threshold - 1
     if hard_pity:
@@ -137,13 +138,15 @@ def _draw_distribution(
                 continue
             add(first, first_p * (1.0 - chance))
             for second, second_p in full:
-                chosen = _higher_rarity(first, second, rarity_of)
+                chosen = (first if value_floor and value_floor(second) < value_floor(first)
+                          else _higher_rarity(first, second, rarity_of))
                 add(chosen, first_p * chance * second_p)
     else:  # P13: one optional second candidate for every non-pity draw.
         for first, first_p in base:
             add(first, first_p * (1.0 - chance))
             for second, second_p in full:
-                chosen = _higher_rarity(first, second, rarity_of)
+                chosen = (first if value_floor and value_floor(second) < value_floor(first)
+                          else _higher_rarity(first, second, rarity_of))
                 add(chosen, first_p * chance * second_p)
 
     total = sum(float(row[1]) for row in result.values())
@@ -163,6 +166,7 @@ def draw_probabilities(
     pity_threshold: int = 0,
     weight_multiplier: float = 1.0,
     up_item: Optional[Any] = None,
+    value_floor=None,
 ) -> Dict[int, float]:
     """Return one draw's exact outcomes, optionally conditioned on hard pity."""
     base = _weighted_probabilities(items, rarity_of)
@@ -182,7 +186,7 @@ def draw_probabilities(
         pity_threshold,
         max_rarity,
         weight_multiplier,
-        up_item,
+        up_item, value_floor,
     )
     return {id(item): probability for item, probability in distribution}
 

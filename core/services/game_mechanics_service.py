@@ -566,7 +566,7 @@ class GameMechanicsService:
                     nominal_cap = min(
                         contribution_amount * clamp_hextech_value(params.get("fraction", 0.20), 0.0, 0.20),
                         float(params.get("bonus_cap", 20000) or 20000),
-                        20000.0,
+                        60000.0 if wipe_effect.get("id") == "P14" else 20000.0,
                     )
                     if wipe_effect.get("id") == "C29":
                         per_chance_ev = expected_wipe_reroll_bonus(
@@ -680,7 +680,8 @@ class GameMechanicsService:
 
                 # Apply the stored (possibly gift-scaled) cap to every effect;
                 # the server's 20,000 coin ceiling is still the upper bound.
-                absolute_cap = int(clamp_hextech_value(params.get("bonus_cap", 20000), 0.0, 20000.0))
+                absolute_cap = int(clamp_hextech_value(params.get("bonus_cap", 20000), 0.0,
+                    60000.0 if hextech_effect_id == "P14" else 20000.0))
                 hextech_bonus = min(max(0, hextech_bonus), absolute_cap)
                 if hextech_bonus > 0:
                     reward_amount += hextech_bonus
@@ -728,6 +729,11 @@ class GameMechanicsService:
             timestamp=get_now()
         )
         self.log_repo.add_wipe_bomb_log(log_entry, conn=conn)
+        if hextech_effect_id:
+            from .hextech_stats_service import record
+            record(self, conn, user_id, "擦弹", {"eligible": 1, "bonus": hextech_bonus},
+                   effect=hextech_effect_id, card=card, source="玩法",
+                   event=f"{today_str}:{user.wipe_bomb_attempts_today}")
 
         # 上传非敏感数据到服务器
         def upload_data_async():
@@ -788,6 +794,12 @@ class GameMechanicsService:
                 before = copy(user)
                 result = action(user, *args, conn, state)
                 self.user_repo.settle_wheel(conn, before, user, completed=state["completed"])
+                if result and result.get("hextech_effect_id"):
+                    from .hextech_stats_service import record
+                    record(self, conn, user_id, "轮盘", {"eligible": 1, "bonus": result["hextech_bonus"]},
+                           card=self._get_wof_hextech_card(before), source="玩法",
+                           effect=result["hextech_effect_id"],
+                           event=f"{before.last_wof_date}:{before.wof_plays_today}")
         except BaseException:
             if pending is None:
                 self._wof_pending_protection.pop(user_id, None)
@@ -870,7 +882,8 @@ class GameMechanicsService:
         bonus = 0
         params_detail = {"fraction": fraction, "bonus_cap": cap_fraction}
 
-        if effect_id == "C32" and profit > 0:
+        if (effect_id == "C32" and profit > 0 and
+                int(getattr(user, "wof_current_level", 0)) >= params.get("min_level", 0)):
             bonus = min(int(profit * fraction), int(entry_fee * cap_fraction))
         elif effect_id == "G16" and int(getattr(user, "wof_current_level", 0) or 0) >= 5 and profit > 0:
             bonus = min(int(profit * fraction), int(entry_fee * cap_fraction))
@@ -1244,6 +1257,17 @@ class GameMechanicsService:
             result = action(thief_id, victim_id, conn, actor)
             if actor:
                 self.user_repo.settle_social(conn, before, actor, kind=kind)
+                if result.get("hextech_effect_id"):
+                    from .hextech_stats_service import record
+                    record(self, conn, thief_id, kind, {
+                        "eligible": 1, "failure": int(not result.get("success")),
+                        "bonus": result.get("first_bonus", 0) + result.get("hextech_bonus_coins", 0),
+                        "value": result.get("thief_total_value", 0),
+                        "extra": result.get("hextech_bonus_value", result.get("hextech_value_gain", 0)),
+                        "penalty": result.get("hextech_penalty_reduction", 0),
+                    }, source="玩法", effect=result["hextech_effect_id"],
+                       card=result.pop("_stats_card", None),
+                       event=(actor.last_steal_time if kind == "steal" else actor.last_electric_fish_time))
         if actor:
             self.user_repo.record_balance_statistics(thief_id, actor.coins - before.coins, source=kind)
         return result
@@ -1657,6 +1681,13 @@ class GameMechanicsService:
         )
 
         # 6. 更新偷窃者的CD时间
+        first_bonus = 0
+        if steal_params.get("first_rate"):
+            day = self.hextech_service.get_game_day
+            if not last_steal_time or day(last_steal_time) < day(now):
+                first_bonus = min(int(transfer_value * steal_params["first_rate"]),
+                                  steal_params["first_cap"])
+                thief.coins += first_bonus
         thief.last_steal_time = now
 
         # ========== 盾破后配额计数与恢复 ==========
@@ -1739,6 +1770,8 @@ class GameMechanicsService:
                 f"\n🎴 海克斯将这条鱼提升为高品质，增加 {actual_hextech_value_gain} 金币价值。"
             )
 
+        if first_bonus:
+            hextech_message += f"\n🎴 今日首次偷鱼成功，系统奖励 {first_bonus} 金币。"
         # 写入偷鱼统计日志（记录转移鱼的固定结算价值）
         self._add_statistics_log(
             user_id=thief_id,
@@ -1793,6 +1826,9 @@ class GameMechanicsService:
                 "quality_level": stolen_fish_item.quality_level,
                 "value": victim_loss_value,
             },
+            "_stats_card": steal_card,
+            "thief_total_value": transfer_value,
+            "first_bonus": first_bonus,
             "hextech_effect_id": steal_effect_id,
             "hextech_effect_chance": effective_chance,
             "hextech_bonus_value": actual_hextech_value_gain,
@@ -2334,6 +2370,7 @@ class GameMechanicsService:
                 "message": f"❌ 电鱼失败！{severity}降临，雷电击中了你，损失了 {penalty_coins} 金币（{penalty_rate*100:.1f}%）！\n💡 本次成功率为 {final_success_rate*100:.1f}%{boost_message}"
                 + (f"\n🎴 海克斯重新判定后仍失败。" if electric_hextech_retry_attempted else "")
                 + (f"\n🎴 海克斯减免天罚 {penalty_reduction} 金币。" if penalty_reduction > 0 else ""),
+                "_stats_card": electric_card,
                 "hextech_effect_id": electric_effect_id,
                 "hextech_retry_saved": electric_hextech_retry,
                 "hextech_penalty_reduction": penalty_reduction,
@@ -2654,6 +2691,7 @@ class GameMechanicsService:
             "message": f"{success_type}！成功对【{victim.nickname}】的鱼塘进行了电击，捕获了{actual_stolen_count}条鱼（占其总数的{steal_percentage:.1f}%），总价值 {total_value_thief} 金币！\n分别是：{stolen_details}。\n💡 本次成功率为 {final_success_rate*100:.1f}%{boost_message}{shield_recovery_msg}{electric_hextech_message}",
             "thief_nickname": thief.nickname or thief.user_id,
             "thief_total_value": total_value_thief,
+            "_stats_card": electric_card,
             "hextech_effect_id": electric_effect_id,
             "hextech_retry_saved": electric_hextech_retry,
             "hextech_retry_attempted": electric_hextech_retry_attempted,

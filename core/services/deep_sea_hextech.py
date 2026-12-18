@@ -35,6 +35,9 @@ def build_deep_sea_snapshot(card):
             if effect_id not in DEEP_SEA_EFFECTS:
                 continue
             params = effect.get("params", {})
+            if params.get("abyss_reward"):
+                rewards = result.setdefault("abyss_rewards", {})
+                rewards[effect_id] = max(rewards.get(effect_id, 0), params["abyss_reward"])
             result["sources"].append(DEEP_SEA_EFFECTS[effect_id][0])
             for key in ("coin_bonus", "emergency_oxygen", "extra_oxygen"):
                 result[key] = max(result[key], params.get(key, 0))
@@ -59,4 +62,8 @@ def describe_deep_sea(effect):
         "DS05": lambda: "首次探索地点有{:.0%}概率额外获得1点高级货币，每局最多{}点".format(
             p["premium_chance"], p["premium_limit"]),
     }[key]()
+    if p.get("abyss_reward"):
+        condition = {"DS02": "探索至少6个新地点", "DS03": "探索至少6个新地点且未被救援",
+                     "DS04": "第4至13个新地点每处"}[key]
+        text += f"，深渊区{condition}另奖{p['abyss_reward']}金币"
     return DEEP_SEA_EFFECTS[key][0] + "：" + text

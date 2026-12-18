@@ -21,6 +21,7 @@
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_zones') }}"><i class="fas fa-map"></i> 钓鱼区域</a></li>
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_fish') }}"><i class="fas fa-water"></i> 鱼类管理</a></li>
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_events') }}"><i class="fas fa-calendar-check"></i> 节日活动</a></li>
+                <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.hextech_stats') }}" {% if request.endpoint == 'admin_bp.hextech_stats' %}aria-current="page"{% endif %}><i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i> 海克斯统计</a></li>
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_birthdays') }}" {% if request.endpoint == 'admin_bp.manage_birthdays' %}aria-current="page"{% endif %}><i class="fas fa-cake-candles" aria-hidden="true"></i> 生日祝福</a></li>
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_rods') }}"><i class="fas fa-gavel"></i> 鱼竿管理</a></li>
                 <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_bp.manage_baits') }}"><i class="fas fa-bug"></i> 鱼饵管理</a></li>
