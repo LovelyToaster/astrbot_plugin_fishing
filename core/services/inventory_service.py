@@ -12,7 +12,7 @@ from ..repositories.abstract_repository import (
     AbstractItemTemplateRepository,
 )
 from .effect_manager import EffectManager
-from ..utils import calculate_after_refine, calculate_fish_unit_value, get_now, get_user_coins_chance_by_repo
+from ..utils import calculate_after_refine, calculate_fish_unit_value, get_now, get_today, get_user_coins_chance_by_repo
 from .game_mechanics_service import GameMechanicsService
 
 
@@ -223,6 +223,9 @@ class InventoryService:
                     "rarity": bait_template.rarity,
                     "quantity": quantity,
                     "duration_minutes": bait_template.duration_minutes,
+                    "is_consumable": bait_template.is_consumable,
+                    "manual_only": bait_template.manual_only,
+                    "required_rod_rarity": bait_template.required_rod_rarity,
                     "effect_description": bait_template.effect_description
                 })
 
@@ -1032,18 +1035,22 @@ class InventoryService:
         return {"success": True, "message": f"💫 装备 【{equip_item_name}】 成功！"}
 
     @account_action
-    def use_bait(self, user_id: str, bait_id: int) -> Dict[str, Any]:
+    def use_bait(self, user_id: str, bait_id: Optional[int]) -> Dict[str, Any]:
         return self._run_inventory_transaction(user_id, self._use_bait, bait_id)
 
-    def _use_bait(self, user_id: str, bait_id: int, *, conn) -> Dict[str, Any]:
-        """
-        使用一个鱼饵。
-        """
+    def _use_bait(self, user_id: str, bait_id: Optional[int], *, conn) -> Dict[str, Any]:
+        """选择常用鱼饵，或清除常用和备用选择。"""
         user = self.user_repo.get_by_id(user_id, conn=conn)
         if not user:
             return {"success": False, "message": "找不到玩家资料，请确认已注册"}
 
-        # 检查是否有此鱼饵
+        if bait_id is None:
+            self.user_repo.update_player_fields(user_id, {
+                "current_bait_id": None, "bait_start_time": None, "fallback_bait_id": None,
+                "active_timed_bait_id": None,
+            }, conn=conn)
+            return {"success": True, "message": "已停用自动用饵。"}
+
         bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
         if bait_inventory.get(bait_id, 0) <= 0:
             return {"success": False, "message": "你没有这个鱼饵"}
@@ -1051,16 +1058,20 @@ class InventoryService:
         bait_template = self.item_template_repo.get_bait_by_id(bait_id)
         if not bait_template:
             return {"success": False, "message": "鱼饵信息不存在"}
+        if bait_template.manual_only:
+            return {"success": False, "message": f"【{bait_template.name}】仅限手钓，请使用 /钓鱼 B{bait_id}"}
 
-        # 更新用户当前鱼饵状态
-        user.current_bait_id = bait_id
-        user.bait_start_time = get_now()
-
-        self.user_repo.update_player_fields(user_id, {
-            "current_bait_id": user.current_bait_id, "bait_start_time": user.bait_start_time,
-        }, conn=conn)
-
-        return {"success": True, "message": f"💫 成功使用鱼饵【{bait_template.name}】"}
+        fields = {"current_bait_id": bait_id}
+        if user.current_bait_id != bait_id:
+            fields["bait_start_time"] = None
+            fields["active_timed_bait_id"] = None
+        if not bait_template.is_consumable:
+            fields["fallback_bait_id"] = bait_id
+        self.user_repo.update_player_fields(user_id, fields, conn=conn)
+        if (user.current_bait_id != bait_id and getattr(self.user_repo, "bait_stats_enabled", False) is True
+                and not (user.is_ai or user.is_system)):
+            self.user_repo.record_bait_selection(conn, user, bait_id, get_today().isoformat())
+        return {"success": True, "message": f"💫 已选择【{bait_template.name}】并开启自动用饵。没有可用消耗饵时使用拟饵。"}
 
     def get_user_fish_pond_capacity(self, user_id: str) -> Dict[str, Any]:
         """

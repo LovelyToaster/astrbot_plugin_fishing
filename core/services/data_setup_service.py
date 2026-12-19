@@ -83,7 +83,13 @@ class DataSetupService:
                 "effect_description": bait[3],
                 "duration_minutes": bait[4],
                 "cost": bait[5],
-                "required_rod_rarity": bait[6]
+                "required_rod_rarity": bait[6],
+                "success_rate_modifier": bait[7],
+                "rare_chance_modifier": bait[8],
+                "garbage_reduction_modifier": bait[9],
+                "value_modifier": bait[10],
+                "quantity_modifier": bait[11],
+                "is_consumable": bait[12],
             })
 
         # 填充鱼竿数据
@@ -169,6 +175,7 @@ class DataSetupService:
             
             # 使用统一的方法填充商店1商品
             self._ensure_shop1_default_items()
+            self.shop_repo.seed_bait_supplies()
             logger.info("初始商店与商品填充完成。")
 
         logger.info("核心游戏数据初始化完成。")
@@ -202,6 +209,7 @@ class DataSetupService:
 
         # --- 为海鸥港杂货铺添加初始商品 ---
         self._ensure_shop1_default_items()
+        self.shop_repo.seed_bait_supplies()
 
         logger.info("商店数据同步完成。")
 
@@ -260,15 +268,18 @@ class DataSetupService:
             
             logger.info(f"已上架鱼竿: {rod_name}")
 
-        # 添加所有有成本的鱼饵到商店1
+        # 杂货铺仅补基础饵，常用功能饵由鱼饵商店整包供应。
         bait_items = []
+        bait_ids = {bait.name: bait.bait_id for bait in self.item_template_repo.get_all_baits()}
         for bait_data in BAIT_DATA:
-            if bait_data[5] > 0:  # has cost > 0
+            if bait_data[2] == 1 and bait_data[5] > 0:
                 bait_items.append(bait_data)
         
         for bait_data in bait_items:
             bait_name = bait_data[0]
-            bait_id = BAIT_DATA.index(bait_data) + 1
+            bait_id = bait_ids.get(bait_name)
+            if bait_id is None:
+                continue
             
             # 检查是否已存在同名商品
             if bait_name in existing_item_names:

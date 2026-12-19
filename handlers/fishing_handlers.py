@@ -28,6 +28,16 @@ def _compute_cooldown_seconds(base_seconds, equipped_accessory):
 
 
 def _build_fish_message(result, fishing_cost):
+    bait = result.get("bait")
+    bait_line = ""
+    if bait:
+        bait_line = f"\n🪱 {bait['name']}"
+        if bait["reusable"]:
+            bait_line += " · 可重复使用"
+        else:
+            bait_line += f" · {'消耗 1 枚' if bait['consumed'] else '本竿未消耗'} · 库存 {bait['remaining']}"
+        if bait.get("extra_value", 0) > 0:
+            bait_line += f" · 鱼货估值 +{bait['extra_value']} 金币"
     if result["success"]:
         fish = result['fish']
         # 构建品质显示
@@ -51,7 +61,7 @@ def _build_fish_message(result, fishing_cost):
             f"✨稀有度：{'★' * fish['rarity']} \n"
             f"⚖️重量：{fish['weight']} 克\n"
             f"{value_label}：{fish['value']} {currency_unit}\n"
-            f"💸消耗：{fishing_cost} 金币/次"
+            f"💸消耗：{result.get('cast_paid', fishing_cost)} 金币/次"
         )
         if result.get("hextech_premium_message"):
             message += f"\n{result['hextech_premium_message']}"
@@ -60,7 +70,7 @@ def _build_fish_message(result, fishing_cost):
         if "equipment_broken_messages" in result:
             for broken_msg in result["equipment_broken_messages"]:
                 message += f"\n{broken_msg}"
-        return message
+        return message.rstrip() + bait_line
 
     fail_msg = result.get('message', '')
     premium_text = result.get("hextech_premium_message") or (
@@ -68,7 +78,9 @@ def _build_fish_message(result, fishing_cost):
     )
     if premium_text and premium_text not in fail_msg:
         fail_msg = f"{fail_msg}\n{premium_text}"
-    return f"{fail_msg}\n💸消耗：{fishing_cost} 金币/次"
+    if result.get("cast_paid") is not None:
+        fail_msg += f"\n💸消耗：{result['cast_paid']} 金币/次"
+    return fail_msg + bait_line
 
 
 class FishingHandlers:
@@ -91,6 +103,15 @@ class FishingHandlers:
 
     async def fish(self, event: AstrMessageEvent):
         """钓鱼"""
+        args = event.message_str.split()[1:]
+        bait_id = None
+        if args:
+            token = args[0].upper()
+            if (len(args) != 1 or not token.startswith("B")
+                    or not 2 <= len(token) <= 10 or not token[1:].isascii() or not token[1:].isdigit()):
+                yield event.plain_result("用法：/钓鱼 或 /钓鱼 B编号（仅本竿使用）")
+                return
+            bait_id = int(token[1:])
         user_id = self.plugin._get_effective_user_id(event)
         user = self.plugin.user_repo.get_by_id(user_id)
         if not user:
@@ -112,7 +133,7 @@ class FishingHandlers:
             yield event.plain_result(f"⏳ 你还需要等待 {int(wait_time)} 秒才能再次钓鱼。")
             return
         fishing_cost = self._get_fishing_cost(user)
-        result = self.fishing_service.go_fish(user_id)
+        result = self.fishing_service.go_fish(user_id, bait_id=bait_id, cooldown_seconds=cooldown_seconds)
         if not result:
             yield event.plain_result("❌ 出错啦！请稍后再试。")
             return

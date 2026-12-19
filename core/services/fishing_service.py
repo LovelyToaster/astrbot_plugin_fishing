@@ -26,6 +26,7 @@ from .hextech_effects import EFFECTS as HEXTECH_EFFECTS, high_weight_multiplier,
 from ..utils import (
     calculate_after_refine,
     calculate_fish_unit_value,
+    as_game_time,
     get_last_interval_reset_time,
     get_now,
 )
@@ -511,8 +512,13 @@ class FishingService:
         return None
 
     @account_action
-    def go_fish(self, user_id: str, *, conn=None, postcommit_actions=None, automatic=False) -> Dict[str, Any]:
+    def go_fish(
+        self, user_id: str, *, conn=None, postcommit_actions=None,
+        automatic=False, bait_id=None, cooldown_seconds=None,
+    ) -> Dict[str, Any]:
         """整次钓鱼可独立结算，也可加入道具使用事务。"""
+        if automatic and bait_id is not None:
+            return {"success": False, "message": "临时鱼饵只能手动使用。"}
         owns_transaction = conn is None
         if owns_transaction:
             self.prepare_fishing_period()
@@ -523,10 +529,17 @@ class FishingService:
             user = self.user_repo.get_by_id(user_id, conn=active)
             if not user:
                 return {"success": False, "message": "找不到玩家资料，请确认已注册，无法钓鱼。"}
+            if cooldown_seconds is not None and user.last_fishing_time:
+                remaining = cooldown_seconds - (get_now() - as_game_time(user.last_fishing_time)).total_seconds()
+                if remaining > 0:
+                    return {"success": False, "message": f"⏳ 你还需要等待 {math.ceil(remaining)} 秒才能再次钓鱼。"}
             before = copy(user)
-            result = self._go_fish_in_transaction(user, active, reports)
+            result = self._go_fish_in_transaction(user, active, reports, requested_bait_id=bait_id)
             reports.pop("_automatic", None)
             self.user_repo.settle_fishing(active, before, user, caught=bool(result.get("success")))
+            if (getattr(self.user_repo, "bait_stats_enabled", False) is True
+                    and result.get("cast_paid") is not None and not (user.is_ai or user.is_system)):
+                self.user_repo.record_bait_cast(active, user, result, automatic)
         if owns_transaction:
             self.user_repo.record_balance_statistics(user_id, user.coins - before.coins, source="fishing")
             if reports:
@@ -539,7 +552,72 @@ class FishingService:
         """进入钓鱼或钓鱼道具事务前检查鱼池周期。"""
         self._reset_rare_fish_pool_quota()
 
-    def _go_fish_in_transaction(self, user, conn, reports):
+    def _select_cast_bait(self, user, requested_id, rod_rarity, rare_chance, zone, now, conn):
+        """点名只作用于本竿，常用选择则开启背包鱼饵的顺序续用。"""
+        if requested_id is None and user.current_bait_id is None:
+            return None, 0, False, None
+
+        stock = self.inventory_repo.get_user_bait_inventory(user.user_id, conn=conn)
+        active_id = getattr(user, "active_timed_bait_id", None)
+        started_at = as_game_time(user.bait_start_time)
+        bait_ids = {requested_id} if requested_id is not None else set(stock)
+        if requested_id is None and active_id is not None:
+            bait_ids.add(active_id)
+
+        preferences = []
+        for bait_id in bait_ids:
+            template = self.item_template_repo.get_bait_by_id(bait_id)
+            if not template or (requested_id is None and template.manual_only):
+                continue
+            active = (
+                bait_id == active_id and started_at is not None and template.is_consumable
+                and template.duration_minutes > 0
+                and now < started_at + timedelta(minutes=template.duration_minutes)
+            )
+            quantity = stock.get(bait_id, 0)
+            if quantity > 0 or active:
+                preferences.append((template, quantity, active))
+
+        fallback_id = getattr(user, "fallback_bait_id", None)
+        lure_priority = {"大师拟饵": 0, "亮片拟饵": 1}
+        preferences.sort(key=lambda entry: (
+            not entry[0].is_consumable, not entry[2],
+            2 if entry[0].is_consumable else lure_priority.get(entry[0].name, 2),
+            entry[0].bait_id != user.current_bait_id, entry[0].bait_id != fallback_id,
+            entry[0].rarity, entry[0].bait_id,
+        ))
+        quota = zone.rare_fish_quota_per_cycle
+        caught = zone.rare_fish_caught_this_cycle
+        if quota is None:
+            quota = zone.daily_rare_fish_quota
+        if caught is None:
+            caught = zone.rare_fish_caught_today
+        for template, quantity, active in preferences:
+            if template.required_rod_rarity > rod_rarity:
+                if requested_id is not None:
+                    return None, 0, False, f"【{template.name}】需装备至少 {template.required_rod_rarity} 星鱼竿。"
+                continue
+            if template.requires_rare_quota:
+                if caught >= quota:
+                    if requested_id is not None:
+                        return None, 0, False, f"本区稀有配额已用完，已保留【{template.name}】。"
+                    continue
+                distribution = self.fishing_zone_service.get_strategy(zone.id).get_fish_rarity_distribution(user)
+                candidates = self._get_zone_fish_candidates(zone, now)
+                if (rare_chance >= 0.8
+                        or not any(candidates.get(star) and weight > 0
+                                   for star, weight in enumerate(distribution[:3], 1))
+                        or not any(candidates.get(star) and weight > 0
+                                   for star, weight in enumerate(distribution[3:5], 4))):
+                    if requested_id is not None:
+                        return None, 0, False, f"当前鱼区或配装已无法提高四至五星鱼出率，已保留【{template.name}】。"
+                    continue
+            return template, quantity, active, None
+
+        error = "没有可用的这款鱼饵，请用 /鱼饵 查看库存。" if requested_id is not None else None
+        return None, 0, False, error
+
+    def _go_fish_in_transaction(self, user, conn, reports, *, requested_bait_id=None):
         user_id = user.user_id
         # 1. 检查成本（从区域配置中读取）
         zone = self.inventory_repo.get_zone_by_id(user.fishing_zone_id, conn=conn)
@@ -576,8 +654,6 @@ class FishingService:
         if not user.can_afford(fishing_cost_paid):
             return {"success": False, "message": f"金币不足，需要 {fishing_cost_paid} 金币。"}
 
-        # 海克斯费用减免在扣款前生效；所有返还仍受实付金额限制。
-        user.coins -= fishing_cost_paid
         metrics = {"casts": 1, "discount": fishing_cost - fishing_cost_paid}
         contributions = {}
         premium_context = {"paid": fishing_cost_paid, "cost": fishing_cost}
@@ -640,6 +716,7 @@ class FishingService:
         )
         # 获取装备鱼竿并应用加成
         equipped_rod_instance = self.inventory_repo.get_user_equipped_rod(user.user_id, conn=conn)
+        rod_template = None
         if equipped_rod_instance:
             rod_template = self.item_template_repo.get_rod_by_id(equipped_rod_instance.rod_id)
             if rod_template:
@@ -660,101 +737,61 @@ class FishingService:
                 acc_reroll = max(0.0, min(1.0, float(getattr(acc_template, "bonus_species_reroll_chance", 0.0) or 0.0)))
                 equipment_reroll_chance = 1.0 - (1.0 - equipment_reroll_chance) * (1.0 - acc_reroll)
         logger.debug(f"装备饰品加成后： quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}, coins_chance={coins_chance}")
-        # 获取鱼饵并应用加成
-        cur_bait_id = user.current_bait_id
-        garbage_reduction_modifier = None
-
-        # 判断鱼饵是否过期
-        if user.current_bait_id is not None:
-            bait_template = self.item_template_repo.get_bait_by_id(cur_bait_id)
-            if bait_template and bait_template.duration_minutes > 0:
-                # 检查鱼饵是否过期
-                bait_expiry_time = user.bait_start_time
-                if bait_expiry_time:
-                    now = get_now()
-                    expiry_time = bait_expiry_time + timedelta(minutes=bait_template.duration_minutes)
-                    # 移除两个时间的时区信息
-                    if now.tzinfo is not None:
-                        now = now.replace(tzinfo=None)
-                    if expiry_time.tzinfo is not None:
-                        expiry_time = expiry_time.replace(tzinfo=None)
-                    if now > expiry_time:
-                        # 鱼饵已过期，清除当前鱼饵
-                        user.current_bait_id = None
-                        user.bait_start_time = None
-                        self.inventory_repo.update_bait_quantity(user_id, cur_bait_id, -1, conn=conn)
-                        logger.warning(f"用户 {user_id} 的当前鱼饵{bait_template}已过期，已被清除。")
-            else:
-                if bait_template:
-                    # 如果鱼饵没有设置持续时间, 是一次性鱼饵，消耗一个鱼饵
-                    user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
-                    if user_bait_inventory is not None and user_bait_inventory.get(user.current_bait_id, 0) > 0:
-                        if bait_preserve_chance <= 0 or random.random() >= bait_preserve_chance:
-                            self.inventory_repo.update_bait_quantity(user_id, user.current_bait_id, -1, conn=conn)
-                        else:
-                            metrics["bait"] = 1
-                    else:
-                        # 如果用户没有库存鱼饵，清除当前鱼饵
-                        user.current_bait_id = None
-                        user.bait_start_time = None
-                        logger.warning(f"用户 {user_id} 的当前鱼饵{bait_template.bait_id}已被清除，因为库存不足。")
-                else:
-                    # 如果鱼饵模板不存在，清除当前鱼饵
-                    user.current_bait_id = None
-                    user.bait_start_time = None
-                    logger.warning(f"用户 {user_id} 的当前鱼饵已被清除，因为鱼饵模板不存在。")
-
-        if user.current_bait_id is None:
-            is_renewed = False
-            # 1. 优先尝试续上刚才使用的同款鱼饵
-            if cur_bait_id is not None:
-                user_bait_inventory = self.inventory_repo.get_user_bait_inventory(user_id, conn=conn)
-                # 如果同款鱼饵还有库存，则自动续上同款
-                if user_bait_inventory is not None and user_bait_inventory.get(cur_bait_id, 0) > 0:
-                    user.current_bait_id = cur_bait_id
-                    
-                    # 如果是限时型鱼饵，自动续期时需要重置它的生效开始时间
-                    bait_template = self.item_template_repo.get_bait_by_id(cur_bait_id)
-                    if bait_template and bait_template.duration_minutes > 0:
-                        user.bait_start_time = get_now()
-                    
-                    logger.info(f"用户 {user_id} 自动续装了同款鱼饵: {cur_bait_id}")
-                    is_renewed = True
-            
-            # 2. 如果同款已经彻底用光了（未成功续杯），则随机抓取背包里的其他鱼饵
-            if not is_renewed:
-                random_bait_id = self.inventory_repo.get_random_bait(user.user_id, conn=conn)
-                if random_bait_id:
-                    user.current_bait_id = random_bait_id
-                    
-                    # 为新随机到的鱼饵初始化时间（如果抽到的是限时鱼饵）
-                    new_bait_template = self.item_template_repo.get_bait_by_id(random_bait_id)
-                    if new_bait_template and new_bait_template.duration_minutes > 0:
-                        user.bait_start_time = get_now()
-                    
-                    logger.info(f"用户 {user_id} 同款耗尽，自动随机切换至新鱼饵: {random_bait_id}")
-
-        if user.current_bait_id is not None:
-            bait_template = self.item_template_repo.get_bait_by_id(user.current_bait_id)
-            if bait_template:
-                quantity_modifier *= bait_template.quantity_modifier
-                rare_chance += bait_template.rare_chance_modifier
-                base_success_rate += bait_template.success_rate_modifier
-                garbage_reduction_modifier = bait_template.garbage_reduction_modifier
-                coins_chance += bait_template.value_modifier - 1
-        logger.debug(f"使用鱼饵加成后： base_success_rate={base_success_rate}, quality_modifier={quality_modifier}, quantity_modifier={quantity_modifier}, rare_chance={rare_chance}, coins_chance={coins_chance}")
-
-        # === 猫咪加成 ===
+        # 先收集配装和猫咪加成，避免在稀有权重已到上限时消耗活虾。
         try:
             cat_service: Any = getattr(self, "cat_service", None)
             if cat_service:
                 cat_bonus = cat_service.calculate_cat_fishing_bonus(user_id)
                 rare_chance += cat_bonus.get("rare_bonus", 0.0)
                 coins_chance += cat_bonus.get("coin_bonus", 0.0)
-                logger.debug(f"猫咪加成后： rare_chance={rare_chance}, coins_chance={coins_chance}")
         except Exception as e:
             logger.error(f"获取猫咪加成失败: {e}")
-        # === 猫咪加成结束 ===
+
+        rod_rarity = rod_template.rarity if rod_template else 0
+        bait_template, bait_quantity, active_timed_bait, bait_error = self._select_cast_bait(
+            user, requested_bait_id, rod_rarity, rare_chance, zone, now, conn,
+        )
+        if bait_error:
+            return {"success": False, "message": bait_error}
+
+        user.coins -= fishing_cost_paid
+        garbage_reduction_modifier = None
+        bait_value_bonus = 0.0
+        if bait_template:
+            quantity_modifier *= bait_template.quantity_modifier
+            rare_chance += bait_template.rare_chance_modifier
+            base_success_rate += bait_template.success_rate_modifier
+            garbage_reduction_modifier = bait_template.garbage_reduction_modifier
+            bait_value_bonus = bait_template.value_modifier - 1
+
+        def settle_bait(caught):
+            if not bait_template:
+                return None
+            starts_timed_bait = (
+                caught and requested_bait_id is None
+                and bait_template.is_consumable and bait_template.duration_minutes > 0
+                and not active_timed_bait
+            )
+            consumed = int(
+                caught and bait_template.is_consumable and not active_timed_bait
+                and (bait_preserve_chance <= 0 or random.random() >= bait_preserve_chance)
+            )
+            if consumed:
+                self.inventory_repo.update_bait_quantity(
+                    user_id, bait_template.bait_id, -1, conn=conn,
+                )
+                metrics["bait"] = 1
+            if starts_timed_bait:
+                user.active_timed_bait_id = bait_template.bait_id
+                user.bait_start_time = now
+            return {
+                "bait_id": bait_template.bait_id,
+                "name": bait_template.name,
+                "remaining": bait_quantity - consumed,
+                "consumed": consumed,
+                "reusable": not bait_template.is_consumable,
+                "timed": starts_timed_bait or active_timed_bait,
+            }
 
         # 3. 判断是否成功钓到。免费重试最多一次，不会递归触发自己。
         did_catch = random.random() < base_success_rate
@@ -780,8 +817,10 @@ class FishingService:
                 user, hextech_effects, condition_type="empty",
                 context=premium_context, conn=conn,
             )
+            bait_result = settle_bait(False)
             record_cast(False, refund, premium_reward)
-            result = {"success": False, "message": "💨 什么都没钓到..."}
+            result = {"success": False, "message": "💨 什么都没钓到...", "bait": bait_result,
+                      "cast_paid": fishing_cost_paid - refund}
             if refund:
                 result["refund"] = refund
             if premium_reward:
@@ -1053,13 +1092,16 @@ class FishingService:
 
         # 4.4 计算结算单价快照（区分金币鱼与高级货币鱼）
         sell_currency = str(getattr(fish_template, "sell_currency", "coins") or "coins").strip().lower()
+        bait_value_added = 0
         if sell_currency == "premium":
             # 高级货币鱼：仅受高品质翻倍影响，不叠加金币倍率、海克斯金币加成与金币价值保底，防止高级货币通胀
             final_unit_value = int(calculate_fish_unit_value(fish_template.base_value, quality_level))
             final_total_value = final_unit_value * total_catches
         else:
             sell_currency = "coins"
-            base_unit_value = calculate_fish_unit_value(fish_template.base_value, quality_level, coins_chance)
+            base_unit_value = calculate_fish_unit_value(
+                fish_template.base_value, quality_level, coins_chance + bait_value_bonus,
+            )
             lucky_triggered_ids = set()
             for effect in hextech_effects:
                 effect_id = effect.get("id")
@@ -1096,6 +1138,7 @@ class FishingService:
                            cap=int(sum(contributions.values()) > hextech_price_bonus + 1e-10))
             before_floor = final_total_value
             floor_multiple = max(self._hextech_values(hextech_effects, "value_floor_multiple") or [0.0])
+            minimum_total = 0
             if fish_template.rarity <= 3 and floor_multiple > 0:
                 minimum_total = int(math.ceil(fishing_cost * floor_multiple))
                 if final_total_value < minimum_total:
@@ -1103,6 +1146,19 @@ class FishingService:
                     final_total_value = final_unit_value * total_catches
 
             metrics["floor"] = final_total_value - before_floor
+            if bait_value_bonus:
+                unbaited_unit = calculate_fish_unit_value(fish_template.base_value, quality_level, coins_chance)
+                unbaited_unit = math.ceil(unbaited_unit * (1.0 + hextech_price_bonus))
+                if festival_coins_multiplier > 0 and abs(festival_coins_multiplier - 1.0) > 1e-6:
+                    unbaited_unit = math.ceil(unbaited_unit * festival_coins_multiplier)
+                unbaited_total = max(unbaited_unit, math.ceil(minimum_total / total_catches)) * total_catches
+                if bait_template.value_bonus_cap is not None:
+                    final_total_value = min(
+                        final_total_value,
+                        unbaited_total + bait_template.value_bonus_cap // total_catches * total_catches,
+                    )
+                    final_unit_value = final_total_value // total_catches
+                bait_value_added = final_total_value - unbaited_total
 
         refund_fraction = 0.0
         if fish_template.rarity <= 3:
@@ -1217,6 +1273,9 @@ class FishingService:
         premium_reward = self._evaluate_hextech_premium(
             user, hextech_effects, condition_type="caught", context=premium_context, conn=conn)
         metrics.update(upgrade=int(was_upgraded), breakthrough=int(hextech_breakthrough))
+        bait_result = settle_bait(True)
+        if bait_result:
+            bait_result["extra_value"] = bait_value_added
         record_cast(True, refund, premium_reward)
 
         # 记录日志
@@ -1229,7 +1288,7 @@ class FishingService:
             timestamp=user.last_fishing_time,
             rod_instance_id=user.equipped_rod_instance_id,
             accessory_instance_id=user.equipped_accessory_instance_id,
-            bait_id=user.current_bait_id
+            bait_id=bait_template.bait_id if bait_template else None
         )
         self.log_repo.add_fishing_record(record, conn=conn)
 
@@ -1264,6 +1323,8 @@ class FishingService:
                 "quality_label": "✨高品质" if quality_level == 1 else "普通"  # 添加品质标签
             },
             "zone_id": zone.id,
+            "bait": bait_result,
+            "cast_paid": fishing_cost_paid - refund,
         }
         
         if premium_reward:
@@ -1812,10 +1873,7 @@ class FishingService:
             logger.warning(f"用户 {user_id} 金币不足（需要 {actual_cost} 金币），已关闭自动钓鱼")
             return
 
-        if getattr(getattr(self, "hextech_service", None), "stats_enabled", False) is True:
-            result = self.go_fish(user_id, automatic=True)
-        else:
-            result = self.go_fish(user_id)
+        result = self.go_fish(user_id, automatic=True)
 
         if result and not result.get("success") and "已自动传送回" in result.get("message", ""):
             try:

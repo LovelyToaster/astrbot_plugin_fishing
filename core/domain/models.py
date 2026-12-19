@@ -42,6 +42,18 @@ class Bait:
     quantity_modifier: float = 1.0 # 渔获数量加成
     is_consumable: bool = True # 是否消耗品
 
+    @property
+    def manual_only(self) -> bool:
+        return self.is_consumable and (self.rarity >= 5 or self.name == "丰饶号角粉末")
+
+    @property
+    def requires_rare_quota(self) -> bool:
+        return self.name == "活虾"
+
+    @property
+    def value_bonus_cap(self) -> Optional[int]:
+        return 60 if self.name == "价值连城饵" else None
+
 
 @dataclass
 class Rod:
@@ -229,6 +241,8 @@ class User:
     current_title_id: Optional[int] = None
     current_bait_id: Optional[int] = None
     bait_start_time: Optional[datetime] = None
+    fallback_bait_id: Optional[int] = None
+    active_timed_bait_id: Optional[int] = None
 
     # 状态信息
     auto_fishing_enabled: bool = False

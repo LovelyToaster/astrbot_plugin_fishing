@@ -41,7 +41,7 @@ class RefactorMigrationTests(unittest.TestCase):
             tables = [row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name!='schema_version'"
             )]
-            return {table: sorted(map(repr, conn.execute('SELECT * FROM "' + table + '"')))
+            return {table: sorted(conn.execute('SELECT * FROM "' + table + '"'), key=repr)
                     for table in tables}
 
     def upgrade(self):
@@ -59,6 +59,8 @@ class RefactorMigrationTests(unittest.TestCase):
         self.upgrade()
         after = self.snapshot()
         for table, rows in before.items():
+            if table == "users":
+                rows = [(*row, None, None) for row in rows]
             self.assertEqual(after[table], rows, table)
         self.assertEqual(after["scheduled_report_deliveries"], [])
         self.assertEqual(after["slot_game_state"], [])
@@ -68,7 +70,8 @@ class RefactorMigrationTests(unittest.TestCase):
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 85)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 88)
+            self.assertEqual(after["fishing_bait_daily"], [])
             self.assertEqual(after["hextech_stats"], [])
             self.assertEqual(after["hextech_stats_keys"], [])
             self.assertEqual(conn.execute("SELECT coins, premium FROM birthday_rewards").fetchone(), (50000, 30))

@@ -426,6 +426,7 @@ class FishingPlugin(Star):
         self.gacha_repo = SqliteGachaRepository(db_path)
         self.market_repo = SqliteMarketRepository(db_path)
         self.shop_repo = SqliteShopRepository(db_path)
+        self.user_repo.bait_stats_enabled = True
         self.log_repo = SqliteLogRepository(db_path)
         self.achievement_repo = SqliteAchievementRepository(db_path)
         self.daily_activity_enabled = config.get("daily_activity", {}).get("enabled", True)
@@ -1924,7 +1925,7 @@ class FishingPlugin(Star):
     @filter.command("商店购买", alias={"购买商店商品", "购买商店"})
     @_hextech_prompt_after_command
     async def buy_in_shop(self, event: AstrMessageEvent):
-        """从商店购买商品。用法：商店购买 商品编号 [数量]"""
+        """从商店购买商品。用法：商店购买 商店编号 商品编号 [数量]"""
         async for r in market_handlers.buy_in_shop(self, event):
             yield r
 

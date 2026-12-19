@@ -59,7 +59,9 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
     def _row_to_bait(self, row: sqlite3.Row) -> Optional[Bait]:
         if not row:
             return None
-        return Bait(**row)
+        data = dict(row)
+        data["is_consumable"] = data.get("is_consumable") != 0
+        return Bait(**data)
 
     def _row_to_accessory(self, row: sqlite3.Row) -> Optional[Accessory]:
         if not row:
@@ -596,7 +598,7 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                 "garbage_reduction_modifier": data.get("garbage_reduction_modifier", 0.0),
                 "value_modifier": data.get("value_modifier", 1.0),
                 "quantity_modifier": data.get("quantity_modifier", 1.0),
-                "is_consumable": 1 if "is_consumable" in data else 0
+                "is_consumable": int(bool(data.get("is_consumable", True)))
             }
             cursor.execute("""
                 INSERT INTO baits (
@@ -632,7 +634,7 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                 "garbage_reduction_modifier": data.get("garbage_reduction_modifier", 0.0),
                 "value_modifier": data.get("value_modifier", 1.0),
                 "quantity_modifier": data.get("quantity_modifier", 1.0),
-                "is_consumable": 1 if "is_consumable" in data else 0
+                "is_consumable": int(bool(data.get("is_consumable", True)))
             }
             cursor.execute("""
                 UPDATE baits SET

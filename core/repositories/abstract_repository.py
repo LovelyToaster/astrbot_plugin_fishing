@@ -736,6 +736,11 @@ class AbstractShopRepository(ABC):
 
     # ---- 商店管理（Shops） ----
     @abstractmethod
+    def seed_bait_supplies(self) -> None:
+        """为初次初始化或手动同步补齐默认鱼饵商品。"""
+        pass
+
+    @abstractmethod
     def get_active_shops(self, shop_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """获取活跃的商店列表"""
         pass

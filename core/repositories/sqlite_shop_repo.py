@@ -6,6 +6,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 
 from ..database.connection_manager import write_connection
+from ..database.bait_supplies import seed_bait_supplies
 from .abstract_repository import AbstractShopRepository
 
 
@@ -63,6 +64,10 @@ class SqliteShopRepository(AbstractShopRepository):
         return data
 
     # ---- 商店管理（Shops） ----
+    def seed_bait_supplies(self) -> None:
+        with write_connection(self._get_connection) as conn:
+            seed_bait_supplies(conn.cursor())
+
     def get_active_shops(self, shop_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """获取活跃的商店列表"""
         conn = self._get_connection()

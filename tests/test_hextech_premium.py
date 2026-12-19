@@ -600,7 +600,7 @@ class HextechPremiumTests(unittest.TestCase):
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
             service.run_auto_fishing_round(lambda: False)
 
-        spy.assert_called_once_with("u1")
+        spy.assert_called_once_with("u1", automatic=True)
         self.assertEqual(user.premium_currency, 1)
         notifier_mock.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(notifications, [("u1", "💎 海克斯惊喜：获得1点高级货币！")])
@@ -614,7 +614,7 @@ class HextechPremiumTests(unittest.TestCase):
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
             service.run_auto_fishing_round(lambda: False)
 
-        spy.assert_called_once_with("u1")
+        spy.assert_called_once_with("u1", automatic=True)
         self.assertEqual(user.premium_currency, 1)
         notifier_mock.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(notifications, [("u1", "💎 海克斯惊喜：获得1点高级货币！")])
@@ -629,7 +629,7 @@ class HextechPremiumTests(unittest.TestCase):
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
             service.run_auto_fishing_round(lambda: False)
 
-        spy.assert_called_once_with("u1")
+        spy.assert_called_once_with("u1", automatic=True)
         self.assertEqual(user.premium_currency, 0)
         notifier_mock.assert_not_called()
         self.assertEqual(len(notifications), 0)
@@ -646,7 +646,7 @@ class HextechPremiumTests(unittest.TestCase):
              patch.object(service, "go_fish", wraps=service.go_fish) as spy:
             service.run_auto_fishing_round(lambda: False)
 
-        spy.assert_called_once_with("u1")
+        spy.assert_called_once_with("u1", automatic=True)
         failing_notifier.assert_called_once_with("u1", "💎 海克斯惊喜：获得1点高级货币！")
         self.assertEqual(user.premium_currency, 1)
         self.assertEqual(len(notifications), 0)

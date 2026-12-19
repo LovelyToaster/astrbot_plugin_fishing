@@ -3,7 +3,7 @@ import random
 import sys
 import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import get_type_hints
 from unittest.mock import patch
@@ -22,7 +22,7 @@ if "astrbot" not in sys.modules:
     sys.modules["astrbot"] = astrbot
     sys.modules["astrbot.api"] = api
 
-from core.domain.models import Fish
+from core.domain.models import Bait, Fish, Rod
 from core.services.fish_weight_service import FishWeightService
 from core.services.fishing_service import FishingService
 from core.services.hextech_effects import EFFECTS, _roll_params, describe_card, roll_card
@@ -68,6 +68,7 @@ class FakeInventoryRepository:
 
     def update_bait_quantity(self, user_id, bait_id, amount, *, conn=None):
         self.bait_updates.append((user_id, bait_id, amount))
+        self.bait_stock[bait_id] += amount
 
     def get_random_bait(self, user_id, *, conn=None):
         return None
@@ -246,6 +247,139 @@ class HextechCatalogTests(unittest.TestCase):
 
 
 class HextechFishingTests(unittest.TestCase):
+    def test_hangup_keeps_manual_only_bait_for_a_named_cast(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        rare = Bait(14, "丰饶号角粉末", 5, quantity_modifier=2)
+        lure = Bait(5, "亮片拟饵", 2, is_consumable=False)
+        service, user, _, inventory = make_service(None, [fish], [1], bait=rare)
+        service.item_template_repo.get_bait_by_id = {14: rare, 5: lure}.get
+        inventory.bait_stock[5] = 1
+        user.fallback_bait_id = 5
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            auto_result = service.go_fish("u1", automatic=True)
+            hand_result = service.go_fish("u1", bait_id=14)
+        self.assertEqual(auto_result["bait"]["bait_id"], 5)
+        self.assertEqual(auto_result["bait"]["consumed"], 0)
+        self.assertEqual(hand_result["fish"]["catches"], 2)
+        self.assertEqual(inventory.bait_stock, {14: 1, 5: 1})
+        self.assertEqual(user.current_bait_id, 14)
+        self.assertEqual([record.bait_id for record in service.log_repo.records], [5, 14])
+
+    def test_auto_bait_uses_preferred_consumable_then_orders_remaining_stock_then_lure(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        baits = {
+            4: Bait(4, "红虫", 2),
+            9: Bait(9, "驱散垃圾饵", 3),
+            3: Bait(3, "玉米粒", 1),
+            2: Bait(2, "面包团", 1),
+            5: Bait(5, "亮片拟饵", 2, is_consumable=False),
+        }
+        service, user, _, inventory = make_service(None, [fish], [1], bait=baits[9])
+        service.item_template_repo.get_bait_by_id = baits.get
+        inventory.bait_stock = {bait_id: 1 for bait_id in baits}
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            results = [service.go_fish("u1", automatic=True)["bait"] for _ in range(5)]
+        self.assertEqual([bait["bait_id"] for bait in results], [9, 2, 3, 4, 5])
+        self.assertEqual([bait["consumed"] for bait in results], [1, 1, 1, 1, 0])
+        self.assertEqual(user.current_bait_id, 9)
+
+    def test_unselected_stock_is_untouched_on_hand_and_auto_cast(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        bait = Bait(8, "测试饵", 3)
+        service, user, _, inventory = make_service(None, [fish], [1], bait=bait)
+        user.current_bait_id = None
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            self.assertIsNone(service.go_fish("u1")["bait"])
+            self.assertIsNone(service.go_fish("u1", automatic=True)["bait"])
+            self.assertEqual(service.go_fish("u1", bait_id=8)["bait"]["consumed"], 1)
+            self.assertIsNone(service.go_fish("u1", automatic=True)["bait"])
+        self.assertEqual(inventory.bait_stock[8], 1)
+
+    def test_lure_fallback_prefers_master_only_when_rod_qualifies_and_bait_is_enabled(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        spinner = Bait(5, "亮片拟饵", 2, required_rod_rarity=1, is_consumable=False)
+        master = Bait(12, "大师拟饵", 4, required_rod_rarity=3, is_consumable=False)
+        service, user, _, inventory = make_service(None, [fish], [1], bait=spinner)
+        service.item_template_repo.get_bait_by_id = {5: spinner, 12: master}.get
+        inventory.bait_stock = {5: 1, 12: 1}
+        user.fallback_bait_id = spinner.bait_id
+        inventory.get_user_equipped_rod = lambda *args, **kwargs: SimpleNamespace(rod_id=1, refine_level=0)
+        rod = Rod(1, "测试竿", 2, "shop")
+        service.item_template_repo.get_rod_by_id = lambda _: rod
+
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            self.assertEqual(service.go_fish("u1", automatic=True)["bait"]["bait_id"], spinner.bait_id)
+            rod.rarity = 3
+            self.assertEqual(service.go_fish("u1", automatic=True)["bait"]["bait_id"], master.bait_id)
+            self.assertEqual(service.go_fish("u1", bait_id=5)["bait"]["bait_id"], spinner.bait_id)
+            user.current_bait_id = None
+            self.assertIsNone(service.go_fish("u1", automatic=True)["bait"])
+        self.assertEqual(inventory.bait_stock, {5: 1, 12: 1})
+
+    def test_selected_lure_is_used_after_timed_stock_while_the_timer_survives_zero_stock(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        lure = Bait(5, "亮片拟饵", 2, is_consumable=False)
+        timed = Bait(9, "测试限时饵", 3, duration_minutes=30)
+        service, user, _, inventory = make_service(None, [fish], [1], bait=lure)
+        service.item_template_repo.get_bait_by_id = {5: lure, 9: timed}.get
+        inventory.bait_stock = {5: 1, 9: 1}
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            first = service.go_fish("u1", automatic=True)["bait"]
+            second = service.go_fish("u1", automatic=True)["bait"]
+            user.bait_start_time -= timedelta(minutes=31)
+            last = service.go_fish("u1", automatic=True)["bait"]
+        self.assertEqual([(b["bait_id"], b["consumed"]) for b in (first, second, last)], [(9, 1), (9, 0), (5, 0)])
+        self.assertEqual(user.current_bait_id, 5)
+
+    def test_empty_cast_and_hextech_preserve_leave_consumable_stock(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        bait = Bait(8, "普通测试饵", 3)
+        card = {"tier": "silver", "effects": [{"id": "S10", "params": {"bait_preserve_chance": 1}}]}
+        service, _, _, inventory = make_service(card, [fish], [1], bait=bait)
+        with patch("core.services.fishing_service.random.random", return_value=0.99):
+            self.assertFalse(service.go_fish("u1")["success"])
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            self.assertEqual(service.go_fish("u1")["bait"]["consumed"], 0)
+        self.assertEqual(inventory.bait_stock[8], 2)
+
+    def test_used_timed_bait_remains_active_with_empty_stock_until_expiry(self):
+        fish = Fish(1, "鱼", 1, 100, 10, 10)
+        bait = Bait(9, "测试限时饵", 3, duration_minutes=30)
+        service, user, _, inventory = make_service(None, [fish], [1], bait=bait)
+        inventory.bait_stock[9] = 1
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            result = service.go_fish("u1")
+            self.assertEqual(result["bait"]["consumed"], 1)
+            self.assertEqual(service.go_fish("u1")["bait"]["consumed"], 0)
+            user.bait_start_time -= timedelta(minutes=31)
+            self.assertIsNone(service.go_fish("u1")["bait"])
+        self.assertEqual(inventory.bait_stock[9], 0)
+
+    def test_quota_exhaustion_holds_shrimp_and_uses_selected_fallback(self):
+        fish = [Fish(1, "常见鱼", 1, 100, 10, 10), Fish(2, "稀有鱼", 4, 100, 10, 10)]
+        shrimp = Bait(8, "活虾", 3, rare_chance_modifier=.17)
+        lure = Bait(5, "亮片拟饵", 2, is_consumable=False)
+        service, user, _, inventory = make_service(None, fish, [0.9, 0, 0, 0.1], caught=10, bait=shrimp)
+        service.item_template_repo.get_bait_by_id = {8: shrimp, 5: lure}.get
+        user.fallback_bait_id = 5
+        inventory.bait_stock[5] = 1
+        before = user.coins
+        self.assertIn("配额已用完", service.go_fish("u1", bait_id=8)["message"])
+        self.assertEqual(user.coins, before)
+        with patch("core.services.fishing_service.random.random", return_value=0):
+            self.assertEqual(service.go_fish("u1", automatic=True)["bait"]["bait_id"], 5)
+        self.assertEqual(inventory.bait_stock[8], 2)
+
+    def test_value_bait_adds_capped_gold_once_and_never_adds_premium(self):
+        bait = Bait(11, "价值连城饵", 4, value_modifier=1.15)
+        for currency, expected in [("coins", 1060), ("premium", 1000)]:
+            with self.subTest(currency=currency):
+                fish = Fish(1, "鱼", 1, 1000, 10, 10, sell_currency=currency)
+                service, _, _, _ = make_service(None, [fish], [1], bait=bait)
+                with patch("core.services.fishing_service.random.random", return_value=0):
+                    result = service.go_fish("u1")
+                self.assertEqual(result["fish"]["value"], expected)
+                self.assertEqual(result["bait"]["extra_value"], expected - 1000)
     def test_new_card_cost_and_refund_share_tier_savings_budget(self):
         effects = [{"id": "C01", "params": {"cost_discount": 1.0}}]
         for tier, maximum_saved in (("silver", 60), ("gold", 75), ("prismatic", 85)):
@@ -352,15 +486,7 @@ class HextechFishingTests(unittest.TestCase):
 
     def test_rare_quota_counts_every_fish_in_a_multi_catch(self):
         fish = Fish(1, "测试稀有鱼", 4, 100, 10, 10)
-        bait = SimpleNamespace(
-            bait_id=9,
-            duration_minutes=0,
-            quantity_modifier=2.0,
-            rare_chance_modifier=0.0,
-            success_rate_modifier=0.0,
-            garbage_reduction_modifier=None,
-            value_modifier=1.0,
-        )
+        bait = Bait(9, "数量饵", 3, quantity_modifier=2.0)
         card = {
             "tier": "silver",
             "effects": [{"id": "C05", "params": {"price_1_5": 0.5, "price_6_8": 0.3}}],

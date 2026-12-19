@@ -2,6 +2,8 @@ import os
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.core.message.components import At
 from ..draw.utils import run_in_thread, async_save_image
+from ..core.database.bait_supplies import BAIT_SHOP_NAME, BAIT_SUPPLY_CATEGORY
+from ..core.utils import get_today
 from ..utils import to_percentage, format_rarity_display, parse_amount
 from .display_format import equipment_message, equipment_pages
 from typing import TYPE_CHECKING
@@ -273,25 +275,71 @@ async def rod(plugin: "FishingPlugin", event: AstrMessageEvent):
 
 
 async def bait(plugin: "FishingPlugin", event: AstrMessageEvent):
-    """查看用户鱼饵信息"""
+    """查看当前鱼饵、库存和在售补给，或停用日常用饵。"""
     user_id = plugin._get_effective_user_id(event)
-    bait_info = plugin.inventory_service.get_user_bait_inventory(user_id)
-    if bait_info and bait_info["baits"]:
-        # 构造输出信息,附带emoji
-        message = "【🐟 鱼饵】：\n"
+    args = event.message_str.split()[1:]
+    if args == ["停用"]:
+        result = plugin.inventory_service.use_bait(user_id, None)
+        yield event.plain_result(result["message"])
+        return
+    if args:
+        yield event.plain_result("用法：/鱼饵 或 /鱼饵 停用")
+        return
+    user = plugin.user_repo.get_by_id(user_id)
+    if not user:
+        yield event.plain_result("请先使用 /注册 命令注册。")
+        return
 
-        for bait in bait_info["baits"]:
-            bait_id = int(bait.get("bait_id", 0) or 0)
-            bcode = f"B{bait_id}" if bait_id else "B0"
-            message += f" - {bait['name']} x {bait['quantity']} (稀有度: {format_rarity_display(bait['rarity'])}) 编号：{bcode}\n"
-            if bait["duration_minutes"] > 0:
-                message += f"   - 持续时间: {bait['duration_minutes']} 分钟\n"
-            if bait["effect_description"]:
-                message += f"   - 效果: {bait['effect_description']}\n"
-            message += "\n"
-        yield event.plain_result(message)
+    stock = plugin.inventory_service.get_user_bait_inventory(user_id)["baits"]
+    current = plugin.item_template_repo.get_bait_by_id(user.current_bait_id) if user.current_bait_id else None
+    equipped = plugin.inventory_repo.get_user_equipped_rod(user_id)
+    rod = plugin.item_template_repo.get_rod_by_id(equipped.rod_id) if equipped else None
+    rod_rarity = rod.rarity if rod else 0
+    zone = plugin.inventory_repo.get_zone_by_id(user.fishing_zone_id)
+    quota = zone.rare_fish_quota_per_cycle if zone.rare_fish_quota_per_cycle is not None else zone.daily_rare_fish_quota
+    caught = zone.rare_fish_caught_this_cycle if zone.rare_fish_caught_this_cycle is not None else zone.rare_fish_caught_today
+    lines = ["【🪱 鱼饵】", f"已选择：{current.name if current else '无'}"]
+    if current:
+        if current.manual_only:
+            lines.append(f"这款饵仅限手钓：/钓鱼 B{current.bait_id}")
+        if not any(b["bait_id"] == current.bait_id for b in stock):
+            lines.append("常用饵库存为 0，补货后自动恢复；已启动的限时效果持续到期。")
+        if current.required_rod_rarity > rod_rarity:
+            lines.append(f"当前鱼竿不足 {current.required_rod_rarity} 星，常用饵暂不生效。")
+        if current.requires_rare_quota and caught >= quota:
+            lines.append("本区稀有配额已用完，活虾留待下个周期。")
+    if user.current_bait_id is None:
+        lines.append("自动用饵已关闭，先用 /使用 B编号 开启。")
     else:
-        yield event.plain_result("🐟 你还没有鱼饵，快去商店购买或抽奖获得吧！")
+        lines.append("顺序：已生效的限时饵 → 首选消耗饵 → 其他可用消耗饵（低星、低编号优先） → 拟饵。")
+        lines.append("手钓点名的稀有饵保留，无饵可用时继续钓鱼。")
+        lines.append("拟饵兜底优先用大师拟饵（需 3 星鱼竿），其次用亮片拟饵。")
+    summary = plugin.user_repo.get_auto_bait_summary(user_id, get_today().isoformat())
+    if summary["casts"]:
+        lines.append(f"今日挂机 {summary['casts']} 竿 · 带饵 {summary['bait_casts']} 竿 · 耗饵 {summary['used']} 枚")
+    for item in stock:
+        mode = "可重复使用" if not item["is_consumable"] else "一次性"
+        if item["is_consumable"] and item["duration_minutes"]:
+            mode = f"持续 {item['duration_minutes']} 分钟"
+        if item["manual_only"]:
+            mode += " · 仅手钓点名"
+        requirement = f" · 需 {item['required_rod_rarity']} 星竿" if item["required_rod_rarity"] else ""
+        lines.append(f"B{item['bait_id']} {item['name']} ×{item['quantity']} · {mode}{requirement}")
+        if item["effect_description"]:
+            lines.append(f"  {item['effect_description']}")
+    lines.extend(("", "常用 /使用 B编号 · 单竿 /钓鱼 B编号 · 停用 /鱼饵 停用"))
+
+    shops = plugin.shop_service.get_shops().get("shops", [])
+    shop = next((shop for shop in shops if shop["name"] == BAIT_SHOP_NAME), None)
+    if shop:
+        shop_id = shop["shop_id"]
+        for product in plugin.shop_service.get_shop_details(shop_id).get("items", []):
+            item, costs, rewards = product["item"], product["costs"], product["rewards"]
+            if (item["category"] == BAIT_SUPPLY_CATEGORY and len(costs) == len(rewards) == 1
+                    and costs[0]["cost_type"] == "coins" and rewards[0]["reward_type"] == "bait"):
+                lines.append(f"{item['name']} ×{rewards[0]['reward_quantity']} · {costs[0]['cost_amount']:,} 金币"
+                             f" · /商店购买 {shop_id} {item['item_id']}")
+    yield event.plain_result("\n".join(lines))
 
 
 async def items(plugin: "FishingPlugin", event: AstrMessageEvent):

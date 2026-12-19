@@ -19,7 +19,7 @@ if "astrbot.api" not in sys.modules:
     api.logger = logging.getLogger(__name__)
     astrbot.api = sys.modules["astrbot.api"] = api
 
-from core.domain.models import FishingRecord, GachaPool, GachaPoolItem, Item, Rod, User
+from core.domain.models import Bait, FishingRecord, GachaPool, GachaPoolItem, Item, Rod, User
 from core.repositories.sqlite_gacha_repo import SqliteGachaRepository
 from core.repositories.sqlite_bank_repo import SqliteBankRepository
 from core.repositories.sqlite_inventory_repo import SqliteInventoryRepository
@@ -288,9 +288,7 @@ class PlayerTransactionTests(unittest.TestCase):
             UPDATE users SET current_bait_id=1, equipped_rod_instance_id=1, fish_pond_capacity=1
             WHERE user_id='sender';
         """)
-        bait = types.SimpleNamespace(bait_id=1, duration_minutes=0, quantity_modifier=1,
-                    rare_chance_modifier=0, success_rate_modifier=0, garbage_reduction_modifier=0,
-                    value_modifier=1)
+        bait = Bait(1, "测试饵", 1)
         fish = Fish(1, "测试鱼", 4, 20, 10, 10)
         service, _, _, _ = make_service(None, [fish], [0, 0, 0, 1], bait=bait)
         service.user_repo = self.repo
@@ -308,7 +306,8 @@ class PlayerTransactionTests(unittest.TestCase):
 
     def test_fishing_rolls_back_bait_eviction_quota_gear_logs_and_balance_together(self):
         service = self._fishing_service()
-        for table, operation in (("fishing_records", "INSERT"), ("achievement_counters", "INSERT"),
+        for table, operation in (("user_bait_inventory", "INSERT"), ("fishing_records", "INSERT"),
+                                 ("achievement_counters", "INSERT"),
                                  ("users", "UPDATE OF coins")):
             with self.subTest(table=table):
                 self.conn.execute(f"""CREATE TRIGGER reject_fishing BEFORE {operation} ON {table}
@@ -337,7 +336,7 @@ class PlayerTransactionTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT total_caught FROM user_fish_stats").fetchone()[0], 1)
         self.assertEqual(self.conn.execute("SELECT value FROM achievement_counters WHERE metric='fest_fish_catch:1'").fetchone()[0], 1)
 
-    def test_empty_fishing_keeps_cost_and_bait_without_catch_or_gear_damage(self):
+    def test_empty_fishing_keeps_stock_and_charges_cast_fee(self):
         service = self._fishing_service()
         with patch("core.services.fishing_service.random.random", return_value=0.99):
             self.assertFalse(service.go_fish("sender")["success"])
@@ -345,9 +344,34 @@ class PlayerTransactionTests(unittest.TestCase):
         self.assertEqual(user.coins, 90)
         self.assertIsNotNone(user.last_fishing_time)
         self.assertEqual(user.total_fishing_count, 0)
-        self.assertEqual(self.conn.execute("SELECT quantity FROM user_bait_inventory").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT quantity FROM user_bait_inventory").fetchone()[0], 2)
         self.assertEqual(self.conn.execute("SELECT current_durability FROM user_rods").fetchone()[0], 1)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM fishing_records").fetchone()[0], 0)
+
+    def test_manual_and_auto_casts_cannot_both_consume_last_bait(self):
+        service = self._fishing_service()
+        with self.conn:
+            self.conn.execute("UPDATE user_bait_inventory SET quantity=1")
+        ready = Barrier(2, timeout=5)
+
+        def cast(automatic):
+            try:
+                ready.wait()
+                return service.go_fish("sender", automatic=automatic)
+            finally:
+                service.inventory_repo._connection_manager.close_connection()
+                repositories = (self.repo, service.log_repo, service.achievement_service.achievement_repo)
+                for repository in repositories:
+                    connection = getattr(repository._local, "connection", None)
+                    if connection is not None:
+                        connection.close()
+
+        with patch("core.services.fishing_service.random.random", return_value=0.5):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                outcomes = list(executor.map(cast, (False, True)))
+        self.assertTrue(all(outcome["success"] for outcome in outcomes))
+        self.assertEqual(sum((outcome["bait"] or {}).get("consumed", 0) for outcome in outcomes), 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM user_bait_inventory").fetchone()[0], 0)
 
     def _checkin_service(self):
         self.conn.execute("CREATE TABLE check_ins (user_id TEXT, check_in_date TEXT, PRIMARY KEY(user_id, check_in_date))")

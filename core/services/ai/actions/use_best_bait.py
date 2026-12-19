@@ -13,10 +13,19 @@ class UseBestBaitAction(AIAction):
     def _execute(self, ctx: AIContext) -> None:
         ai_user = ctx.ai_user
 
-        # 1. 检查当前鱼饵是否仍有效
-        if ai_user.current_bait_id is not None:
+        bait_result = ctx.inventory_service.get_user_bait_inventory(ctx.ai_user_id)
+        baits = bait_result.get("baits", [])
+        if not baits:
+            return
+
+        choices = [bait for bait in baits if not bait.get("manual_only")]
+        if any(bait["bait_id"] == ai_user.current_bait_id for bait in choices):
+            return
+
+        # 限时饵已扣库存时，保留本次有效期。
+        if ai_user.active_timed_bait_id is not None:
             bait_template = ctx.item_template_repo.get_bait_by_id(
-                ai_user.current_bait_id
+                ai_user.active_timed_bait_id
             )
             if bait_template:
                 duration = bait_template.duration_minutes
@@ -24,18 +33,13 @@ class UseBestBaitAction(AIAction):
                     # 持续时间鱼饵：仍在有效期
                     if (get_now() - ai_user.bait_start_time).total_seconds() < duration * 60:
                         return
-                elif duration == 0:
-                    # 一次性鱼饵：依赖 go_fish 用完后自动清空
-                    return
-
-        # 2. 从背包挑稀有度最高的鱼饵
-        bait_result = ctx.inventory_service.get_user_bait_inventory(ctx.ai_user_id)
-        baits = bait_result.get("baits", [])
-        if not baits:
+        rod = ctx.inventory_repo.get_user_equipped_rod(ctx.ai_user_id)
+        template = ctx.item_template_repo.get_rod_by_id(rod.rod_id) if rod else None
+        rarity = template.rarity if template else 0
+        choices = [bait for bait in choices if bait.get("required_rod_rarity", 0) <= rarity]
+        if not choices:
             return
-
-        baits.sort(key=lambda b: -b.get("rarity", 0))
-        best_bait = baits[0]
+        best_bait = min(choices, key=lambda bait: (bait.get("is_consumable", True), -bait.get("rarity", 0)))
         use_result = ctx.inventory_service.use_bait(ctx.ai_user_id, best_bait["bait_id"])
         if use_result.get("success"):
             logger.info(

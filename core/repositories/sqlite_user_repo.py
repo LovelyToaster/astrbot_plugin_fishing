@@ -21,6 +21,7 @@ class SqliteUserRepository(AbstractUserRepository):
         self.statistics_repo = statistics_repo
         self._local = threading.local()
         self.daily_activity_enabled = False
+        self.bait_stats_enabled = False
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "connection", None)
@@ -74,6 +75,8 @@ class SqliteUserRepository(AbstractUserRepository):
             current_title_id=row["current_title_id"],
             current_bait_id=row["current_bait_id"],
             bait_start_time=parse_datetime(row["bait_start_time"]),
+            fallback_bait_id=row["fallback_bait_id"] if "fallback_bait_id" in row_keys else None,
+            active_timed_bait_id=row["active_timed_bait_id"] if "active_timed_bait_id" in row_keys else None,
 
             max_wipe_bomb_multiplier=row["max_wipe_bomb_multiplier"] if "max_wipe_bomb_multiplier" in row_keys else 0.0,
             min_wipe_bomb_multiplier=row["min_wipe_bomb_multiplier"] if "min_wipe_bomb_multiplier" in row_keys else None,
@@ -222,7 +225,7 @@ class SqliteUserRepository(AbstractUserRepository):
         ):
             raise ValueError("钓鱼余额结算失败")
         counters = ("total_fishing_count", "total_weight_caught", "total_coins_earned")
-        states = ("fishing_zone_id", "current_bait_id", "bait_start_time",
+        states = ("fishing_zone_id", "current_bait_id", "bait_start_time", "active_timed_bait_id",
                   "equipped_rod_instance_id", "equipped_accessory_instance_id", "last_fishing_time")
         clauses, values = [], []
         for name in counters:
@@ -241,6 +244,42 @@ class SqliteUserRepository(AbstractUserRepository):
             from ..services.daily_activity_service import record_event
             from ..utils import get_today
             record_event(conn, before.user_id, get_today().isoformat(), "fishing", uuid4().hex)
+
+    def record_bait_cast(self, conn, user: User, result: Dict[str, Any], automatic: bool) -> None:
+        bait = result.get("bait") or {}
+        fish = result.get("fish") or {}
+        value = fish.get("value", 0)
+        premium = fish.get("sell_currency") == "premium"
+        conn.execute("""
+            INSERT INTO fishing_bait_daily
+                (day, user_id, zone_id, automatic, bait_id, casts, catches, used, fee, coins_value, premium_value)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(day, user_id, zone_id, automatic, bait_id) DO UPDATE SET
+                casts = casts + 1, catches = catches + excluded.catches,
+                used = used + excluded.used, fee = fee + excluded.fee,
+                coins_value = coins_value + excluded.coins_value,
+                premium_value = premium_value + excluded.premium_value
+        """, (user.last_fishing_time.date().isoformat(), user.user_id, user.fishing_zone_id,
+              int(automatic), bait.get("bait_id", 0), fish.get("catches", 0), bait.get("consumed", 0),
+              result["cast_paid"], 0 if premium else value, value if premium else 0))
+
+    def get_auto_bait_summary(self, user_id: str, day: str) -> Dict[str, int]:
+        row = self._get_connection().execute("""
+            SELECT COALESCE(SUM(casts), 0) AS casts,
+                   COALESCE(SUM(CASE WHEN bait_id > 0 THEN casts ELSE 0 END), 0) AS bait_casts,
+                   COALESCE(SUM(used), 0) AS used
+            FROM fishing_bait_daily WHERE day = ? AND user_id = ? AND automatic = 1
+        """, (day, user_id)).fetchone()
+        return dict(row)
+
+    def record_bait_selection(self, conn, user: User, bait_id: int, day: str) -> None:
+        conn.execute("""
+            INSERT INTO fishing_bait_daily
+                (day, user_id, zone_id, automatic, bait_id, casts, catches, used, fee, coins_value, premium_value, selections)
+            VALUES (?, ?, ?, 0, ?, 0, 0, 0, 0, 0, 0, 1)
+            ON CONFLICT(day, user_id, zone_id, automatic, bait_id) DO UPDATE SET
+                selections = selections + 1
+        """, (day, user.user_id, user.fishing_zone_id or 0, bait_id))
 
     def update_nickname(self, user_id: str, nickname: str) -> bool:
         with self.write_transaction() as conn:
@@ -269,7 +308,7 @@ class SqliteUserRepository(AbstractUserRepository):
             "nickname", "coins", "premium_currency", "total_fishing_count",
             "total_weight_caught", "total_coins_earned", "consecutive_login_days",
             "last_sicbo_time", "wipe_bomb_forecast", "last_steal_time", "aquarium_capacity", "showcase_signature", "exchange_account_status", "is_ai",
-            "current_title_id", "current_bait_id", "bait_start_time",
+            "current_title_id", "current_bait_id", "bait_start_time", "fallback_bait_id", "active_timed_bait_id",
             "equipped_rod_instance_id", "equipped_accessory_instance_id",
             "fish_pond_capacity", "fishing_zone_id", "auto_fishing_enabled", "last_fishing_time",
         }

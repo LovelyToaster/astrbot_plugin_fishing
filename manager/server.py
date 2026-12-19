@@ -485,7 +485,9 @@ async def manage_baits():
 async def add_bait():
     form = await request.form
     item_template_service = current_app.config["ITEM_TEMPLATE_SERVICE"]
-    item_template_service.add_bait_template(form.to_dict())
+    data = form.to_dict()
+    data["is_consumable"] = "is_consumable" in form
+    item_template_service.add_bait_template(data)
     await flash("鱼饵添加成功！", "success")
     return redirect(url_for("admin_bp.manage_baits"))
 
@@ -495,7 +497,9 @@ async def add_bait():
 async def edit_bait(bait_id):
     form = await request.form
     item_template_service = current_app.config["ITEM_TEMPLATE_SERVICE"]
-    item_template_service.update_bait_template(bait_id, form.to_dict())
+    data = form.to_dict()
+    data["is_consumable"] = "is_consumable" in form
+    item_template_service.update_bait_template(bait_id, data)
     await flash(f"鱼饵ID {bait_id} 更新成功！", "success")
     return redirect(url_for("admin_bp.manage_baits"))
 
