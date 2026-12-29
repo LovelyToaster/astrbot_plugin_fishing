@@ -110,6 +110,13 @@ class SqliteGachaRepository(AbstractGachaRepository):
     # --- Admin Panel CRUD Methods ---
 
     # Pool CRUD
+    def update_pool_price(self, pool_id, coins, premium, *, conn=None):
+        with write_connection(self._get_connection, conn) as conn:
+            conn.execute(
+                "UPDATE gacha_pools SET cost_coins = ?, cost_premium_currency = ? WHERE gacha_pool_id = ?",
+                (coins, premium, pool_id),
+            )
+
     def add_pool_template(self, data: Dict[str, Any]) -> None:
         """后台添加一个新抽卡池"""
         with self._get_connection() as conn:
@@ -227,7 +234,7 @@ class SqliteGachaRepository(AbstractGachaRepository):
             ))
             conn.commit()
 
-    def update_pool_item(self, item_pool_id: int, data: Dict[str, Any]) -> None:
+    def update_pool_item(self, item_pool_id: int, data: Dict[str, Any], *, conn=None) -> None:
         """后台更新一个抽卡池物品的信息，支持部分更新"""
         if not data:
             return
@@ -263,7 +270,7 @@ class SqliteGachaRepository(AbstractGachaRepository):
         set_clause = ", ".join(updates)
         query = f"UPDATE gacha_pool_items SET {set_clause} WHERE gacha_pool_item_id = ?"
 
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             current = cursor.execute(
                 "SELECT item_type, item_id, weight FROM gacha_pool_items WHERE gacha_pool_item_id = ?",
@@ -312,7 +319,6 @@ class SqliteGachaRepository(AbstractGachaRepository):
                     "DELETE FROM user_gacha_up WHERE up_pool_item_id = ?",
                     (int(item_pool_id),),
                 )
-            conn.commit()
 
     def delete_pool_item(self, item_pool_id: int) -> None:
         """后台删除一个抽卡池物品"""

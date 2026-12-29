@@ -55,22 +55,27 @@ class RefactorMigrationTests(unittest.TestCase):
 
     def test_77_upgrade_preserves_old_rows_and_repeated_upgrade_is_stable(self):
         self.prepare_old_save(77)
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("INSERT INTO festival_events (event_key, name) VALUES ('legacy', '旧活动')")
         before = self.snapshot()
         self.upgrade()
         after = self.snapshot()
         for table, rows in before.items():
             if table == "users":
                 rows = [(*row, None, None) for row in rows]
+            if table == "festival_events":
+                rows = [(*row, 0) for row in rows]
             self.assertEqual(after[table], rows, table)
         self.assertEqual(after["scheduled_report_deliveries"], [])
         self.assertEqual(after["slot_game_state"], [])
         self.assertEqual(after["birthday_schedules"], [])
         self.assertEqual(after["birthday_profiles"], [])
         self.assertEqual(after["birthday_reward_ledger"], [])
+        self.assertEqual(after["admin_operation_changes"], [])
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 88)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 89)
             self.assertEqual(after["fishing_bait_daily"], [])
             self.assertEqual(after["hextech_stats"], [])
             self.assertEqual(after["hextech_stats_keys"], [])

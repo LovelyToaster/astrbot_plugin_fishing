@@ -802,10 +802,11 @@ class FestivalEvent:
     rarity_boost: float = 0.0
     coins_multiplier: float = 1.0
     created_at: Optional[datetime] = None
+    is_draft: bool = False
 
     def is_active(self, now: Optional[datetime] = None) -> bool:
         """判断活动在指定时间是否处于开启状态"""
-        if not self.is_enabled:
+        if self.is_draft or not self.is_enabled:
             return False
         from ..utils import get_now, as_game_time
         check_now = as_game_time(now if now is not None else get_now(), naive=True)
@@ -832,6 +833,7 @@ class FestivalEvent:
             "description": self.description,
             "is_enabled": self.is_enabled,
             "is_currently_active": self.is_currently_active(),
+            "is_draft": self.is_draft,
             "start_time": self.start_time.strftime("%Y-%m-%d %H:%M:%S") if self.start_time else None,
             "end_time": self.end_time.strftime("%Y-%m-%d %H:%M:%S") if self.end_time else None,
             "event_zone_id": self.event_zone_id,

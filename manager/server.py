@@ -42,6 +42,9 @@ def create_app(secret_key: str, services: Dict[str, Any]):
         app.config[service_name.upper()] = service_instance
 
     app.register_blueprint(admin_bp, url_prefix="/admin")
+    if services.get("admin_operations_service") and services.get("admin_operations_credentials"):
+        from .operations_api import register_operations_api
+        register_operations_api(app)
 
     @app.route("/")
     def root():
@@ -56,6 +59,8 @@ def create_app(secret_key: str, services: Dict[str, Any]):
     # 添加全局错误处理器
     @app.errorhandler(404)
     async def handle_404_error(error):
+        if request.path.startswith("/admin/api/v1/") and services.get("admin_operations_credentials"):
+            return jsonify(error={"code": "not_found", "message": "接口不存在。"}), 404
         # 只对非静态资源记录404错误
         if not request.path.startswith('/admin/static/') and request.path != '/favicon.ico':
             logger.error(f"404 Not Found: {request.url} - {request.method}")
@@ -74,6 +79,15 @@ def create_app(secret_key: str, services: Dict[str, Any]):
         if request.path.startswith('/admin/market/') and request.method in ['POST', 'PUT', 'DELETE']:
             return {"success": False, "message": "服务器内部错误"}, 500
         return "Internal Server Error", 500
+
+    @app.errorhandler(405)
+    async def handle_405_error(error):
+        if request.path.startswith("/admin/api/v1/") and services.get("admin_operations_credentials"):
+            response = jsonify(error={"code": "method_not_allowed", "message": "接口不支持该 HTTP 方法。"})
+            if error.valid_methods:
+                response.headers["Allow"] = ", ".join(error.valid_methods)
+            return response, 405
+        return error
     
     return app
 
@@ -2020,19 +2034,13 @@ async def save_event():
                 event = festival_service.get_event_by_id(res["event_id"])
                 fish_ids = festival_service.get_event_fish_ids(event.event_id)
                 fishes = [festival_service.item_template_repo.get_fish_by_id(fid) for fid in fish_ids]
-                warnings = []
-                for zone in zone_service.get_all_zones():
-                    if event.global_drop_zones and zone["id"] not in event.global_drop_zones:
-                        continue
-                    strategy = zone_service.get_strategy(zone["id"])
-                    distribution = strategy.get_fish_rarity_distribution(None)
-                    unavailable = [f.name for f in fishes if f and
-                                   (f.rarity > len(distribution) or distribution[f.rarity - 1] <= 0)]
-                    if unavailable:
-                        warnings.append(f"{zone['name']}无法钓到：{'、'.join(unavailable)}，该海域对应星级的概率为零。")
-                    if any(f and f.rarity >= 4 for f in fishes) and (zone.get("rare_fish_quota_per_cycle") or 0) <= 0:
-                        warnings.append(f"{zone['name']}没有稀有鱼配额，四星及以上活动鱼通常无法钓到。")
-                res["warnings"] = warnings
+                zones = [
+                    zone for zone in zone_service.get_all_zones()
+                    if not event.global_drop_zones or zone["id"] in event.global_drop_zones
+                ]
+                res["warnings"] = festival_service.check_zone_availability(
+                    zones, [{"name": fish.name, "rarity": fish.rarity} for fish in fishes if fish],
+                )
             except Exception:
                 logger.warning("活动已保存，但无法检查海域鱼池", exc_info=True)
                 res["warnings"] = ["活动已保存，暂时无法检查海域鱼池，请检查各海域的星级概率。"]

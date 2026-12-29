@@ -1,4 +1,6 @@
 import asyncio
+import os
+from pathlib import Path
 from hypercorn.config import Config
 from hypercorn.asyncio import serve
 
@@ -9,6 +11,8 @@ from astrbot.api.message_components import At, Node, Plain
 
 from ..utils import parse_target_user_id, _is_port_available, parse_amount
 from ..manager.server import create_app
+from ..manager.operations_api import load_operations_credentials
+from ..core.services.admin_operations_service import AdminOperationsService
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -321,46 +325,90 @@ async def deduct_coins(plugin: "FishingPlugin", event: AstrMessageEvent):
         yield event.plain_result("❌ 出错啦！请稍后再试。")
 
 
+def _operations_file(plugin: "FishingPlugin") -> Path:
+    return Path(plugin.data_dir) / "fishing_admin_credentials.json"
+
+
+def _operations_credentials(path: Path, *, file_only=False):
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None if file_only else os.environ.get("FISHING_ADMIN_API_CREDENTIALS")
+    except (OSError, UnicodeError):
+        logger.warning("无法读取运营 API 凭据文件。")
+        return {}
+    try:
+        return load_operations_credentials(raw)
+    except ValueError as error:
+        logger.warning(f"运营 API 配置无效，运营接口未启用：{error}")
+        return {}
+
+
+async def _start_admin_server(plugin: "FishingPlugin", credentials, *, host):
+    if not await _is_port_available(plugin.port):
+        raise RuntimeError(f"端口 {plugin.port} 已被占用")
+    services_to_inject = {
+        "item_template_service": plugin.item_template_service,
+        "user_service": plugin.user_service,
+        "market_service": plugin.market_service,
+        "fishing_zone_service": plugin.fishing_zone_service,
+        "shop_service": plugin.shop_service,
+        "stock_service": plugin.stock_service,
+        "festival_event_service": getattr(plugin, "festival_event_service", None),
+        "achievement_service": getattr(plugin, "achievement_service", None),
+        "hextech_service": getattr(plugin, "hextech_service", None),
+        "birthday_service": getattr(plugin, "birthday_service", None),
+    }
+    if credentials:
+        services_to_inject["admin_operations_credentials"] = credentials
+        services_to_inject["admin_operations_service"] = AdminOperationsService(
+            plugin.db_manager.db_path, plugin.item_template_service, plugin.gacha_service,
+            plugin.festival_event_service, plugin.fishing_zone_service,
+        )
+    app = create_app(secret_key=plugin.secret_key, services=services_to_inject)
+    config = Config()
+    config.bind = [f"{host}:{plugin.port}"]
+    task = asyncio.create_task(serve(app, config))
+    plugin.web_admin_task = task
+    try:
+        for _ in range(10):
+            if task.done():
+                await task
+                raise RuntimeError("后台进程提前退出")
+            if await plugin._check_port_active():
+                return
+            await asyncio.sleep(0.5)
+        raise TimeoutError("后台服务启动超时")
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        plugin.web_admin_task = None
+        raise
+
+
+async def autostart_operations_admin(plugin: "FishingPlugin"):
+    credentials = _operations_credentials(_operations_file(plugin), file_only=True)
+    if credentials:
+        try:
+            await _start_admin_server(plugin, credentials, host="127.0.0.1")
+            logger.info(f"钓鱼运营 API 已启动，监听 127.0.0.1:{plugin.port}。")
+        except Exception:
+            logger.error("启动钓鱼运营 API 失败。", exc_info=True)
+
+
 async def start_admin(plugin: "FishingPlugin", event: AstrMessageEvent):
     if plugin.web_admin_task and not plugin.web_admin_task.done():
         yield event.plain_result("❌ 钓鱼后台管理已经在运行中")
         return
     yield event.plain_result("🔄 正在启动钓鱼插件Web管理后台...")
-
-    if not await _is_port_available(plugin.port):
-        yield event.plain_result(f"❌ 端口 {plugin.port} 已被占用，请更换端口后重试")
-        return
-
     try:
-        services_to_inject = {
-            "item_template_service": plugin.item_template_service,
-            "user_service": plugin.user_service,
-            "market_service": plugin.market_service,
-            "fishing_zone_service": plugin.fishing_zone_service,
-            "shop_service": plugin.shop_service,
-            "stock_service": plugin.stock_service,
-            "festival_event_service": getattr(plugin, "festival_event_service", None),
-            "achievement_service": getattr(plugin, "achievement_service", None),
-            "hextech_service": getattr(plugin, "hextech_service", None),
-            "birthday_service": getattr(plugin, "birthday_service", None),
-        }
-        app = create_app(secret_key=plugin.secret_key, services=services_to_inject)
-        config = Config()
-        config.bind = [f"0.0.0.0:{plugin.port}"]
-        plugin.web_admin_task = asyncio.create_task(serve(app, config))
-
-        # 等待服务启动
-        for i in range(10):
-            if await plugin._check_port_active():
-                break
-            await asyncio.sleep(1)
-        else:
-            raise TimeoutError("⌛ 启动超时，请检查防火墙设置")
-
-        await asyncio.sleep(1)  # 等待服务启动
-
+        credentials_file = _operations_file(plugin)
+        credentials = _operations_credentials(credentials_file)
+        host = "127.0.0.1" if credentials and credentials_file.is_file() else "0.0.0.0"
+        await _start_admin_server(plugin, credentials, host=host)
         yield event.plain_result(
-            f"✅ 钓鱼后台已启动！\n🔗请访问 http://localhost:{plugin.port}/admin\n🔑 密钥请到配置文件中查看\n\n⚠️ 重要提示：\n• 如需公网访问，请自行配置端口转发和防火墙规则\n• 确保端口 {plugin.port} 已开放并映射到公网IP\n• 建议使用反向代理（如Nginx）增强安全性"
+            f"✅ 钓鱼后台已启动！\n🔗 http://localhost:{plugin.port}/admin\n"
+            f"监听地址：{host}:{plugin.port}。网页登录密钥请到配置文件中查看。"
         )
     except Exception as e:
         logger.error(f"启动后台失败: {e}", exc_info=True)

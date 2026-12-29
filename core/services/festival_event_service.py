@@ -52,11 +52,9 @@ class FestivalEventService:
         with self._lock:
             if self._events_cache is not None and (now_ts - self._cache_ts) < self._cache_ttl:
                 return list(self._events_cache)
-        events = self.festival_repo.get_all_events()
-        with self._lock:
-            self._events_cache = events
+            self._events_cache = self.festival_repo.get_all_events()
             self._cache_ts = now_ts
-        return list(events)
+            return list(self._events_cache)
 
     def get_event_by_id(self, event_id: int) -> Optional[FestivalEvent]:
         for ev in self.get_all_events():
@@ -85,7 +83,7 @@ class FestivalEventService:
 
     def get_event_fish_ids(self, event_id: int) -> Set[int]:
         event = self.get_event_by_id(event_id)
-        if not event:
+        if not event or event.is_draft:
             return set()
         ids = set(event.global_drop_fish_ids if event.global_drop_enabled else [])
         if self.item_template_repo is not None:
@@ -101,7 +99,8 @@ class FestivalEventService:
         """
         check_now = self._now(now)
         bound_events = [
-            ev for ev in self.get_all_events() if ev.event_zone_id is not None and int(ev.event_zone_id) == int(zone_id)
+            ev for ev in self.get_all_events()
+            if not ev.is_draft and ev.event_zone_id is not None and int(ev.event_zone_id) == int(zone_id)
         ]
         if not bound_events:
             return False, ""
@@ -186,16 +185,33 @@ class FestivalEventService:
     # 后台管理 CRUD（活动 & 动态节日成就）
     # ==========================================================
 
+    def check_zone_availability(self, zones, fishes):
+        warnings = []
+        if not fishes:
+            return warnings
+        for zone in zones:
+            strategy = self.fishing_zone_service.get_strategy(zone["id"])
+            distribution = strategy.get_fish_rarity_distribution(None) if strategy else []
+            unavailable = [
+                fish["name"] for fish in fishes
+                if not 1 <= fish["rarity"] <= len(distribution) or distribution[fish["rarity"] - 1] <= 0
+            ]
+            if unavailable:
+                warnings.append(f"{zone['name']}无法钓到：{'、'.join(unavailable)}，对应星级的概率为零。")
+            if any(fish["rarity"] >= 4 for fish in fishes) and (zone.get("rare_fish_quota_per_cycle") or 0) <= 0:
+                warnings.append(f"{zone['name']}没有稀有鱼配额，四星及以上活动鱼通常无法钓到。")
+            if not zone["is_active"]:
+                warnings.append(f"{zone['name']}当前未启用。")
+        return warnings
+
     def create_event(self, data: Dict[str, Any]) -> int:
         new_id = self.festival_repo.create_event(data)
-        self.invalidate_cache()
-        self._notify_achievement_reload()
+        self.refresh_after_change()
         return new_id
 
     def update_event(self, event_id: int, data: Dict[str, Any]) -> None:
         self.festival_repo.update_event(event_id, data)
-        self.invalidate_cache()
-        self._notify_achievement_reload()
+        self.refresh_after_change()
 
     def save_event(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """统一保存活动（新建或更新）"""
@@ -208,17 +224,23 @@ class FestivalEventService:
             return {"success": True, "event_id": int(event_id), "message": "节日活动更新成功！"}
 
     def toggle_event(self, event_id: int, is_enabled: bool) -> Dict[str, Any]:
-        self.festival_repo.toggle_event(event_id, is_enabled)
-        self.invalidate_cache()
-        self._notify_achievement_reload()
+        event = self.get_event_by_id(event_id)
+        if is_enabled and event and event.is_draft:
+            self.festival_repo.toggle_event(event_id, True, publish_draft=True)
+        else:
+            self.festival_repo.toggle_event(event_id, is_enabled)
+        self.refresh_after_change()
         state_str = "开启" if is_enabled else "关闭"
         return {"success": True, "event_id": event_id, "is_enabled": is_enabled, "message": f"节日活动已{state_str}！"}
 
     def delete_event(self, event_id: int) -> Dict[str, Any]:
         self.festival_repo.delete_event(event_id)
-        self.invalidate_cache()
-        self._notify_achievement_reload()
+        self.refresh_after_change()
         return {"success": True, "event_id": event_id, "message": "节日活动已删除！"}
+
+    def refresh_after_change(self, *, raise_on_error=False):
+        self.invalidate_cache()
+        self._notify_achievement_reload(raise_on_error=raise_on_error)
 
     def get_all_festival_achievements(
         self, include_disabled: bool = False
@@ -266,11 +288,13 @@ class FestivalEventService:
         self._notify_achievement_reload()
         return {"success": True, "achievement_id": achievement_id, "message": "节日成就已删除！"}
 
-    def _notify_achievement_reload(self) -> None:
+    def _notify_achievement_reload(self, *, raise_on_error=False) -> None:
         if self.achievement_service and hasattr(
             self.achievement_service, "reload_dynamic_achievements"
         ):
             try:
                 self.achievement_service.reload_dynamic_achievements()
             except Exception as e:
+                if raise_on_error:
+                    raise
                 logger.error(f"[FestivalEventService] 重载动态节日成就失败: {e}")

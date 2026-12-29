@@ -211,7 +211,7 @@ class ItemTemplateService:
             return self.item_template_repo.get_title_by_id(item.item_id)
         return None
 
-    def _reconcile_gacha_ups(self):
+    def _reconcile_gacha_ups(self, *, only_pool_id=None, raise_on_error=False):
         """Invalidate saved choices made invalid by a catalog/template edit."""
         get_choices = getattr(self.gacha_repo, "get_all_user_up_choices", None)
         invalidate_choice = getattr(self.gacha_repo, "invalidate_user_up", None)
@@ -219,11 +219,14 @@ class ItemTemplateService:
         if not callable(get_choices) or not (callable(invalidate_choice) or callable(delete_choice)):
             return
         try:
-            pools = {
-                int(pool.gacha_pool_id): pool for pool in self.gacha_repo.get_all_pools()
-            }
+            if only_pool_id is None:
+                pools = {int(pool.gacha_pool_id): pool for pool in self.gacha_repo.get_all_pools()}
+            else:
+                pools = {only_pool_id: self.gacha_repo.get_pool_by_id(only_pool_id)}
             for choice in get_choices():
                 pool_id = int(choice.gacha_pool_id)
+                if only_pool_id is not None and pool_id != only_pool_id:
+                    continue
                 pool = pools.get(pool_id)
                 reason = None
                 if pool is None:
@@ -265,4 +268,6 @@ class ItemTemplateService:
                         reason,
                     )
         except Exception as exc:
+            if raise_on_error:
+                raise
             logger.error("Could not reconcile personal gacha UP choices: %s", exc)

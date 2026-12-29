@@ -82,9 +82,11 @@
                                     <div class="form-check form-switch mb-0">
                                         <input class="form-check-input event-toggle-switch" type="checkbox"
                                                data-event-id="{{ ev.event_id }}"
-                                               {% if ev.is_enabled %}checked{% endif %}>
+                                               {% if ev.is_enabled and not ev.is_draft %}checked{% endif %}>
                                     </div>
-                                    {% if ev.is_currently_active %}
+                                    {% if ev.is_draft %}
+                                        <span class="badge bg-secondary">草稿</span>
+                                    {% elif ev.is_currently_active %}
                                         <span class="badge bg-success">🔥 进行中</span>
                                     {% elif ev.is_enabled %}
                                         <span class="badge bg-warning text-dark">⏳ 待开启/非时段</span>

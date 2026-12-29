@@ -1,4 +1,6 @@
 from ..database.connections import open_database_connection
+from ..database.connection_manager import write_connection
+from contextlib import nullcontext
 import json
 import sqlite3
 import threading
@@ -99,6 +101,7 @@ class SqliteFestivalRepository:
             rarity_boost=float(row["rarity_boost"] or 0.0),
             coins_multiplier=float(row["coins_multiplier"] or 1.0),
             created_at=_parse_datetime(row["created_at"]),
+            is_draft=bool(row["is_draft"]) if "is_draft" in row.keys() else False,
         )
 
     def _row_to_achievement(self, row: sqlite3.Row) -> Optional[FestivalAchievementSpec]:
@@ -133,8 +136,8 @@ class SqliteFestivalRepository:
             cursor.execute("SELECT * FROM festival_events ORDER BY start_time DESC, id DESC")
             return [self._row_to_event(row) for row in cursor.fetchall() if row]
 
-    def get_event_by_id(self, event_id: int) -> Optional[FestivalEvent]:
-        with self._get_connection() as conn:
+    def get_event_by_id(self, event_id: int, *, conn=None) -> Optional[FestivalEvent]:
+        with (nullcontext(conn) if conn is not None else self._get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM festival_events WHERE id = ?", (event_id,))
             return self._row_to_event(cursor.fetchone())
@@ -144,7 +147,7 @@ class SqliteFestivalRepository:
         events = self.get_all_events()
         return [ev for ev in events if ev.is_active(check_now)]
 
-    def create_event(self, data: Dict[str, Any]) -> int:
+    def create_event(self, data: Dict[str, Any], *, conn=None, draft=False) -> int:
         event_zone_id = data.get("event_zone_id")
         if event_zone_id in ("", None, 0, "0"):
             event_zone_id = None
@@ -166,7 +169,7 @@ class SqliteFestivalRepository:
             event_tag = event_key
         banner_text = str(data.get("banner_text") or "").strip()
 
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO festival_events (
@@ -193,10 +196,11 @@ class SqliteFestivalRepository:
                 float(data.get("coins_multiplier") or 1.0),
             ))
             new_id = int(cursor.lastrowid or 0)
-            conn.commit()
+            if draft:
+                cursor.execute("UPDATE festival_events SET is_draft = 1, is_enabled = 0 WHERE id = ?", (new_id,))
             return new_id
 
-    def update_event(self, event_id: int, data: Dict[str, Any]) -> None:
+    def update_event(self, event_id: int, data: Dict[str, Any], *, conn=None) -> None:
         event_zone_id = data.get("event_zone_id")
         if event_zone_id in ("", None, 0, "0"):
             event_zone_id = None
@@ -209,7 +213,7 @@ class SqliteFestivalRepository:
         event_tag = str(data.get("event_tag") or data.get("event_key") or "").strip()
         banner_text = str(data.get("banner_text") or "").strip()
 
-        with self._get_connection() as conn:
+        with write_connection(self._get_connection, conn) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE festival_events SET
@@ -237,16 +241,15 @@ class SqliteFestivalRepository:
                 float(data.get("coins_multiplier") or 1.0),
                 int(event_id),
             ))
-            conn.commit()
 
-    def toggle_event(self, event_id: int, is_enabled: bool) -> None:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
+    def toggle_event(self, event_id: int, is_enabled: bool, *, conn=None, publish_draft=False) -> None:
+        with write_connection(self._get_connection, conn) as conn:
+            conn.execute(
                 "UPDATE festival_events SET is_enabled = ? WHERE id = ?",
                 (1 if is_enabled else 0, int(event_id)),
             )
-            conn.commit()
+            if publish_draft and is_enabled:
+                conn.execute("UPDATE festival_events SET is_draft = 0 WHERE id = ?", (int(event_id),))
 
     def delete_event(self, event_id: int) -> None:
         with self._get_connection() as conn:

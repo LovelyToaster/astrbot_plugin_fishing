@@ -1,4 +1,5 @@
 from ..database.connections import open_database_connection
+from ..database.connection_manager import write_connection
 import sqlite3
 import threading
 from typing import Optional, List, Dict, Any
@@ -220,32 +221,31 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
         )
 
     # --- Fish Read Methods ---
-    def get_fish_by_id(self, fish_id: int) -> Optional[Fish]:
+    def get_fish_by_id(self, fish_id: int, *, conn=None) -> Optional[Fish]:
+        if conn is not None:
+            row = conn.execute("SELECT * FROM fish WHERE fish_id = ?", (fish_id,)).fetchone()
+            return self._row_to_fish(row)
         with self._cache_lock:
             if fish_id in self._fish_cache:
                 return self._fish_cache[fish_id]
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM fish WHERE fish_id = ?", (fish_id,))
-            fish = self._row_to_fish(cursor.fetchone())
-            if fish:
-                with self._cache_lock:
+            with self._get_connection() as conn:
+                row = conn.execute("SELECT * FROM fish WHERE fish_id = ?", (fish_id,)).fetchone()
+                fish = self._row_to_fish(row)
+                if fish:
                     self._fish_cache[fish_id] = fish
-            return fish
+                return fish
 
     def get_all_fish(self) -> List[Fish]:
         with self._cache_lock:
             if self._all_fish_cached:
                 return sorted(self._fish_cache.values(), key=lambda f: (f.rarity, f.base_value), reverse=True)
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM fish ORDER BY rarity DESC, base_value DESC")
-            fishes = [self._row_to_fish(row) for row in cursor.fetchall()]
-            with self._cache_lock:
+            with self._get_connection() as conn:
+                rows = conn.execute("SELECT * FROM fish ORDER BY rarity DESC, base_value DESC")
+                fishes = [self._row_to_fish(row) for row in rows]
                 for fish in fishes:
                     self._fish_cache[fish.fish_id] = fish
                 self._all_fish_cached = True
-            return fishes
+                return fishes
 
     def get_random_fish(self, rarity: Optional[int] = None, include_event_only: bool = False) -> Optional[Fish]:
         with self._get_connection() as conn:
@@ -514,6 +514,15 @@ class SqliteItemTemplateRepository(AbstractItemTemplateRepository):
                 WHERE fish_id = :fish_id
             """, params)
             conn.commit()
+        with self._cache_lock:
+            self._fish_cache.clear()
+            self._all_fish_cached = False
+
+    def update_fish_base_value(self, fish_id, base_value, *, conn):
+        with write_connection(self._get_connection, conn) as conn:
+            conn.execute("UPDATE fish SET base_value = ? WHERE fish_id = ?", (base_value, fish_id))
+
+    def invalidate_fish_cache(self):
         with self._cache_lock:
             self._fish_cache.clear()
             self._all_fish_cached = False

@@ -480,7 +480,7 @@ class FishingPlugin(Star):
         self.festival_event_service = FestivalEventService(
             self.festival_repo,
             self.item_template_repo,
-            self.inventory_repo,
+            fishing_zone_service=self.fishing_zone_service,
             achievement_service=self.achievement_service,
         )
         self.achievement_service.set_festival_event_service(self.festival_event_service)
@@ -1177,6 +1177,7 @@ class FishingPlugin(Star):
         self._main_loop = asyncio.get_running_loop()
         self.ai_player_service.broadcast.attach_timers(self._scheduler.timers, self._main_loop)
         self._scheduler.start()
+        await admin_handlers.autostart_operations_admin(self)
         logger.info("""
     _____ _     _     _
     |  ___(_)___| |__ (_)_ __   __ _
