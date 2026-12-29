@@ -485,6 +485,7 @@ class AdminOperationsService:
         return target_id, after
 
     def apply(self, actor, scopes, change_id):
+        publication = None
         with self._connection() as conn, write_transaction(conn):
             row = self._change(conn, actor, change_id)
             operation = row["operation"]
@@ -493,10 +494,15 @@ class AdminOperationsService:
                 receipt = json.loads(row["receipt"])
             else:
                 receipt = self._commit_preview(conn, row)
+                if operation == "event.publish":
+                    publication = self.festivals.festival_repo.claim_first_publication(receipt["target_id"], conn=conn)
 
         if receipt["runtime_refresh"] == "completed":
             return self._receipt(_encoded(receipt))
-        return self._refresh_runtime(receipt)
+        refreshed = self._refresh_runtime(receipt)
+        if publication is not None:
+            self.festivals.notify_publication(publication)
+        return refreshed
 
     def _commit_preview(self, conn, row):
         if row["expires_at"] <= time.time():

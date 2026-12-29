@@ -27,7 +27,7 @@ from .core.repositories.sqlite_log_repo import SqliteLogRepository
 from .core.repositories.sqlite_achievement_repo import SqliteAchievementRepository
 from .core.repositories.sqlite_birthday_repo import SqliteBirthdayRepository
 from .core.services.birthday_service import (
-    AT_ALL_UNVERIFIED, BirthdayService, birthday_group_route, blessing_text,
+    BirthdayService, birthday_group_route, blessing_text,
 )
 from .core.repositories.sqlite_user_buff_repo import SqliteUserBuffRepository
 from .core.repositories.sqlite_red_packet_repo import SqliteRedPacketRepository
@@ -41,7 +41,9 @@ from .core.repositories.sqlite_ai_snapshot_repo import SqliteAIDecisionSnapshotR
 from .core.repositories.sqlite_hextech_repo import SqliteHextechRepository
 from .core.repositories.sqlite_festival_repo import SqliteFestivalRepository
 from .core.services.statistics_service import StatisticsService
+from .core.services.festival_broadcast import parse_broadcast_groups, send_festival_broadcast
 from .core.services.festival_event_service import FestivalEventService
+from .core.services.group_at_all import probe_group_at_all
 from .core.utils import get_last_reset_time, get_now
 from .draw.statistics import draw_period_report_image_async
 from .draw.achievement import draw_achievement_completion
@@ -482,6 +484,7 @@ class FishingPlugin(Star):
             self.item_template_repo,
             fishing_zone_service=self.fishing_zone_service,
             achievement_service=self.achievement_service,
+            on_publication=self._schedule_festival_broadcast,
         )
         self.achievement_service.set_festival_event_service(self.festival_event_service)
         self.inventory_service.achievement_service = self.achievement_service
@@ -1348,6 +1351,33 @@ class FishingPlugin(Star):
             self._scheduler.run_sync, self.achievement_service._process_user_achievements, str(user_id),
         )
 
+    def _schedule_festival_broadcast(self, event):
+        config = self.config.get("festival_broadcast") or {}
+        group_ids = parse_broadcast_groups(config.get("group_ids"))
+        if not group_ids:
+            return
+        if self._terminating or not self._main_loop.is_running():
+            logger.warning(f"活动 {event.event_id} 已发布，AstrBot 事件循环不可用，未提交广播")
+            return
+        platform_id = str(config.get("platform_id") or "").strip() or "aiocqhttp"
+        self._main_loop.call_soon_threadsafe(
+            self._scheduler.submit_coalesced, ("festival_broadcast", event.event_id),
+            self._broadcast_festival, event, platform_id, group_ids,
+        )
+
+    async def _broadcast_festival(self, event, platform_id, group_ids):
+        await send_festival_broadcast(
+            event, platform_id, group_ids, self.context.get_platform_inst(platform_id),
+            self._send_festival_announcement,
+        )
+
+    async def _send_festival_announcement(self, origin, announcement, at_all):
+        chain = MessageChain()
+        if at_all:
+            chain.chain.append(Comp.AtAll())
+        chain.chain.append(Comp.Plain(f" {announcement}" if at_all else announcement))
+        return await self.context.send_message(origin, chain)
+
     async def _retry_birthday_wishes(self):
         await self.birthday_service.retry_ready(
             self._scheduler.run_sync, self._send_birthday_batch, lambda: self._terminating,
@@ -1381,24 +1411,7 @@ class FishingPlugin(Star):
     async def _probe_birthday_at_all(self, origin):
         route = birthday_group_route(origin)
         platform = self.context.get_platform_inst(route[0]) if route else None
-        if platform is None or platform.meta().name != "aiocqhttp":
-            return True, AT_ALL_UNVERIFIED
-        result = await platform.bot.call_action("get_group_at_all_remain", group_id=int(route[1]))
-        if not isinstance(result, dict):
-            return True, AT_ALL_UNVERIFIED
-        if result.get("can_at_all") is False:
-            return False, "协议端报告全体提及不可用"
-        counts = [result.get(key) for key in (
-            "remain_at_all_count_for_group", "remain_at_all_count_for_uin",
-        )]
-        if result.get("can_at_all") is not True or any(type(count) is not int or count < 0 for count in counts):
-            return True, AT_ALL_UNVERIFIED
-        if 0 not in counts:
-            return True, ""
-        version = await platform.bot.call_action("get_version_info")
-        if isinstance(version, dict) and str(version.get("app_name", "")).lower() in ("go-cqhttp", "napcat.onebot"):
-            return False, "协议端报告全体提及额度已用完"
-        return True, AT_ALL_UNVERIFIED
+        return await probe_group_at_all(platform, route[1] if route else None)
 
     async def _send_birthday_batch(self, batch):
         chain = MessageChain()

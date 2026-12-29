@@ -64,7 +64,7 @@ class RefactorMigrationTests(unittest.TestCase):
             if table == "users":
                 rows = [(*row, None, None) for row in rows]
             if table == "festival_events":
-                rows = [(*row, 0) for row in rows]
+                rows = [(*row, 0, None) for row in rows]
             self.assertEqual(after[table], rows, table)
         self.assertEqual(after["scheduled_report_deliveries"], [])
         self.assertEqual(after["slot_game_state"], [])
@@ -75,7 +75,7 @@ class RefactorMigrationTests(unittest.TestCase):
         self.upgrade()
         self.assertEqual(self.snapshot(), after)
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 89)
+            self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone()[0], 90)
             self.assertEqual(after["fishing_bait_daily"], [])
             self.assertEqual(after["hextech_stats"], [])
             self.assertEqual(after["hextech_stats_keys"], [])

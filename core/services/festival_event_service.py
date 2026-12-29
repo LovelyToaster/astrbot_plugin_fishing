@@ -18,11 +18,14 @@ class FestivalEventService:
         item_template_repo: Any = None,
         fishing_zone_service: Any = None,
         achievement_service: Any = None,
+        *,
+        on_publication=None,
     ):
         self.festival_repo = festival_repo
         self.item_template_repo = item_template_repo
         self.fishing_zone_service = fishing_zone_service
         self.achievement_service = achievement_service
+        self.on_publication = on_publication
 
         self._lock = threading.Lock()
         self._events_cache: Optional[List[FestivalEvent]] = None
@@ -205,13 +208,19 @@ class FestivalEventService:
         return warnings
 
     def create_event(self, data: Dict[str, Any]) -> int:
-        new_id = self.festival_repo.create_event(data)
+        with self.festival_repo.write_transaction() as conn:
+            new_id = self.festival_repo.create_event(data, conn=conn)
+            publication = self.festival_repo.claim_first_publication(new_id, conn=conn)
         self.refresh_after_change()
+        self.notify_publication(publication)
         return new_id
 
     def update_event(self, event_id: int, data: Dict[str, Any]) -> None:
-        self.festival_repo.update_event(event_id, data)
+        with self.festival_repo.write_transaction() as conn:
+            self.festival_repo.update_event(event_id, data, conn=conn)
+            publication = self.festival_repo.claim_first_publication(event_id, conn=conn)
         self.refresh_after_change()
+        self.notify_publication(publication)
 
     def save_event(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """统一保存活动（新建或更新）"""
@@ -224,14 +233,23 @@ class FestivalEventService:
             return {"success": True, "event_id": int(event_id), "message": "节日活动更新成功！"}
 
     def toggle_event(self, event_id: int, is_enabled: bool) -> Dict[str, Any]:
-        event = self.get_event_by_id(event_id)
-        if is_enabled and event and event.is_draft:
-            self.festival_repo.toggle_event(event_id, True, publish_draft=True)
-        else:
-            self.festival_repo.toggle_event(event_id, is_enabled)
+        with self.festival_repo.write_transaction() as conn:
+            self.festival_repo.toggle_event(event_id, is_enabled, conn=conn, publish_draft=True)
+            publication = self.festival_repo.claim_first_publication(event_id, conn=conn) if is_enabled else None
         self.refresh_after_change()
+        self.notify_publication(publication)
         state_str = "开启" if is_enabled else "关闭"
         return {"success": True, "event_id": event_id, "is_enabled": is_enabled, "message": f"节日活动已{state_str}！"}
+
+    def notify_publication(self, event: Optional[FestivalEvent]) -> None:
+        if event is None or self.on_publication is None:
+            return
+        if event.end_time and event.end_time <= self._now():
+            return
+        try:
+            self.on_publication(event)
+        except Exception:
+            logger.error(f"活动 {event.event_id} 已发布，广播任务提交失败", exc_info=True)
 
     def delete_event(self, event_id: int) -> Dict[str, Any]:
         self.festival_repo.delete_event(event_id)

@@ -111,8 +111,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // 提交保存活动
     if (eventForm) {
+        let savingEvent = false;
         eventForm.addEventListener('submit', async function (e) {
             e.preventDefault();
+            if (savingEvent) return;
             const globalFishIds = Array.from(document.querySelectorAll('.ev-global-fish-cb:checked'))
                 .map(cb => Number(cb.value));
             const globalZones = Array.from(document.querySelectorAll('.ev-global-zone-cb:checked'))
@@ -145,6 +147,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 coins_multiplier: parseFloat(document.getElementById('ev_coins_multiplier')?.value || '1.0'),
             };
 
+            savingEvent = true;
             try {
                 const resp = await fetch(FESTIVAL_URLS.saveEvent, {
                     method: 'POST',
@@ -155,12 +158,13 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (res.success) {
                     if (res.warnings && res.warnings.length) alert(res.warnings.join('\n'));
                     window.location.reload();
-                } else {
-                    alert(res.message || '保存活动失败');
+                    return;
                 }
+                alert(res.message || '保存活动失败');
             } catch (err) {
                 alert('请求出错: ' + err);
             }
+            savingEvent = false;
         });
     }
 

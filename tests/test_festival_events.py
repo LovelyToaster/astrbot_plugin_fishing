@@ -7,8 +7,10 @@ import types
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock, patch
 import dataclasses
 
 if "astrbot" not in sys.modules:
@@ -26,6 +28,7 @@ if "astrbot" not in sys.modules:
 if "requests" not in sys.modules:
     sys.modules["requests"] = types.ModuleType("requests")
 
+from core.database.connections import close_thread_connections
 from core.domain.models import User, Fish
 from core.repositories.sqlite_user_repo import SqliteUserRepository
 from core.repositories.sqlite_item_template_repo import SqliteItemTemplateRepository
@@ -217,9 +220,8 @@ class FestivalEventsSystemTests(unittest.TestCase):
             );
         """)
 
-        # 运行 073 迁移
-        mig_073 = importlib.import_module("core.database.migrations.073_add_festival_events")
-        mig_073.up(conn.cursor())
+        for migration in ("073_add_festival_events", "089_admin_operations", "090_add_festival_publication"):
+            importlib.import_module("core.database.migrations." + migration).up(conn.cursor())
         conn.commit()
         conn.close()
 
@@ -279,6 +281,39 @@ class FestivalEventsSystemTests(unittest.TestCase):
 
         all_tags = self.item_repo.get_all_event_tags()
         self.assertIn("春节", all_tags)
+
+    def test_first_publication_is_atomic_and_ignores_legacy_activity(self):
+        broadcast = Mock()
+        self.fest_service.on_publication = broadcast
+        event_id = self.fest_service.create_event({
+            "event_key": "concurrent", "name": "并发发布", "is_enabled": False,
+        })
+        conn = self.fest_repo._get_connection()
+        legacy = conn.execute(
+            "INSERT INTO festival_events (event_key, name, is_enabled) VALUES ('legacy', '历史活动', 0)"
+        ).lastrowid
+        conn.commit()
+        self.fest_service.toggle_event(legacy, True)
+        broadcast.assert_not_called()
+
+        def enable():
+            try:
+                return self.fest_service.toggle_event(event_id, True)
+            finally:
+                close_thread_connections()
+
+        with patch.object(self.fest_repo, "claim_first_publication", side_effect=RuntimeError("回滚")):
+            with self.assertRaisesRegex(RuntimeError, "回滚"):
+                enable()
+        self.assertFalse(self.fest_repo.get_event_by_id(event_id).is_enabled)
+        broadcast.assert_not_called()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            calls = [executor.submit(enable) for _ in range(2)]
+            for call in calls:
+                self.assertTrue(call.result()["success"])
+        broadcast.assert_called_once()
+        self.assertEqual(broadcast.call_args.args[0].event_id, event_id)
 
     def test_existing_event_with_legacy_experience_column_remains_editable(self):
         conn = sqlite3.connect(self.db_path)

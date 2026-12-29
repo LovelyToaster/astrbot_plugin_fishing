@@ -1,5 +1,5 @@
 from ..database.connections import open_database_connection
-from ..database.connection_manager import write_connection
+from ..database.connection_manager import write_connection, write_transaction
 from contextlib import nullcontext
 import json
 import sqlite3
@@ -79,6 +79,9 @@ class SqliteFestivalRepository:
             conn = open_database_connection(self.db_path, foreign_keys=False)
             self._local.connection = conn
         return conn
+
+    def write_transaction(self):
+        return write_transaction(self._get_connection())
 
     def _row_to_event(self, row: sqlite3.Row) -> Optional[FestivalEvent]:
         if not row:
@@ -176,8 +179,8 @@ class SqliteFestivalRepository:
                     event_key, name, event_tag, banner_text, description, is_enabled,
                     start_time, end_time, event_zone_id,
                     global_drop_enabled, global_drop_fish_ids, global_drop_zones,
-                    global_drop_weight_multiplier, rarity_boost, coins_multiplier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    global_drop_weight_multiplier, rarity_boost, coins_multiplier, publication_handled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """, (
                 event_key,
                 str(data.get("name") or "未命名节日活动").strip(),
@@ -250,6 +253,15 @@ class SqliteFestivalRepository:
             )
             if publish_draft and is_enabled:
                 conn.execute("UPDATE festival_events SET is_draft = 0 WHERE id = ?", (int(event_id),))
+
+    def claim_first_publication(self, event_id: int, *, conn) -> Optional[FestivalEvent]:
+        claimed = conn.execute("""
+            UPDATE festival_events SET publication_handled = 1
+            WHERE id = ? AND publication_handled = 0 AND is_draft = 0 AND is_enabled = 1
+        """, (event_id,))
+        if claimed.rowcount == 1:
+            return self.get_event_by_id(event_id, conn=conn)
+        return None
 
     def delete_event(self, event_id: int) -> None:
         with self._get_connection() as conn:

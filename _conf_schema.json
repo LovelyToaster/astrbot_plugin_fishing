@@ -950,6 +950,24 @@
       }
     }
   },
+  "festival_broadcast": {
+    "description": "钓鱼活动广播",
+    "type": "object",
+    "items": {
+      "group_ids": {
+        "description": "活动广播群号",
+        "type": "list",
+        "hint": "每项填写一个 QQ 群号，活动首次发布时向这些群发送公告并提及全体成员。留空关闭广播。",
+        "default": []
+      },
+      "platform_id": {
+        "description": "活动广播机器人实例 ID",
+        "type": "string",
+        "hint": "填写 AstrBot 中负责这些群的 QQ OneBot 机器人实例 ID。",
+        "default": "aiocqhttp"
+      }
+    }
+  },
   "ai_player": {
     "description": "AI 玩家系统配置",
     "type": "object",

@@ -88,8 +88,10 @@ class AdminOperationsApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.zones = FishingZoneService(self.fish_repo, self.inventory, {})
         self.achievement = Mock()
+        self.broadcast = Mock()
         self.festivals = FestivalEventService(
             SqliteFestivalRepository(self.db_path), self.fish_repo, self.zones, self.achievement,
+            on_publication=self.broadcast,
         )
         self.service = AdminOperationsService(self.db_path, self.templates, self.gacha, self.festivals, self.zones)
         permissions = {
@@ -219,6 +221,7 @@ class AdminOperationsApiTests(unittest.IsolatedAsyncioTestCase):
             "start_time": self.now.isoformat(), "end_time": (self.now + timedelta(hours=2)).isoformat(),
             "coins_multiplier": 1.5,
         })
+        self.broadcast.reset_mock()
         fields = self.event_fields()
         await self.preview("event.create_draft", dict(fields, event_zone_id=9999), status=422)
         await self.preview("event.create_draft", dict(fields, start_time="2099-01-01T00:00:00"), status=422)
@@ -236,8 +239,10 @@ class AdminOperationsApiTests(unittest.IsolatedAsyncioTestCase):
         edit = await self.preview("event.update_draft", {"banner_text": "周末钓鱼"}, event_id)
         self.assertEqual((await self.apply(edit))["after"]["banner_text"], "周末钓鱼")
         release = await self.preview("event.publish", {}, event_id)
+        self.broadcast.assert_not_called()
         self.achievement.reload_dynamic_achievements.side_effect = RuntimeError("刷新失败")
         self.assertEqual((await self.apply(release))["runtime_refresh"], "pending")
+        self.assertEqual(self.broadcast.call_args.args[0].event_id, event_id)
         self.achievement.reload_dynamic_achievements.side_effect = None
         self.assertEqual((await self.apply(release))["status_at_apply"], "scheduled")
         self.assertEqual((await self.apply(release))["runtime_refresh"], "completed")
@@ -251,6 +256,54 @@ class AdminOperationsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.apply(stop))["status_at_apply"], "disabled")
         self.assertFalse(self.festivals.is_event_active(event_id, when_active))
         self.assertGreaterEqual(self.achievement.reload_dynamic_achievements.call_count, 4)
+        self.broadcast.assert_called_once()
+
+    async def test_web_publication_is_shared_with_operations_api(self):
+        await self.client.post("/admin/login", form={"secret_key": "test-password"})
+
+        async def save(**fields):
+            response = await self.client.post("/admin/events/save", json=dict(self.event_fields(), **fields))
+            body = await response.get_json()
+            self.assertEqual(response.status_code, 200, body)
+            return body["event_id"]
+
+        async def toggle(event_id, enabled):
+            response = await self.client.post(
+                f"/admin/events/toggle/{event_id}", json={"is_enabled": enabled},
+            )
+            self.assertEqual(response.status_code, 200, await response.get_json())
+
+        def remember_committed(event):
+            self.assertEqual(self.execute_sql(
+                "SELECT publication_handled FROM festival_events WHERE id = ?", (event.event_id,),
+            ), [(1,)])
+
+        self.broadcast.side_effect = remember_committed
+        created = await save()
+        self.assertEqual(self.broadcast.call_args.args[0].event_id, created)
+        await save(event_id=created)
+        await toggle(created, False)
+        await toggle(created, True)
+        self.broadcast.assert_called_once()
+
+        disabled = await save(event_key="disabled", is_enabled=False)
+        self.broadcast.assert_called_once()
+        await toggle(disabled, True)
+        self.assertEqual(self.broadcast.call_args.args[0].event_id, disabled)
+
+        await save(event_key="ended", end_time=(self.now - timedelta(hours=1)).isoformat())
+        self.assertEqual(self.broadcast.call_count, 2)
+
+        draft = await self.preview("event.create_draft", dict(self.event_fields(), event_key="web_draft"))
+        draft_id = (await self.apply(draft))["target_id"]
+        release = await self.preview("event.publish", {}, draft_id)
+        self.assertEqual(self.broadcast.call_count, 2)
+        await toggle(draft_id, True)
+        self.assertEqual(self.broadcast.call_args.args[0].event_id, draft_id)
+        await self.apply(release, status=409)
+        released = await self.preview("event.publish", {}, draft_id)
+        await self.apply(released)
+        self.assertEqual(self.broadcast.call_count, 3)
 
     async def test_cli_runs_query_and_mutations_through_quart(self):
         loop = asyncio.get_running_loop()

@@ -4,14 +4,12 @@ from datetime import date, timedelta
 
 from astrbot.api import logger
 
-try:
-    from aiocqhttp.exceptions import ActionFailed as OneBotActionFailed
-except ImportError:
-    OneBotActionFailed = ()
-
 from ..repositories.sqlite_birthday_repo import batch_status, birthday_date
 from ..utils import as_game_time, get_now
 from .account_lock import locked_accounts
+from .group_at_all import (
+    AT_ALL_PROBE_TIMEOUT, AT_ALL_UNVERIFIED, OneBotActionFailed, explicit_at_all_rejection,
+)
 
 
 DEFAULT_GREETING = "生日快乐！愿你新的一岁好运连连，开心常在，每次抛竿都有惊喜！"
@@ -20,8 +18,6 @@ MAX_COINS = 1_000_000_000
 MAX_PREMIUM = 1_000_000
 SEND_TIMEOUT = 8
 SEND_LEASE = 30
-AT_ALL_PROBE_TIMEOUT = 2
-AT_ALL_UNVERIFIED = "权限或额度未确认"
 
 
 def birthday_group_route(origin):
@@ -29,22 +25,6 @@ def birthday_group_route(origin):
     group_id = session.rsplit("_", 1)[-1]
     if separator and platform and re.fullmatch(r"[1-9][0-9]{0,18}", group_id):
         return platform, group_id
-    return None
-
-
-def _explicit_at_all_rejection(result):
-    code = result.get("retcode")
-    if result.get("status") != "failed" or type(code) is not int or code == 0 or "data" not in result or result["data"] is not None:
-        return None
-    details = [result.get(key) for key in ("message", "wording")]
-    details = [re.sub(r"\s+", "", text).replace("＠", "@").casefold()
-               for text in details if isinstance(text, str)]
-    if any(re.search(r"超时|断开|timeout|timedout|disconnect", text) for text in details):
-        return None
-    if any(text in ("无权限@全体成员", "没有权限@全体成员") for text in details):
-        return "协议端拒绝整条消息，全体提及无权限"
-    if any(text in ("@全体成员剩余次数不足", "@全体成员次数已用完") for text in details):
-        return "协议端拒绝整条消息，全体提及额度不足"
     return None
 
 
@@ -243,7 +223,7 @@ class BirthdayService:
             reply = exc.result
             code = reply.get("retcode")
             if batch["at_all_used"]:
-                downgrade_reason = _explicit_at_all_rejection(reply)
+                downgrade_reason = explicit_at_all_rejection(reply)
             if downgrade_reason:
                 status = "ready"
                 error = "等待以单人提及重发"

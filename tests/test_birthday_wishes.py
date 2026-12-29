@@ -29,6 +29,7 @@ from core.services.birthday_service import (
     AT_ALL_UNVERIFIED, BirthdayService, birthday_group_route, blessing_text,
 )
 from core.services.operation_limit_service import OperationLimitService
+from core.services.group_at_all import probe_group_at_all
 from manager.server import create_app
 
 
@@ -58,7 +59,7 @@ def plugin_senders():
         "Comp": SimpleNamespace(At=At, AtAll=AtAll, Plain=Plain),
         "blessing_text": blessing_text,
         "birthday_group_route": birthday_group_route,
-        "AT_ALL_UNVERIFIED": AT_ALL_UNVERIFIED,
+        "probe_group_at_all": probe_group_at_all,
         "wraps": wraps,
         "AstrMessageEvent": object,
     }
