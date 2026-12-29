@@ -45,6 +45,12 @@ ssh -i ./astrbot_fishing VerdantGem@10.0.0.13 "md5sum <远程目标路径>/<文�
 tar czf - <文件1> <文件2> ... | ssh -i ./astrbot_fishing VerdantGem@10.0.0.13 "tar xzf - -C /vol2/1000/Docker/astrbot/data/plugins/astrbot_plugin_fishing/"
 ```
 
+## 运营接口
+
+- 查询线上活动、确认是否正在生效、调整卡池或鱼类数值时，先读 [钓鱼后台运营 API](manager/OPERATIONS.md)。文档包含生产地址、凭据位置、调用命令和变更流程。
+- 生产接口通过 SSH 在 NAS 本机访问 `http://127.0.0.1:7777/admin/api/v1`。令牌由 NAS 上的 CLI 进程从凭据文件读取，命令输出只显示业务结果。
+- 查询使用 `list` 或 `get`。在活动列表中用 `status == "active"` 判断当前生效。变更先预览差异，按用户授权提交，再查询回执和实际配置。活动草稿和发布各有一个操作。
+
 ## 关键目录说明
 - `core/database/migrations`: 包含所有数据库版本迁移脚本，系统启动时会自动执行。
 - `core/services/item_effects`: 动态加载的道具效果模块。
